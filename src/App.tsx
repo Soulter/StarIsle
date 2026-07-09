@@ -1,0 +1,426 @@
+import {
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  Bot,
+  Compass,
+  Home,
+  Library,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  Search,
+  ShieldPlus,
+  StopCircle
+} from "lucide-react";
+import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+
+import { normalizeInputToUrl } from "./lib/url";
+
+type AppRoute = { name: "home" } | { name: "browser"; url: string };
+type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
+
+type RecentItem = {
+  url: string;
+  host: string;
+};
+
+const wallpaperMode: WallpaperMode = "plain";
+
+function App() {
+  const [route, setRoute] = useState<AppRoute>({ name: "home" });
+  const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    function syncNativeBrowserLayout() {
+      const sidebar = document.querySelector<HTMLElement>(".app-sidebar");
+      const toolbar = document.querySelector<HTMLElement>(".browser-toolbar");
+
+      window.knowledgeBrowser?.browser.setLayout({
+        sidebarWidth: sidebar?.getBoundingClientRect().width ?? 0,
+        toolbarHeight: toolbar?.getBoundingClientRect().height ?? 64
+      });
+    }
+
+    syncNativeBrowserLayout();
+    window.addEventListener("resize", syncNativeBrowserLayout);
+
+    return () => window.removeEventListener("resize", syncNativeBrowserLayout);
+  }, [route.name]);
+
+  useEffect(() => {
+    if (route.name === "home") {
+      window.knowledgeBrowser?.browser.hide();
+    }
+  }, [route.name]);
+
+  function openUrl(rawInput: string) {
+    const nextUrl = normalizeInputToUrl(rawInput);
+
+    if (!nextUrl) {
+      setNotice("AI features coming soon. Paste a URL to open it now.");
+      window.setTimeout(() => setNotice(""), 2600);
+      return;
+    }
+
+    const host = new URL(nextUrl).host;
+    setRecentItems((items) => {
+      const withoutDuplicate = items.filter((item) => item.url !== nextUrl);
+      return [{ url: nextUrl, host }, ...withoutDuplicate].slice(0, 3);
+    });
+    setNotice("");
+    setRoute({ name: "browser", url: nextUrl });
+  }
+
+  return (
+    <main className={`app app--${wallpaperMode}`}>
+      <AppSidebar onShowNotice={setNotice} />
+
+      {route.name === "home" ? (
+        <HomePage
+          notice={notice}
+          recentItems={recentItems}
+          onOpenUrl={openUrl}
+        />
+      ) : (
+        <BrowserPage
+          initialUrl={route.url}
+          onHome={() => setRoute({ name: "home" })}
+          onOpenUrl={openUrl}
+          onShowNotice={setNotice}
+          notice={notice}
+        />
+      )}
+    </main>
+  );
+}
+
+type AppSidebarProps = {
+  onShowNotice: (message: string) => void;
+};
+
+function AppSidebar({ onShowNotice }: AppSidebarProps) {
+  function showSoon(message: string) {
+    onShowNotice(message);
+    window.setTimeout(() => onShowNotice(""), 2200);
+  }
+
+  return (
+    <aside className="app-sidebar" aria-label="Primary">
+      <button className="sidebar-item sidebar-item--active" type="button" aria-current="page">
+        <BookOpen size={16} strokeWidth={1.9} />
+        Read
+      </button>
+      <button className="sidebar-item" type="button" onClick={() => showSoon("Collection coming soon.")}>
+        <Library size={16} strokeWidth={1.9} />
+        Collection
+      </button>
+      <button className="sidebar-item" type="button" onClick={() => showSoon("Explore coming soon.")}>
+        <Compass size={16} strokeWidth={1.9} />
+        Explore
+      </button>
+    </aside>
+  );
+}
+
+type HomePageProps = {
+  notice: string;
+  recentItems: RecentItem[];
+  onOpenUrl: (input: string) => void;
+};
+
+function HomePage({ notice, recentItems, onOpenUrl }: HomePageProps) {
+  const [inputValue, setInputValue] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+
+    function handleGlobalShortcut(event: globalThis.KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "l") {
+        event.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
+    }
+
+    window.addEventListener("keydown", handleGlobalShortcut);
+    return () => window.removeEventListener("keydown", handleGlobalShortcut);
+  }, []);
+
+  function handleSubmit(value: string) {
+    if (!value.trim()) {
+      return;
+    }
+
+    onOpenUrl(value);
+  }
+
+  return (
+    <section className="home-page" aria-label="New tab">
+      <div className="home-page__center">
+        <h1 className="welcome">What are we reading?</h1>
+
+        <Omnibox
+          inputRef={inputRef}
+          value={inputValue}
+          placeholder="Ask anything or paste a URL"
+          onChange={setInputValue}
+          onSubmit={handleSubmit}
+        />
+
+        <div className="notice-slot" role="status" aria-live="polite">
+          {notice}
+        </div>
+
+        {recentItems.length > 0 ? (
+          <div className="recent-strip" aria-label="Recent">
+            {recentItems.map((item) => (
+              <button
+                className="recent-link"
+                key={item.url}
+                type="button"
+                onClick={() => onOpenUrl(item.url)}
+                title={item.url}
+              >
+                {item.host}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+type OmniboxProps = {
+  inputRef: React.RefObject<HTMLInputElement | null>;
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+  onSubmit: (value: string) => void;
+};
+
+function Omnibox({ inputRef, value, placeholder, onChange, onSubmit }: OmniboxProps) {
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter") {
+      onSubmit(value);
+    }
+  }
+
+  return (
+    <div className="omnibox" data-empty={!value.trim()}>
+      <input
+        ref={inputRef}
+        className="omnibox__input"
+        value={value}
+        placeholder={placeholder}
+        spellCheck={false}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={handleKeyDown}
+      />
+
+      <div className="omnibox__actions">
+        <button
+          className="submit-button"
+          type="button"
+          aria-label="Search or open"
+          title="Search or open"
+          onClick={() => onSubmit(value)}
+        >
+          <Search size={18} strokeWidth={2.1} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+type BrowserPageProps = {
+  initialUrl: string;
+  notice: string;
+  onHome: () => void;
+  onOpenUrl: (input: string) => void;
+  onShowNotice: (message: string) => void;
+};
+
+function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: BrowserPageProps) {
+  const addressInputRef = useRef<HTMLInputElement>(null);
+  const [currentUrl, setCurrentUrl] = useState(initialUrl);
+  const [addressInput, setAddressInput] = useState(initialUrl);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+
+  const host = useMemo(() => {
+    try {
+      return new URL(currentUrl).host;
+    } catch {
+      return "Reading";
+    }
+  }, [currentUrl]);
+
+  useEffect(() => {
+    setCurrentUrl(initialUrl);
+    setAddressInput(initialUrl);
+    setIsLoading(true);
+    window.knowledgeBrowser?.browser.open(initialUrl).catch(() => {
+      onShowNotice("Could not open this page.");
+      window.setTimeout(() => onShowNotice(""), 2200);
+    });
+  }, [initialUrl]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.browser.onState((state) => {
+      if (state.url) {
+        setCurrentUrl(state.url);
+        setAddressInput(state.url);
+      }
+
+      setCanGoBack(state.canGoBack);
+      setCanGoForward(state.canGoForward);
+      setIsLoading(state.isLoading);
+    });
+  }, []);
+
+  useEffect(() => {
+    window.knowledgeBrowser?.browser.setPanelOpen(aiPanelOpen);
+  }, [aiPanelOpen]);
+
+  useEffect(() => {
+    return () => {
+      window.knowledgeBrowser?.browser.hide();
+    };
+  }, []);
+
+  useEffect(() => {
+    function handleGlobalShortcut(event: globalThis.KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "l") {
+        event.preventDefault();
+        addressInputRef.current?.focus();
+        addressInputRef.current?.select();
+      }
+    }
+
+    window.addEventListener("keydown", handleGlobalShortcut);
+    return () => window.removeEventListener("keydown", handleGlobalShortcut);
+  }, []);
+
+  function submitAddress(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const normalized = normalizeInputToUrl(addressInput);
+
+    if (!normalized) {
+      onShowNotice("Paste a valid URL to navigate.");
+      window.setTimeout(() => onShowNotice(""), 2200);
+      return;
+    }
+
+    setCurrentUrl(normalized);
+    setAddressInput(normalized);
+    onOpenUrl(normalized);
+  }
+
+  return (
+    <section className="browser-page" aria-label="Browser">
+      <header className="browser-toolbar">
+        <div className="traffic-spacer" aria-hidden="true" />
+
+        <nav className="browser-toolbar__cluster" aria-label="Navigation">
+          <button className="icon-button" type="button" aria-label="Home" title="Home" onClick={onHome}>
+            <Home size={18} strokeWidth={1.9} />
+          </button>
+          <button
+            className="icon-button"
+            type="button"
+            aria-label="Back"
+            title="Back"
+            disabled={!canGoBack}
+            onClick={() => window.knowledgeBrowser?.browser.goBack()}
+          >
+            <ArrowLeft size={19} strokeWidth={1.9} />
+          </button>
+          <button
+            className="icon-button"
+            type="button"
+            aria-label="Forward"
+            title="Forward"
+            disabled={!canGoForward}
+            onClick={() => window.knowledgeBrowser?.browser.goForward()}
+          >
+            <ArrowRight size={19} strokeWidth={1.9} />
+          </button>
+          <button
+            className="icon-button"
+            type="button"
+            aria-label={isLoading ? "Stop" : "Refresh"}
+            title={isLoading ? "Stop" : "Refresh"}
+            onClick={() => (isLoading ? window.knowledgeBrowser?.browser.stop() : window.knowledgeBrowser?.browser.reload())}
+          >
+            {isLoading ? <StopCircle size={18} strokeWidth={1.9} /> : <RefreshCw size={18} strokeWidth={1.9} />}
+          </button>
+        </nav>
+
+        <form className="address-form" onSubmit={submitAddress}>
+          <span className="address-form__host">{host}</span>
+          <input
+            ref={addressInputRef}
+            className="address-form__input"
+            value={addressInput}
+            spellCheck={false}
+            onChange={(event) => setAddressInput(event.target.value)}
+          />
+        </form>
+
+        <div className="browser-toolbar__cluster browser-toolbar__cluster--right">
+          <button
+            className="text-button"
+            type="button"
+            aria-label="Watch"
+            title="Watch"
+            onClick={() => {
+              onShowNotice("Watch List coming soon.");
+              window.setTimeout(() => onShowNotice(""), 2200);
+            }}
+          >
+            <ShieldPlus size={17} strokeWidth={1.9} />
+            Watch
+          </button>
+          <button
+            className="text-button"
+            type="button"
+            aria-label={aiPanelOpen ? "Close AI panel" : "Open AI panel"}
+            title={aiPanelOpen ? "Close AI panel" : "Open AI panel"}
+            onClick={() => setAiPanelOpen((open) => !open)}
+          >
+            {aiPanelOpen ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
+            AI
+          </button>
+        </div>
+      </header>
+
+      <div className="browser-notice" role="status" aria-live="polite">
+        {notice}
+      </div>
+
+      <div className="browser-workspace" data-panel-open={aiPanelOpen}>
+        <aside className="ai-panel" aria-hidden={!aiPanelOpen}>
+          <div className="ai-panel__header">
+            <Bot size={18} strokeWidth={1.9} />
+            <span>AI Reading Assistant</span>
+          </div>
+          <p>Coming soon.</p>
+          <div className="ai-panel__tabs" aria-hidden="true">
+            <span>Overview</span>
+            <span>Ask</span>
+            <span>Translate</span>
+            <span>Notes</span>
+          </div>
+        </aside>
+      </div>
+    </section>
+  );
+}
+
+export default App;
