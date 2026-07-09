@@ -265,6 +265,7 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   const [translationAutoEnabled, setTranslationAutoEnabled] = useState(false);
   const [translationStatus, setTranslationStatus] = useState("");
   const [selectionActions, setSelectionActions] = useState<SelectionAction[]>([]);
+  const [wordbookEntries, setWordbookEntries] = useState<WordbookEntry[]>([]);
   const translationBusyRef = useRef(false);
 
   const host = useMemo(() => {
@@ -303,11 +304,21 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   }, [aiPanelOpen]);
 
   useEffect(() => {
-    return window.knowledgeBrowser?.selection.onAction((payload) => {
+    return window.knowledgeBrowser?.selection?.onAction((payload) => {
       setSelectionActions((items) => [payload, ...items].slice(0, 6));
       setAiPanelOpen(true);
       setTranslationStatus(payload.action === "excerpt" ? "Excerpt saved." : "Question captured.");
       onShowNotice(payload.action === "excerpt" ? "Excerpt saved." : "Question captured.");
+      window.setTimeout(() => onShowNotice(""), 1600);
+    });
+  }, [onShowNotice]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.wordbook?.onSaved((payload) => {
+      setWordbookEntries((items) => [payload, ...items.filter((item) => item.id !== payload.id)].slice(0, 6));
+      setAiPanelOpen(true);
+      setTranslationStatus(payload.duplicate ? "Word already saved." : "Word saved.");
+      onShowNotice(payload.duplicate ? "Word already saved." : "Word saved.");
       window.setTimeout(() => onShowNotice(""), 1600);
     });
   }, [onShowNotice]);
@@ -635,6 +646,23 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
                       <p className="selection-card__input">{item.input}</p>
                     ) : null}
                     <p className="selection-card__text">{item.text}</p>
+                  </article>
+                ))}
+              </section>
+            ) : null}
+
+            {wordbookEntries.length > 0 ? (
+              <section className="selection-feed" aria-label="Recent saved words">
+                <div className="selection-feed__title">Wordbook</div>
+                {wordbookEntries.map((item) => (
+                  <article className="selection-card" key={item.id}>
+                    <div className="selection-card__meta">
+                      <span className="selection-card__kind">＋ {item.word}</span>
+                      <span className="selection-card__source">
+                        {item.source.title || item.source.url}
+                      </span>
+                    </div>
+                    <p className="selection-card__text">{item.sentence}</p>
                   </article>
                 ))}
               </section>

@@ -17,6 +17,24 @@ declare global {
     createdAt: number;
   };
 
+  type WordbookEntry = {
+    id: string;
+    word: string;
+    normalized: string;
+    sentence: string;
+    source: {
+      url: string;
+      title: string;
+    };
+    selector: {
+      exact: string;
+      prefix: string;
+      suffix: string;
+    };
+    createdAt: number;
+    duplicate?: boolean;
+  };
+
   interface Window {
     knowledgeBrowser?: {
       platform: NodeJS.Platform;
@@ -51,6 +69,9 @@ declare global {
       };
       selection: {
         onAction: (listener: (payload: SelectionAction) => void) => () => void;
+      };
+      wordbook: {
+        onSaved: (listener: (payload: WordbookEntry) => void) => () => void;
       };
     };
   }

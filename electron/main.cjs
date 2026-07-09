@@ -15,6 +15,7 @@ let aiPanelOpen = false;
 let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let toolbarHeight = TOOLBAR_HEIGHT;
 let settingsCache = null;
+let dictionaryCache = null;
 
 function normalizeBoundsDimension(value) {
   return Math.max(0, Math.floor(value));
@@ -22,6 +23,10 @@ function normalizeBoundsDimension(value) {
 
 function getSettingsPath() {
   return path.join(app.getPath("userData"), "settings.json");
+}
+
+function getWordbookPath() {
+  return path.join(app.getPath("userData"), "wordbook.json");
 }
 
 async function readSettings() {
@@ -89,6 +94,234 @@ function normalizeOpenAIBase(value) {
 async function getOpenAIBase() {
   const settings = await readSettings();
   return normalizeOpenAIBase(settings.openaiBase);
+}
+
+function getDictionaryPaths() {
+  const appDataPath = path.join(app.getPath("userData"), "ecdict.csv");
+  const bundledDataRoot = app.isPackaged
+    ? path.join(process.resourcesPath, "data")
+    : path.join(__dirname, "..", "data");
+
+  return [
+    appDataPath,
+    path.join(bundledDataRoot, "ecdict.csv"),
+    path.join(bundledDataRoot, "ecdict.mini.csv")
+  ];
+}
+
+async function readWordbook() {
+  try {
+    const raw = await fs.readFile(getWordbookPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed.entries) ? parsed : { version: 1, entries: [] };
+  } catch {
+    return { version: 1, entries: [] };
+  }
+}
+
+async function writeWordbook(wordbook) {
+  await fs.mkdir(path.dirname(getWordbookPath()), { recursive: true });
+  await fs.writeFile(getWordbookPath(), JSON.stringify(wordbook, null, 2), "utf8");
+}
+
+function normalizeDictionaryWord(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function stripDictionaryWord(value) {
+  return normalizeDictionaryWord(value).replace(/[^a-z0-9]/g, "");
+}
+
+async function pathExists(filePath) {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function* parseCsvRows(input) {
+  let row = [];
+  let field = "";
+  let quoted = false;
+
+  for (let index = 0; index < input.length; index += 1) {
+    const char = input[index];
+
+    if (quoted) {
+      if (char === '"') {
+        if (input[index + 1] === '"') {
+          field += '"';
+          index += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        field += char;
+      }
+
+      continue;
+    }
+
+    if (char === '"') {
+      quoted = true;
+      continue;
+    }
+
+    if (char === ",") {
+      row.push(field);
+      field = "";
+      continue;
+    }
+
+    if (char === "\n") {
+      row.push(field);
+      field = "";
+
+      if (row.some((value) => value.length > 0)) {
+        yield row;
+      }
+
+      row = [];
+      continue;
+    }
+
+    if (char !== "\r") {
+      field += char;
+    }
+  }
+
+  if (field || row.length > 0) {
+    row.push(field);
+    yield row;
+  }
+}
+
+function splitDictionaryLines(value, limit = 5) {
+  return String(value || "")
+    .replace(/\\n/g, "\n")
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, limit);
+}
+
+async function loadDictionary() {
+  if (dictionaryCache) {
+    return dictionaryCache;
+  }
+
+  const filePath = await getDictionaryPaths().reduce(async (previous, candidate) => {
+    const found = await previous;
+
+    if (found) {
+      return found;
+    }
+
+    return (await pathExists(candidate)) ? candidate : "";
+  }, Promise.resolve(""));
+
+  if (!filePath) {
+    dictionaryCache = {
+      installed: false,
+      source: "ECDICT",
+      path: "",
+      entries: new Map(),
+      strippedEntries: new Map()
+    };
+    return dictionaryCache;
+  }
+
+  const raw = await fs.readFile(filePath, "utf8");
+  const entries = new Map();
+  const strippedEntries = new Map();
+  let headerSeen = false;
+
+  for (const row of parseCsvRows(raw)) {
+    if (!headerSeen) {
+      headerSeen = true;
+      continue;
+    }
+
+    const word = String(row[0] || "").trim();
+
+    if (!word) {
+      continue;
+    }
+
+    const entry = {
+      word,
+      phonetic: String(row[1] || "").trim(),
+      definition: splitDictionaryLines(row[2]),
+      translation: splitDictionaryLines(row[3]),
+      pos: String(row[4] || "").trim(),
+      collins: String(row[5] || "").trim(),
+      oxford: String(row[6] || "").trim(),
+      tag: String(row[7] || "").trim(),
+      bnc: String(row[8] || "").trim(),
+      frq: String(row[9] || "").trim(),
+      exchange: String(row[10] || "").trim()
+    };
+    const normalized = normalizeDictionaryWord(word);
+    const stripped = stripDictionaryWord(word);
+
+    if (!entries.has(normalized)) {
+      entries.set(normalized, entry);
+    }
+
+    if (stripped && !strippedEntries.has(stripped)) {
+      strippedEntries.set(stripped, entry);
+    }
+  }
+
+  dictionaryCache = {
+    installed: true,
+    source: "ECDICT",
+    path: filePath,
+    entries,
+    strippedEntries
+  };
+  return dictionaryCache;
+}
+
+async function lookupDictionaryWord(word) {
+  const dictionary = await loadDictionary();
+  const normalized = normalizeDictionaryWord(word);
+  const stripped = stripDictionaryWord(word);
+  const entry = dictionary.entries.get(normalized) || dictionary.strippedEntries.get(stripped);
+
+  if (!dictionary.installed) {
+    return {
+      installed: false,
+      found: false,
+      source: dictionary.source
+    };
+  }
+
+  if (!entry) {
+    return {
+      installed: true,
+      found: false,
+      source: dictionary.source
+    };
+  }
+
+  return {
+    installed: true,
+    found: true,
+    source: dictionary.source,
+    word: entry.word,
+    phonetic: entry.phonetic,
+    translation: entry.translation,
+    definition: entry.definition,
+    pos: entry.pos,
+    tag: entry.tag,
+    bnc: entry.bnc,
+    frq: entry.frq,
+    collins: entry.collins,
+    oxford: entry.oxford
+  };
 }
 
 function updateBrowserBounds() {
@@ -191,10 +424,18 @@ function installSelectionToolbar() {
   let root = null;
   let input = null;
   let status = null;
+  let wordTerm = null;
+  let wordPhonetic = null;
+  let wordDefinition = null;
+  let wordbookButton = null;
   let selectionText = "";
+  let wordbookPayload = null;
   let selectionTimer = 0;
   let hideTimer = 0;
   let restTimer = 0;
+  let lookupToken = 0;
+  let lastDoubleClickAt = 0;
+  let isSelectingWithPointer = false;
 
   function normalizeText(text) {
     return String(text || "").replace(/\s+/g, " ").trim();
@@ -241,6 +482,10 @@ function installSelectionToolbar() {
         opacity: 1;
       }
 
+      #${rootId}[data-mode="word"] {
+        width: min(374px, calc(100vw - 28px));
+      }
+
       #${rootId} .kb-selection-card {
         box-sizing: border-box;
         display: grid;
@@ -257,6 +502,62 @@ function installSelectionToolbar() {
           0 3px 12px rgba(17, 24, 39, 0.08);
         backdrop-filter: blur(18px);
         -webkit-backdrop-filter: blur(18px);
+      }
+
+      #${rootId}[data-mode="word"] .kb-selection-card {
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+      }
+
+      #${rootId} .kb-word-panel {
+        box-sizing: border-box;
+        display: none;
+        min-width: 0;
+        gap: 4px;
+        padding: 2px 4px 2px 6px;
+      }
+
+      #${rootId}[data-mode="word"] .kb-word-panel {
+        display: grid;
+      }
+
+      #${rootId} .kb-word-head {
+        box-sizing: border-box;
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      #${rootId} .kb-word-term {
+        overflow: hidden;
+        color: #171717;
+        font: 750 15px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      #${rootId} .kb-word-phonetic {
+        flex: 0 0 auto;
+        color: #8a8d91;
+        font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+
+      #${rootId} .kb-word-definition {
+        display: -webkit-box;
+        overflow: hidden;
+        color: #4f5660;
+        font: 600 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+      }
+
+      #${rootId}[data-mode="selection"] .kb-word-panel,
+      #${rootId}[data-mode="selection"] .kb-wordbook,
+      #${rootId}[data-mode="word"] .kb-selection-input,
+      #${rootId}[data-mode="word"] .kb-selection-excerpt,
+      #${rootId}[data-mode="word"] .kb-selection-ask {
+        display: none;
       }
 
       #${rootId} input {
@@ -315,6 +616,11 @@ function installSelectionToolbar() {
         color: #ffffff;
       }
 
+      #${rootId} .kb-wordbook {
+        background: #161719;
+        color: #ffffff;
+      }
+
       #${rootId} .kb-selection-status {
         box-sizing: border-box;
         display: none;
@@ -353,12 +659,21 @@ function installSelectionToolbar() {
     root.id = rootId;
     root.setAttribute("role", "dialog");
     root.setAttribute("aria-label", "Selection actions");
+    root.dataset.mode = "selection";
     root.innerHTML = `
       <div class="kb-selection-card">
+        <div class="kb-word-panel">
+          <div class="kb-word-head">
+            <span class="kb-word-term"></span>
+            <span class="kb-word-phonetic"></span>
+          </div>
+          <div class="kb-word-definition">查词中...</div>
+        </div>
         <input class="kb-selection-input" type="text" placeholder="写摘录笔记，或输入问题" />
         <div class="kb-selection-actions">
           <button class="kb-selection-excerpt" type="button">✍️ 摘录</button>
           <button class="kb-selection-ask" type="button">✨ 询问</button>
+          <button class="kb-wordbook" type="button">＋ 单词本</button>
         </div>
         <div class="kb-selection-status" aria-live="polite"></div>
       </div>
@@ -366,6 +681,10 @@ function installSelectionToolbar() {
 
     input = root.querySelector(".kb-selection-input");
     status = root.querySelector(".kb-selection-status");
+    wordTerm = root.querySelector(".kb-word-term");
+    wordPhonetic = root.querySelector(".kb-word-phonetic");
+    wordDefinition = root.querySelector(".kb-word-definition");
+    wordbookButton = root.querySelector(".kb-wordbook");
 
     root.addEventListener("mousedown", (event) => {
       event.stopPropagation();
@@ -377,6 +696,7 @@ function installSelectionToolbar() {
 
     root.querySelector(".kb-selection-excerpt").addEventListener("click", () => submitAction("excerpt"));
     root.querySelector(".kb-selection-ask").addEventListener("click", () => submitAction("ask"));
+    wordbookButton.addEventListener("click", saveCurrentWord);
 
     input.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
@@ -392,6 +712,166 @@ function installSelectionToolbar() {
 
     document.documentElement.appendChild(root);
     return root;
+  }
+
+  function isLookupWord(text) {
+    return /^[A-Za-z]+(?:[-'][A-Za-z]+)*$/.test(text);
+  }
+
+  function getReadableBlock(node) {
+    const element = node?.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+
+    if (!(element instanceof HTMLElement)) {
+      return null;
+    }
+
+    return element.closest("p, li, blockquote, figcaption, h1, h2, h3, h4, h5, h6") ||
+      element.closest("article, main, section") ||
+      element;
+  }
+
+  function rangeTextBefore(range, blockElement) {
+    const beforeRange = document.createRange();
+    beforeRange.selectNodeContents(blockElement);
+    beforeRange.setEnd(range.startContainer, range.startOffset);
+    return beforeRange.toString();
+  }
+
+  function rangeTextAfter(range, blockElement) {
+    const afterRange = document.createRange();
+    afterRange.selectNodeContents(blockElement);
+    afterRange.setStart(range.endContainer, range.endOffset);
+    return afterRange.toString();
+  }
+
+  function extractSentence(context, startOffset, exactLength) {
+    const endOffset = startOffset + exactLength;
+
+    if (window.Intl?.Segmenter) {
+      try {
+        const segmenter = new Intl.Segmenter(undefined, { granularity: "sentence" });
+
+        for (const segment of segmenter.segment(context)) {
+          const segmentStart = segment.index;
+          const segmentEnd = segmentStart + segment.segment.length;
+
+          if (startOffset >= segmentStart && endOffset <= segmentEnd) {
+            return normalizeText(segment.segment);
+          }
+        }
+      } catch {
+        // Fall back to punctuation scanning below.
+      }
+    }
+
+    const leftBoundary = Math.max(
+      context.lastIndexOf(".", startOffset - 1),
+      context.lastIndexOf("?", startOffset - 1),
+      context.lastIndexOf("!", startOffset - 1),
+      context.lastIndexOf("。", startOffset - 1),
+      context.lastIndexOf("？", startOffset - 1),
+      context.lastIndexOf("！", startOffset - 1)
+    );
+    const rightCandidates = [".", "?", "!", "。", "？", "！"]
+      .map((mark) => context.indexOf(mark, endOffset))
+      .filter((index) => index >= 0);
+    const sentenceStart = leftBoundary >= 0 ? leftBoundary + 1 : 0;
+    const sentenceEnd = rightCandidates.length > 0 ? Math.min(...rightCandidates) + 1 : context.length;
+
+    return normalizeText(context.slice(sentenceStart, sentenceEnd));
+  }
+
+  function buildWordbookPayload(selection, exact) {
+    if (!selection || selection.rangeCount === 0 || !isLookupWord(exact)) {
+      return null;
+    }
+
+    const range = selection.getRangeAt(0);
+    const blockElement = getReadableBlock(range.startContainer);
+
+    if (!blockElement) {
+      return null;
+    }
+
+    const prefixText = normalizeText(rangeTextBefore(range, blockElement));
+    const suffixText = normalizeText(rangeTextAfter(range, blockElement));
+    const exactText = normalizeText(exact);
+    const context = normalizeText(`${prefixText ? `${prefixText} ` : ""}${exactText}${suffixText ? ` ${suffixText}` : ""}`);
+    const startOffset = prefixText ? prefixText.length + 1 : 0;
+    const sentence = extractSentence(context, startOffset, exactText.length);
+
+    return {
+      word: exactText,
+      sentence: sentence || context,
+      url: window.location.href,
+      title: document.title,
+      createdAt: Date.now(),
+      selector: {
+        exact: exactText,
+        prefix: context.slice(Math.max(0, startOffset - 160), startOffset).trim(),
+        suffix: context.slice(startOffset + exactText.length, startOffset + exactText.length + 160).trim()
+      }
+    };
+  }
+
+  function renderDictionaryResult(result, token) {
+    if (token !== lookupToken || !wordDefinition || !wordPhonetic) {
+      return;
+    }
+
+    if (!result?.installed) {
+      wordPhonetic.textContent = "";
+      wordDefinition.textContent = "本地 ECDICT 未安装";
+      return;
+    }
+
+    if (!result.found) {
+      wordPhonetic.textContent = "";
+      wordDefinition.textContent = "词典未收录";
+      return;
+    }
+
+    wordPhonetic.textContent = result.phonetic ? `/${result.phonetic}/` : "";
+    wordDefinition.textContent = (result.translation || []).join("；") || (result.definition || []).join("; ") || "无释义";
+  }
+
+  function lookupCurrentWord() {
+    if (!wordbookPayload || !window.__knowledgeSelection?.lookupWord) {
+      renderDictionaryResult({ installed: false, found: false }, lookupToken);
+      return;
+    }
+
+    const token = ++lookupToken;
+    wordPhonetic.textContent = "";
+    wordDefinition.textContent = "查词中...";
+
+    window.__knowledgeSelection.lookupWord({ word: wordbookPayload.word })
+      .then((result) => renderDictionaryResult(result, token))
+      .catch(() => renderDictionaryResult({ installed: false, found: false }, token));
+  }
+
+  async function saveCurrentWord() {
+    if (!wordbookPayload || !window.__knowledgeSelection?.saveWord) {
+      return;
+    }
+
+    wakePopover();
+    wordbookButton.textContent = "保存中";
+
+    try {
+      const result = await window.__knowledgeSelection.saveWord(wordbookPayload);
+      status.textContent = result?.duplicate ? "已在单词本" : "已加入单词本";
+      wordbookButton.textContent = "＋ 单词本";
+      root.dataset.state = "sent";
+    } catch {
+      status.textContent = "保存失败";
+      wordbookButton.textContent = "＋ 单词本";
+      root.dataset.state = "sent";
+    }
+
+    window.clearTimeout(restTimer);
+    window.clearTimeout(hideTimer);
+    hideTimer = window.setTimeout(hidePopover, 1100);
   }
 
   function getSelectionRect(selection) {
@@ -472,6 +952,7 @@ function installSelectionToolbar() {
     root.dataset.visible = "false";
     root.dataset.state = "idle";
     root.dataset.resting = "false";
+    wordbookPayload = null;
   }
 
   function wakePopover() {
@@ -527,12 +1008,24 @@ function installSelectionToolbar() {
     }
 
     selectionText = text.slice(0, maxTextLength);
+    wordbookPayload = Date.now() - lastDoubleClickAt < 750 ? buildWordbookPayload(selection, text) : null;
     const popover = ensureRoot();
     popover.dataset.visible = "true";
     popover.dataset.state = "ready";
     popover.dataset.resting = "false";
     status.textContent = "";
-    input.value = "";
+
+    if (wordbookPayload) {
+      popover.dataset.mode = "word";
+      wordTerm.textContent = wordbookPayload.word;
+      wordPhonetic.textContent = "";
+      wordDefinition.textContent = "查词中...";
+      wordbookButton.textContent = "＋ 单词本";
+      lookupCurrentWord();
+    } else {
+      popover.dataset.mode = "selection";
+      input.value = "";
+    }
 
     window.requestAnimationFrame(() => positionPopover(rect));
     scheduleRest();
@@ -576,8 +1069,23 @@ function installSelectionToolbar() {
     selectionTimer = window.setTimeout(showPopover, delay);
   }
 
-  document.addEventListener("selectionchange", () => scheduleShow(120));
-  document.addEventListener("mouseup", () => scheduleShow(40), true);
+  document.addEventListener("selectionchange", () => {
+    if (!isSelectingWithPointer) {
+      scheduleShow(120);
+    }
+  });
+  document.addEventListener("dblclick", () => {
+    lastDoubleClickAt = Date.now();
+    scheduleShow(40);
+  }, true);
+  document.addEventListener("mouseup", () => {
+    const wasSelectingWithPointer = isSelectingWithPointer;
+    isSelectingWithPointer = false;
+
+    if (wasSelectingWithPointer) {
+      scheduleShow(40);
+    }
+  }, true);
   document.addEventListener("keyup", (event) => {
     if (event.key === "Escape") {
       hidePopover();
@@ -587,7 +1095,8 @@ function installSelectionToolbar() {
     scheduleShow(40);
   }, true);
   document.addEventListener("mousedown", (event) => {
-    if (root && !root.contains(event.target)) {
+    if (!root || !root.contains(event.target)) {
+      isSelectingWithPointer = true;
       hidePopover();
     }
   }, true);
@@ -1111,6 +1620,35 @@ function sanitizeSelectionAction(payload) {
   };
 }
 
+function sanitizeWordbookPayload(payload) {
+  const word = truncatePayloadText(payload?.word, 120);
+  const sentence = truncatePayloadText(payload?.sentence, 4000);
+  const exact = truncatePayloadText(payload?.selector?.exact || word, 240);
+
+  if (!word || !sentence || !exact) {
+    return null;
+  }
+
+  const createdAt = Number(payload?.createdAt);
+
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+    word,
+    normalized: normalizeDictionaryWord(word),
+    sentence,
+    source: {
+      url: truncatePayloadText(payload?.url, 2000),
+      title: truncatePayloadText(payload?.title, 240)
+    },
+    selector: {
+      exact,
+      prefix: truncatePayloadText(payload?.selector?.prefix, 500),
+      suffix: truncatePayloadText(payload?.selector?.suffix, 500)
+    },
+    createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
+  };
+}
+
 ipcMain.on("selection:action", (event, payload) => {
   if (!browserView || event.sender !== browserView.webContents) {
     return;
@@ -1123,6 +1661,58 @@ ipcMain.on("selection:action", (event, payload) => {
   }
 
   mainWindow.webContents.send("selection:action", action);
+});
+
+ipcMain.handle("wordbook:lookup", async (_event, payload = {}) => {
+  const word = truncatePayloadText(payload.word, 120);
+
+  if (!word) {
+    return {
+      installed: false,
+      found: false,
+      source: "ECDICT"
+    };
+  }
+
+  return lookupDictionaryWord(word);
+});
+
+ipcMain.handle("wordbook:save", async (event, payload = {}) => {
+  if (!browserView || event.sender !== browserView.webContents) {
+    throw new Error("INVALID_WORDBOOK_SENDER");
+  }
+
+  const entry = sanitizeWordbookPayload(payload);
+
+  if (!entry) {
+    throw new Error("INVALID_WORDBOOK_ENTRY");
+  }
+
+  const wordbook = await readWordbook();
+  const existing = wordbook.entries.find((item) =>
+    item.normalized === entry.normalized &&
+    item.sentence === entry.sentence &&
+    item.source?.url === entry.source.url
+  );
+
+  if (!existing) {
+    wordbook.entries.unshift(entry);
+    await writeWordbook(wordbook);
+  }
+
+  const savedEntry = existing || entry;
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("wordbook:saved", {
+      ...savedEntry,
+      duplicate: Boolean(existing)
+    });
+  }
+
+  return {
+    entry: savedEntry,
+    duplicate: Boolean(existing)
+  };
 });
 
 app.whenReady().then(() => {
