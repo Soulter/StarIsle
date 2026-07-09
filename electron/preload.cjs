@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     getOpenAIConfig: () => ipcRenderer.invoke("settings:get-openai-config"),
     saveOpenAIKey: (apiKey) => ipcRenderer.invoke("settings:save-openai-key", apiKey),
     saveOpenAIBase: (apiBase) => ipcRenderer.invoke("settings:save-openai-base", apiBase),
+    saveOpenAIModel: (model) => ipcRenderer.invoke("settings:save-openai-model", model),
     clearOpenAIKey: () => ipcRenderer.invoke("settings:clear-openai-key")
   },
   browser: {
@@ -28,6 +29,12 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   translation: {
     translateVisible: (options) => ipcRenderer.invoke("translation:translate-visible", options),
     clear: () => ipcRenderer.invoke("translation:clear")
+  },
+  wallpaper: {
+    getSettings: () => ipcRenderer.invoke("wallpaper:get-settings"),
+    saveSettings: (settings) => ipcRenderer.invoke("wallpaper:save-settings", settings),
+    chooseLocalImage: () => ipcRenderer.invoke("wallpaper:choose-local-image"),
+    getBingDailyImage: () => ipcRenderer.invoke("wallpaper:get-bing-daily-image")
   },
   selection: {
     onAction: (listener) => {

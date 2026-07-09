@@ -6,12 +6,21 @@
 - `e20fb6d` Add immersive translation controls
 - `2e017a0` Add selection action popover
 - `a9e5b98` Add local wordbook capture
+- `fa08e11` Refine reading artifacts and collection UI
 
 ## Implemented Surface
 
 - Electron app with a restrained browser shell.
 - Main sections: `Read`, `Collection`, `Explore`.
+- Sidebar bottom has `Settings`.
 - `Read` owns both the home omnibox and embedded browser view.
+- Home uses Bing daily image as the background, fetched through Electron main process, with a renderer image fallback while an older preload is still running.
+- Home wallpaper can be toggled from the top-right control.
+- Home wallpaper fades in after the image has loaded.
+- Bing daily image metadata is shown as a low-emphasis bottom-right photo credit when available.
+- Settings owns model BYOK configuration: OpenAI key, API base, and default model.
+- Settings owns home wallpaper configuration: hidden/shown, Bing daily image, or local image.
+- Local wallpaper images are copied into Electron user data and served through the internal `kb-image://wallpaper/...` protocol when the updated preload is available.
 - Embedded page is rendered with Electron `WebContentsView`.
 - Native browser bounds are driven by renderer-measured sidebar, toolbar, and AI panel width.
 

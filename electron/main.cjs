@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net } = require("electron");
+const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net, dialog } = require("electron");
 const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -13,6 +13,7 @@ const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const ARTICLE_IMAGE_PROTOCOL = "kb-image";
 const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
+const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -60,6 +61,10 @@ function getArticleImagesDir() {
 
 function getArticleFaviconsDir() {
   return path.join(app.getPath("userData"), "article-favicons");
+}
+
+function getWallpaperImagesDir() {
+  return path.join(app.getPath("userData"), "wallpapers");
 }
 
 async function readSettings() {
@@ -124,9 +129,129 @@ function normalizeOpenAIBase(value) {
   return text.replace(/\/(?:responses|chat\/completions)\/?$/, "").replace(/\/+$/, "");
 }
 
+function normalizeOpenAIModel(value) {
+  const text = String(value || "").trim();
+  return text || DEFAULT_AI_MODEL;
+}
+
 async function getOpenAIBase() {
   const settings = await readSettings();
   return normalizeOpenAIBase(settings.openaiBase);
+}
+
+async function getOpenAIModel() {
+  const settings = await readSettings();
+  return normalizeOpenAIModel(settings.openaiModel);
+}
+
+function createWallpaperLocalUrl(fileName) {
+  return fileName ? `${ARTICLE_IMAGE_PROTOCOL}://wallpaper/${encodeURIComponent(fileName)}` : "";
+}
+
+function normalizeWallpaperSettings(value = {}) {
+  const source = value.source === "local" ? "local" : "bing-daily";
+  const localFileName = value.localFileName && value.localFileName === path.basename(value.localFileName)
+    ? value.localFileName
+    : "";
+
+  return {
+    enabled: value.enabled !== false,
+    source,
+    localFileName,
+    localOriginalName: String(value.localOriginalName || ""),
+    localUrl: createWallpaperLocalUrl(localFileName)
+  };
+}
+
+async function getWallpaperSettings() {
+  const settings = await readSettings();
+  return normalizeWallpaperSettings(settings.wallpaper);
+}
+
+function getBingMarket() {
+  const locale = app.getLocale() || "en-US";
+
+  return /^[a-z]{2}-[A-Z]{2}$/.test(locale) ? locale : "en-US";
+}
+
+async function getBingDailyImage() {
+  const endpoint = new URL("https://www.bing.com/HPImageArchive.aspx");
+  endpoint.searchParams.set("format", "js");
+  endpoint.searchParams.set("idx", "0");
+  endpoint.searchParams.set("n", "1");
+  endpoint.searchParams.set("mkt", getBingMarket());
+
+  const response = await fetch(endpoint.toString(), {
+    headers: {
+      Accept: "application/json"
+    }
+  });
+
+  if (!response.ok) {
+    throw new Error(`BING_IMAGE_FAILED:${response.status}`);
+  }
+
+  const data = await response.json();
+  const image = Array.isArray(data.images) ? data.images[0] : null;
+
+  if (!image?.url) {
+    throw new Error("BING_IMAGE_MISSING");
+  }
+
+  return {
+    url: new URL(image.url, "https://www.bing.com").toString(),
+    title: image.title || "",
+    copyright: image.copyright || "",
+    copyrightLink: image.copyrightlink ? new URL(image.copyrightlink, "https://www.bing.com").toString() : ""
+  };
+}
+
+async function chooseLocalWallpaperImage() {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Choose wallpaper",
+    properties: ["openFile"],
+    filters: [
+      {
+        name: "Images",
+        extensions: Array.from(WALLPAPER_IMAGE_EXTENSIONS)
+      }
+    ]
+  });
+
+  if (result.canceled || !result.filePaths[0]) {
+    return {
+      cancelled: true,
+      settings: await getWallpaperSettings()
+    };
+  }
+
+  const sourcePath = result.filePaths[0];
+  const extension = path.extname(sourcePath).replace(".", "").toLowerCase();
+
+  if (!WALLPAPER_IMAGE_EXTENSIONS.has(extension)) {
+    throw new Error("WALLPAPER_IMAGE_UNSUPPORTED");
+  }
+
+  const normalizedExtension = extension === "jpeg" ? "jpg" : extension;
+  const fileName = `home-${Date.now()}-${hashText(sourcePath)}.${normalizedExtension}`;
+  const destinationPath = path.join(getWallpaperImagesDir(), fileName);
+
+  await fs.mkdir(getWallpaperImagesDir(), { recursive: true });
+  await fs.copyFile(sourcePath, destinationPath);
+
+  const settings = await readSettings();
+  settings.wallpaper = {
+    enabled: true,
+    source: "local",
+    localFileName: fileName,
+    localOriginalName: path.basename(sourcePath)
+  };
+  await writeSettings(settings);
+
+  return {
+    cancelled: false,
+    settings: normalizeWallpaperSettings(settings.wallpaper)
+  };
 }
 
 function getDictionaryPaths() {
@@ -2160,7 +2285,8 @@ function registerArticleImageProtocol() {
       const fileName = decodeURIComponent(requestUrl.pathname.replace(/^\/+/, ""));
       const directoryByHost = {
         article: getArticleImagesDir(),
-        favicon: getArticleFaviconsDir()
+        favicon: getArticleFaviconsDir(),
+        wallpaper: getWallpaperImagesDir()
       };
       const directoryGetter = directoryByHost[requestUrl.hostname];
 
@@ -2256,7 +2382,8 @@ ipcMain.handle("settings:has-openai-key", async () => {
 ipcMain.handle("settings:get-openai-config", async () => {
   return {
     hasKey: Boolean(await getOpenAIKey()),
-    apiBase: await getOpenAIBase()
+    apiBase: await getOpenAIBase(),
+    model: await getOpenAIModel()
   };
 });
 
@@ -2295,6 +2422,41 @@ ipcMain.handle("settings:save-openai-base", async (_event, apiBase) => {
   };
 });
 
+ipcMain.handle("settings:save-openai-model", async (_event, model) => {
+  const settings = await readSettings();
+  settings.openaiModel = normalizeOpenAIModel(model);
+  await writeSettings(settings);
+
+  return {
+    model: settings.openaiModel
+  };
+});
+
+ipcMain.handle("wallpaper:get-settings", async () => {
+  return getWallpaperSettings();
+});
+
+ipcMain.handle("wallpaper:save-settings", async (_event, nextSettings = {}) => {
+  const settings = await readSettings();
+  const currentWallpaper = normalizeWallpaperSettings(settings.wallpaper);
+
+  settings.wallpaper = normalizeWallpaperSettings({
+    ...currentWallpaper,
+    ...nextSettings
+  });
+  await writeSettings(settings);
+
+  return normalizeWallpaperSettings(settings.wallpaper);
+});
+
+ipcMain.handle("wallpaper:choose-local-image", async () => {
+  return chooseLocalWallpaperImage();
+});
+
+ipcMain.handle("wallpaper:get-bing-daily-image", async () => {
+  return getBingDailyImage();
+});
+
 ipcMain.handle("translation:translate-visible", async (_event, options = {}) => {
   if (!browserVisible || !browserView) {
     throw new Error("BROWSER_NOT_OPEN");
@@ -2315,7 +2477,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
   const translated = await translateBlocksWithOpenAI({
     blocks,
     targetLanguage: options.targetLanguage || "Simplified Chinese",
-    model: options.model || "gpt-5.4-mini"
+    model: options.model || await getOpenAIModel()
   });
 
   const translations = (translated.translations || []).filter((item) =>
@@ -2411,6 +2573,7 @@ async function answerSelectionQuestion({ article, selectedText, question }) {
   }
 
   const apiBase = await getOpenAIBase();
+  const model = await getOpenAIModel();
   const response = await fetch(`${apiBase}/chat/completions`, {
     method: "POST",
     headers: {
@@ -2418,7 +2581,7 @@ async function answerSelectionQuestion({ article, selectedText, question }) {
       Authorization: `Bearer ${apiKey}`
     },
     body: JSON.stringify({
-      model: DEFAULT_AI_MODEL,
+      model,
       messages: [
         {
           role: "system",

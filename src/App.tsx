@@ -6,6 +6,7 @@ import {
   Compass,
   Globe2,
   Home,
+  ImageOff,
   KeyRound,
   Library,
   Languages,
@@ -14,27 +15,45 @@ import {
   Quote,
   RefreshCw,
   Search,
+  Settings as SettingsIcon,
   ShieldPlus,
   StopCircle,
-  Trash2
+  Trash2,
+  Upload,
+  Wallpaper
 } from "lucide-react";
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
 
 import { normalizeInputToUrl } from "./lib/url";
 
 type ReadRoute = { name: "home" } | { name: "browser"; url: string };
-type AppRoute = ReadRoute | { name: "collection" } | { name: "explore" };
+type AppRoute = ReadRoute | { name: "collection" } | { name: "explore" } | { name: "settings" };
 type CollectionTab = "articles" | "excerpts" | "words" | "aiChats";
 type PanelTab = "assistant" | "excerpts" | "history";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
+type WallpaperSource = "bing-daily" | "local";
 
 type RecentItem = {
   url: string;
   host: string;
 };
 
-const wallpaperMode: WallpaperMode = "plain";
+type HomeWallpaper = {
+  url: string;
+  title: string;
+  copyright: string;
+  copyrightLink: string;
+};
+
+const wallpaperMode: WallpaperMode = "bing-daily";
 const defaultOpenAIBase = "https://api.openai.com/v1";
+const defaultOpenAIModel = "gpt-5.4-mini";
+const openAIModelKey = "starisle:openai-model";
+const fallbackBingDailyImageUrl = "https://bingw.jasonzeng.dev/?resolution=1920x1080&index=0";
+const fallbackBingDailyMetadataUrl = "https://bingw.jasonzeng.dev/?resolution=1920x1080&index=0&format=json";
+const legacyHomeWallpaperEnabledKey = "starisle:home-wallpaper-enabled";
+const homeWallpaperSettingsKey = "starisle:home-wallpaper-settings";
 
 function formatTimestamp(value?: number) {
   if (!value) {
@@ -51,6 +70,60 @@ function formatTimestamp(value?: number) {
 
 function clipText(value = "", maxLength = 220) {
   return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
+}
+
+function normalizeWallpaperSettings(value: Partial<WallpaperSettings> = {}): WallpaperSettings {
+  const source: WallpaperSource = value.source === "local" ? "local" : "bing-daily";
+
+  return {
+    enabled: value.enabled !== false,
+    source,
+    localFileName: value.localFileName || "",
+    localOriginalName: value.localOriginalName || "",
+    localUrl: value.localUrl || ""
+  };
+}
+
+function getInitialHomeWallpaperSettings(): WallpaperSettings {
+  try {
+    const raw = window.localStorage.getItem(homeWallpaperSettingsKey);
+
+    if (raw) {
+      return normalizeWallpaperSettings(JSON.parse(raw));
+    }
+  } catch {
+    // Fall back to the legacy boolean below.
+  }
+
+  return normalizeWallpaperSettings({
+    enabled: window.localStorage.getItem(legacyHomeWallpaperEnabledKey) !== "false",
+    source: "bing-daily"
+  });
+}
+
+function persistHomeWallpaperSettings(settings: WallpaperSettings) {
+  window.localStorage.setItem(homeWallpaperSettingsKey, JSON.stringify(settings));
+  window.localStorage.setItem(legacyHomeWallpaperEnabledKey, settings.enabled ? "true" : "false");
+}
+
+function normalizeFallbackWallpaper(data: {
+  url?: string;
+  title?: string;
+  copyright?: string;
+  copyrightlink?: string;
+  copyright_link?: string;
+  copyrightLink?: string;
+}): HomeWallpaper | null {
+  if (!data.url) {
+    return null;
+  }
+
+  return {
+    url: data.url,
+    title: data.title || "",
+    copyright: data.copyright || "",
+    copyrightLink: data.copyrightLink || data.copyrightlink || data.copyright_link || ""
+  };
 }
 
 function createTemporaryThread(payload: SelectionAction, answer: string): AIThread {
@@ -88,6 +161,21 @@ function App() {
   const [lastReadRoute, setLastReadRoute] = useState<ReadRoute>({ name: "home" });
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
   const [notice, setNotice] = useState("");
+  const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
+
+  function applyWallpaperSettings(nextSettings: WallpaperSettings) {
+    const normalized = normalizeWallpaperSettings(nextSettings);
+
+    setWallpaperSettings(normalized);
+    persistHomeWallpaperSettings(normalized);
+    void window.knowledgeBrowser?.wallpaper?.saveSettings?.(normalized);
+  }
+
+  useEffect(() => {
+    window.knowledgeBrowser?.wallpaper?.getSettings?.().then((settings) => {
+      applyWallpaperSettings(settings);
+    });
+  }, []);
 
   useEffect(() => {
     function syncNativeBrowserLayout() {
@@ -137,19 +225,22 @@ function App() {
   }
 
   return (
-    <main className={`app app--${wallpaperMode}`}>
+    <main className={`app app--${wallpaperMode} app--${route.name}`}>
       <AppSidebar
-        activeRoute={route.name === "collection" ? "collection" : route.name === "explore" ? "explore" : "read"}
+        activeRoute={route.name === "collection" ? "collection" : route.name === "explore" ? "explore" : route.name === "settings" ? "settings" : "read"}
         onGoRead={() => setRoute(lastReadRoute)}
         onGoCollection={() => setRoute({ name: "collection" })}
         onGoExplore={() => setRoute({ name: "explore" })}
+        onGoSettings={() => setRoute({ name: "settings" })}
       />
 
       {route.name === "home" ? (
         <HomePage
           notice={notice}
           recentItems={recentItems}
+          wallpaperSettings={wallpaperSettings}
           onOpenUrl={openUrl}
+          onWallpaperSettingsChange={applyWallpaperSettings}
         />
       ) : route.name === "browser" ? (
         <BrowserPage
@@ -162,21 +253,27 @@ function App() {
         />
       ) : route.name === "collection" ? (
         <CollectionPage onOpenUrl={openUrl} />
-      ) : (
+      ) : route.name === "explore" ? (
         <ExplorePage />
+      ) : (
+        <SettingsPage
+          wallpaperSettings={wallpaperSettings}
+          onWallpaperSettingsChange={applyWallpaperSettings}
+        />
       )}
     </main>
   );
 }
 
 type AppSidebarProps = {
-  activeRoute: "read" | "collection" | "explore";
+  activeRoute: "read" | "collection" | "explore" | "settings";
   onGoRead: () => void;
   onGoCollection: () => void;
   onGoExplore: () => void;
+  onGoSettings: () => void;
 };
 
-function AppSidebar({ activeRoute, onGoRead, onGoCollection, onGoExplore }: AppSidebarProps) {
+function AppSidebar({ activeRoute, onGoRead, onGoCollection, onGoExplore, onGoSettings }: AppSidebarProps) {
   return (
     <aside className="app-sidebar" aria-label="Primary">
       <div className="sidebar-brand" aria-label="StarIsle">
@@ -210,6 +307,15 @@ function AppSidebar({ activeRoute, onGoRead, onGoCollection, onGoExplore }: AppS
         <Compass size={16} strokeWidth={1.9} />
         Explore
       </button>
+      <button
+        className={activeRoute === "settings" ? "sidebar-item sidebar-item--active sidebar-item--settings" : "sidebar-item sidebar-item--settings"}
+        type="button"
+        aria-current={activeRoute === "settings" ? "page" : undefined}
+        onClick={onGoSettings}
+      >
+        <SettingsIcon size={16} strokeWidth={1.9} />
+        Settings
+      </button>
     </aside>
   );
 }
@@ -217,12 +323,103 @@ function AppSidebar({ activeRoute, onGoRead, onGoCollection, onGoExplore }: AppS
 type HomePageProps = {
   notice: string;
   recentItems: RecentItem[];
+  wallpaperSettings: WallpaperSettings;
   onOpenUrl: (input: string) => void;
+  onWallpaperSettingsChange: (settings: WallpaperSettings) => void;
 };
 
-function HomePage({ notice, recentItems, onOpenUrl }: HomePageProps) {
+function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpaperSettingsChange }: HomePageProps) {
   const [inputValue, setInputValue] = useState("");
+  const [wallpaper, setWallpaper] = useState<HomeWallpaper | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const wallpaperUrl = wallpaperSettings.enabled
+    ? wallpaperSettings.source === "local"
+      ? wallpaperSettings.localUrl || ""
+      : wallpaper?.url || ""
+    : "";
+  const hasWallpaperMetadata = wallpaperSettings.source === "bing-daily" && Boolean(wallpaperUrl && (wallpaper?.title || wallpaper?.copyright));
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!wallpaperSettings.enabled || wallpaperSettings.source !== "bing-daily") {
+      setWallpaper(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const wallpaperRequest = window.knowledgeBrowser?.wallpaper?.getBingDailyImage?.();
+
+    function loadWallpaper(candidate: HomeWallpaper) {
+      const image = new Image();
+
+      image.onload = () => {
+        if (!cancelled) {
+          setWallpaper(candidate);
+        }
+      };
+      image.onerror = () => {
+        if (!cancelled) {
+          setWallpaper(null);
+        }
+      };
+      image.src = candidate.url;
+    }
+
+    function loadFallbackWallpaper() {
+      fetch(fallbackBingDailyMetadataUrl)
+        .then((response) => response.json())
+        .then((data) => {
+          const candidate = normalizeFallbackWallpaper(data);
+
+          if (!cancelled && candidate) {
+            loadWallpaper(candidate);
+          } else if (!cancelled) {
+            loadWallpaper({
+              url: fallbackBingDailyImageUrl,
+              title: "",
+              copyright: "",
+              copyrightLink: ""
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            loadWallpaper({
+              url: fallbackBingDailyImageUrl,
+              title: "",
+              copyright: "",
+              copyrightLink: ""
+            });
+          }
+        });
+    }
+
+    if (!wallpaperRequest) {
+      loadFallbackWallpaper();
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    wallpaperRequest
+      .then((image) => {
+        if (!cancelled && image?.url) {
+          loadWallpaper(image);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          loadFallbackWallpaper();
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [wallpaperSettings.enabled, wallpaperSettings.source]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -247,10 +444,57 @@ function HomePage({ notice, recentItems, onOpenUrl }: HomePageProps) {
     onOpenUrl(value);
   }
 
+  function toggleWallpaper() {
+    onWallpaperSettingsChange({
+      ...wallpaperSettings,
+      enabled: !wallpaperSettings.enabled
+    });
+  }
+
   return (
-    <section className="home-page" aria-label="New tab">
+    <section
+      className="home-page"
+      aria-label="New tab"
+      data-has-wallpaper={wallpaperUrl ? "true" : "false"}
+    >
+      {wallpaperUrl ? (
+        <div
+          key={wallpaperUrl}
+          className="home-wallpaper"
+          aria-hidden="true"
+          style={{ backgroundImage: `url("${wallpaperUrl}")` }}
+        />
+      ) : null}
+
+      <div className="wallpaper-panel">
+        <button
+          className="wallpaper-toggle"
+          type="button"
+          aria-label={wallpaperSettings.enabled ? "Hide wallpaper" : "Show wallpaper"}
+          title={wallpaperSettings.enabled ? "Hide wallpaper" : "Show wallpaper"}
+          onClick={toggleWallpaper}
+        >
+          {wallpaperSettings.enabled ? <ImageOff size={16} strokeWidth={1.9} /> : <Wallpaper size={16} strokeWidth={1.9} />}
+        </button>
+      </div>
+
+      {hasWallpaperMetadata ? (
+        <div className="wallpaper-credit" aria-label="Bing daily image credit">
+          {wallpaper?.title ? <span className="wallpaper-credit__title">{wallpaper.title}</span> : null}
+          {wallpaper?.copyright ? (
+            wallpaper.copyrightLink ? (
+              <a href={wallpaper.copyrightLink} target="_blank" rel="noreferrer">
+                {wallpaper.copyright}
+              </a>
+            ) : (
+              <span>{wallpaper.copyright}</span>
+            )
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="home-page__center">
-        <h1 className="welcome">What are we reading?</h1>
+        {!wallpaperUrl ? <h1 className="welcome">What are we reading?</h1> : null}
 
         <Omnibox
           inputRef={inputRef}
@@ -507,6 +751,292 @@ function ExplorePage() {
   );
 }
 
+type SettingsPageProps = {
+  wallpaperSettings: WallpaperSettings;
+  onWallpaperSettingsChange: (settings: WallpaperSettings) => void;
+};
+
+function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: SettingsPageProps) {
+  const fallbackFileInputRef = useRef<HTMLInputElement>(null);
+  const objectUrlRef = useRef("");
+  const [hasOpenAIKey, setHasOpenAIKey] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [apiBase, setApiBase] = useState(defaultOpenAIBase);
+  const [openAIModel, setOpenAIModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
+  const [settingsStatus, setSettingsStatus] = useState("");
+  const [wallpaperStatus, setWallpaperStatus] = useState("");
+
+  useEffect(() => {
+    window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
+      setHasOpenAIKey(result.hasKey);
+      setApiBase(result.apiBase || defaultOpenAIBase);
+      setOpenAIModel(result.model || window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
+      window.localStorage.setItem(openAIModelKey, result.model || defaultOpenAIModel);
+    });
+
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+    };
+  }, []);
+
+  function updateWallpaperSettings(patch: Partial<WallpaperSettings>) {
+    onWallpaperSettingsChange(normalizeWallpaperSettings({
+      ...wallpaperSettings,
+      ...patch
+    }));
+  }
+
+  async function saveOpenAIKey() {
+    if (!apiKeyInput.trim()) {
+      setSettingsStatus("Enter an OpenAI API key.");
+      return;
+    }
+
+    try {
+      await window.knowledgeBrowser?.settings.saveOpenAIKey(apiKeyInput);
+      setHasOpenAIKey(true);
+      setApiKeyInput("");
+      setSettingsStatus("OpenAI key saved.");
+    } catch {
+      setSettingsStatus("Could not save OpenAI key.");
+    }
+  }
+
+  async function clearOpenAIKey() {
+    await window.knowledgeBrowser?.settings.clearOpenAIKey();
+    setHasOpenAIKey(false);
+    setApiKeyInput("");
+    setSettingsStatus("OpenAI key cleared.");
+  }
+
+  async function saveOpenAIBase() {
+    try {
+      const result = await window.knowledgeBrowser?.settings.saveOpenAIBase(apiBase);
+      setApiBase(result?.apiBase || defaultOpenAIBase);
+      setSettingsStatus("API base saved.");
+    } catch {
+      setSettingsStatus("Could not save API base.");
+    }
+  }
+
+  async function saveOpenAIModel() {
+    const nextModel = openAIModel.trim() || defaultOpenAIModel;
+
+    try {
+      const result = await window.knowledgeBrowser?.settings.saveOpenAIModel?.(nextModel);
+      const savedModel = result?.model || nextModel;
+
+      setOpenAIModel(savedModel);
+      window.localStorage.setItem(openAIModelKey, savedModel);
+      setSettingsStatus("Model saved.");
+    } catch {
+      setSettingsStatus("Could not save model.");
+    }
+  }
+
+  async function chooseLocalWallpaper() {
+    try {
+      const result = await window.knowledgeBrowser?.wallpaper?.chooseLocalImage?.();
+
+      if (result?.cancelled) {
+        return;
+      }
+
+      if (result?.settings) {
+        onWallpaperSettingsChange(normalizeWallpaperSettings(result.settings));
+        setWallpaperStatus("Local wallpaper selected.");
+        return;
+      }
+    } catch {
+      setWallpaperStatus("Could not choose local wallpaper.");
+      return;
+    }
+
+    fallbackFileInputRef.current?.click();
+  }
+
+  function handleFallbackLocalWallpaper(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+
+    if (!file) {
+      return;
+    }
+
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    objectUrlRef.current = objectUrl;
+    updateWallpaperSettings({
+      enabled: true,
+      source: "local",
+      localOriginalName: file.name,
+      localUrl: objectUrl
+    });
+    setWallpaperStatus("Local wallpaper selected for this session.");
+    event.target.value = "";
+  }
+
+  return (
+    <section className="settings-page" aria-label="Settings">
+      <div className="settings-shell">
+        <header className="collection-header">
+          <h1>Settings</h1>
+        </header>
+
+        <div className="settings-list">
+          <section className="settings-section" aria-labelledby="settings-model">
+            <div className="settings-section__head">
+              <h2 id="settings-model">Model</h2>
+              <p>{hasOpenAIKey ? "OpenAI key saved" : "No OpenAI key saved"}</p>
+            </div>
+
+            <div className="settings-field">
+              <label htmlFor="settings-openai-key">OpenAI key</label>
+              <div className="settings-row">
+                <input
+                  id="settings-openai-key"
+                  className="panel-input"
+                  type="password"
+                  value={apiKeyInput}
+                  placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
+                  onChange={(event) => setApiKeyInput(event.target.value)}
+                />
+                <button className="panel-icon-button" type="button" aria-label="Save key" title="Save key" onClick={saveOpenAIKey}>
+                  <KeyRound size={16} strokeWidth={1.9} />
+                </button>
+              </div>
+              {hasOpenAIKey ? (
+                <button className="panel-link-button" type="button" onClick={clearOpenAIKey}>
+                  Clear key
+                </button>
+              ) : null}
+            </div>
+
+            <div className="settings-field">
+              <label htmlFor="settings-openai-base">API base</label>
+              <div className="settings-row">
+                <input
+                  id="settings-openai-base"
+                  className="panel-input"
+                  value={apiBase}
+                  placeholder={defaultOpenAIBase}
+                  spellCheck={false}
+                  onChange={(event) => setApiBase(event.target.value)}
+                />
+                <button className="panel-icon-button" type="button" aria-label="Save API base" title="Save API base" onClick={saveOpenAIBase}>
+                  <KeyRound size={16} strokeWidth={1.9} />
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-field">
+              <label htmlFor="settings-openai-model">Default model</label>
+              <div className="settings-row">
+                <input
+                  id="settings-openai-model"
+                  className="panel-input"
+                  value={openAIModel}
+                  placeholder={defaultOpenAIModel}
+                  spellCheck={false}
+                  onChange={(event) => setOpenAIModel(event.target.value)}
+                />
+                <button className="panel-icon-button" type="button" aria-label="Save model" title="Save model" onClick={saveOpenAIModel}>
+                  <KeyRound size={16} strokeWidth={1.9} />
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-status" role="status" aria-live="polite">
+              {settingsStatus}
+            </div>
+          </section>
+
+          <section className="settings-section" aria-labelledby="settings-wallpaper">
+            <div className="settings-section__head">
+              <h2 id="settings-wallpaper">Wallpaper</h2>
+              <p>{wallpaperSettings.enabled ? "Shown on Read home" : "Hidden on Read home"}</p>
+            </div>
+
+            <div className="settings-field">
+              <label>Show wallpaper</label>
+              <div className="segmented-control" role="group" aria-label="Show wallpaper">
+                <button
+                  className={wallpaperSettings.enabled ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                  type="button"
+                  onClick={() => updateWallpaperSettings({ enabled: true })}
+                >
+                  Yes
+                </button>
+                <button
+                  className={!wallpaperSettings.enabled ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                  type="button"
+                  onClick={() => updateWallpaperSettings({ enabled: false })}
+                >
+                  No
+                </button>
+              </div>
+            </div>
+
+            {wallpaperSettings.enabled ? (
+              <>
+                <div className="settings-field">
+                  <label>Source</label>
+                  <div className="segmented-control segmented-control--wide" role="group" aria-label="Wallpaper source">
+                    <button
+                      className={wallpaperSettings.source === "bing-daily" ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                      type="button"
+                      onClick={() => updateWallpaperSettings({ source: "bing-daily" })}
+                    >
+                      Bing daily image
+                    </button>
+                    <button
+                      className={wallpaperSettings.source === "local" ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                      type="button"
+                      onClick={() => updateWallpaperSettings({ source: "local" })}
+                    >
+                      Local image
+                    </button>
+                  </div>
+                </div>
+
+                {wallpaperSettings.source === "local" ? (
+                  <div className="settings-field">
+                    <label>Local image</label>
+                    <div className="settings-row settings-row--local">
+                      <div className="settings-local-name">
+                        {wallpaperSettings.localOriginalName || wallpaperSettings.localFileName || "No image selected"}
+                      </div>
+                      <button className="settings-secondary-button" type="button" onClick={chooseLocalWallpaper}>
+                        <Upload size={15} strokeWidth={1.9} />
+                        Choose
+                      </button>
+                    </div>
+                    <input
+                      ref={fallbackFileInputRef}
+                      className="settings-file-input"
+                      type="file"
+                      accept="image/*"
+                      onChange={handleFallbackLocalWallpaper}
+                    />
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+
+            <div className="settings-status" role="status" aria-live="polite">
+              {wallpaperStatus}
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function getHostLabel(value: string) {
   try {
     return new URL(value).host;
@@ -533,11 +1063,8 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
   const [isLoading, setIsLoading] = useState(true);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>("assistant");
-  const [hasOpenAIKey, setHasOpenAIKey] = useState(false);
-  const [apiKeyInput, setApiKeyInput] = useState("");
-  const [apiBase, setApiBase] = useState(defaultOpenAIBase);
   const [targetLanguage, setTargetLanguage] = useState("Simplified Chinese");
-  const [translationModel, setTranslationModel] = useState("gpt-5.4-mini");
+  const [translationModel, setTranslationModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
   const [translationBusy, setTranslationBusy] = useState(false);
   const [translationAutoEnabled, setTranslationAutoEnabled] = useState(false);
   const [translationStatus, setTranslationStatus] = useState("");
@@ -643,8 +1170,10 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
 
   useEffect(() => {
     window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
-      setHasOpenAIKey(result.hasKey);
-      setApiBase(result.apiBase || defaultOpenAIBase);
+      const model = result.model || window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel;
+
+      setTranslationModel(model);
+      window.localStorage.setItem(openAIModelKey, model);
     });
   }, []);
 
@@ -692,40 +1221,6 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
     setCurrentUrl(normalized);
     setAddressInput(normalized);
     onOpenUrl(normalized);
-  }
-
-  async function saveOpenAIKey() {
-    if (!apiKeyInput.trim()) {
-      setTranslationStatus("Enter an OpenAI API key.");
-      return;
-    }
-
-    try {
-      await window.knowledgeBrowser?.settings.saveOpenAIKey(apiKeyInput);
-      setHasOpenAIKey(true);
-      setApiKeyInput("");
-      setTranslationStatus("OpenAI key saved.");
-    } catch {
-      setTranslationStatus("Could not save OpenAI key.");
-    }
-  }
-
-  async function clearOpenAIKey() {
-    setTranslationAutoEnabled(false);
-    await window.knowledgeBrowser?.settings.clearOpenAIKey();
-    setHasOpenAIKey(false);
-    setApiKeyInput("");
-    setTranslationStatus("OpenAI key cleared.");
-  }
-
-  async function saveOpenAIBase() {
-    try {
-      const result = await window.knowledgeBrowser?.settings.saveOpenAIBase(apiBase);
-      setApiBase(result?.apiBase || defaultOpenAIBase);
-      setTranslationStatus("API base saved.");
-    } catch {
-      setTranslationStatus("Could not save API base.");
-    }
   }
 
   async function translateVisibleArea(options: { silent?: boolean } = {}) {
@@ -904,61 +1399,12 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
                 <section className="panel-section">
                   <div className="selection-feed__title">Translation</div>
                   <div className="translate-field">
-                    <label htmlFor="openai-key">OpenAI key</label>
-                    <div className="translate-row">
-                      <input
-                        id="openai-key"
-                        className="panel-input"
-                        type="password"
-                        value={apiKeyInput}
-                        placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
-                        onChange={(event) => setApiKeyInput(event.target.value)}
-                      />
-                      <button className="panel-icon-button" type="button" aria-label="Save key" title="Save key" onClick={saveOpenAIKey}>
-                        <KeyRound size={16} strokeWidth={1.9} />
-                      </button>
-                    </div>
-                    {hasOpenAIKey ? (
-                      <button className="panel-link-button" type="button" onClick={clearOpenAIKey}>
-                        Clear key
-                      </button>
-                    ) : null}
-                  </div>
-
-                  <div className="translate-field">
                     <label htmlFor="target-language">Target</label>
                     <input
                       id="target-language"
                       className="panel-input"
                       value={targetLanguage}
                       onChange={(event) => setTargetLanguage(event.target.value)}
-                    />
-                  </div>
-
-                  <div className="translate-field">
-                    <label htmlFor="openai-base">API base</label>
-                    <div className="translate-row">
-                      <input
-                        id="openai-base"
-                        className="panel-input"
-                        value={apiBase}
-                        placeholder={defaultOpenAIBase}
-                        spellCheck={false}
-                        onChange={(event) => setApiBase(event.target.value)}
-                      />
-                      <button className="panel-icon-button" type="button" aria-label="Save API base" title="Save API base" onClick={saveOpenAIBase}>
-                        <KeyRound size={16} strokeWidth={1.9} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="translate-field">
-                    <label htmlFor="translation-model">Model</label>
-                    <input
-                      id="translation-model"
-                      className="panel-input"
-                      value={translationModel}
-                      onChange={(event) => setTranslationModel(event.target.value)}
                     />
                   </div>
 

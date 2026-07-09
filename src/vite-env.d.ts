@@ -121,14 +121,23 @@ declare global {
     };
   };
 
+  type WallpaperSettings = {
+    enabled: boolean;
+    source: "bing-daily" | "local";
+    localFileName?: string;
+    localOriginalName?: string;
+    localUrl?: string;
+  };
+
   interface Window {
     knowledgeBrowser?: {
       platform: NodeJS.Platform;
       settings: {
         hasOpenAIKey: () => Promise<boolean>;
-        getOpenAIConfig: () => Promise<{ hasKey: boolean; apiBase: string }>;
+        getOpenAIConfig: () => Promise<{ hasKey: boolean; apiBase: string; model: string }>;
         saveOpenAIKey: (apiKey: string) => Promise<{ hasKey: boolean; encrypted: boolean }>;
         saveOpenAIBase: (apiBase: string) => Promise<{ apiBase: string }>;
+        saveOpenAIModel?: (model: string) => Promise<{ model: string }>;
         clearOpenAIKey: () => Promise<{ hasKey: boolean }>;
       };
       browser: {
@@ -152,6 +161,20 @@ declare global {
           applied: number;
         }>;
         clear: () => Promise<boolean>;
+      };
+      wallpaper: {
+        getSettings?: () => Promise<WallpaperSettings>;
+        saveSettings?: (settings: Partial<WallpaperSettings>) => Promise<WallpaperSettings>;
+        chooseLocalImage?: () => Promise<{
+          cancelled: boolean;
+          settings: WallpaperSettings;
+        }>;
+        getBingDailyImage: () => Promise<{
+          url: string;
+          title: string;
+          copyright: string;
+          copyrightLink: string;
+        }>;
       };
       selection: {
         onAction: (listener: (payload: SelectionAction) => void) => () => void;
