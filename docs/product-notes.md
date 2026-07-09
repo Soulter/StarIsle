@@ -5,6 +5,7 @@
 - `bf83bb3` Baseline Electron knowledge browser
 - `e20fb6d` Add immersive translation controls
 - `2e017a0` Add selection action popover
+- `a9e5b98` Add local wordbook capture
 
 ## Implemented Surface
 
@@ -42,14 +43,14 @@
 
 ## Wordbook
 
-First version:
+First version, before the unified Reading Artifacts store:
 
 - Trigger only for a double-clicked single word.
 - In that case, do not show excerpt/ask controls.
 - Show only:
   - concise English-to-Chinese definition
   - `＋ 单词本`
-- On click, save locally to Electron user data as `wordbook.json`:
+- On click, save locally:
   - `word`
   - `sentence`
   - `source.url`
@@ -83,7 +84,87 @@ Dictionary source:
 - Saving still works when the dictionary is absent.
 - ECDICT can later be converted into a smaller local index if CSV loading becomes too heavy.
 
+## Reading Artifacts PRD
+
+Current target:
+
+- Keep left navigation as `Read`, `Collection`, `Explore`.
+- Do not add `Words` to the left navigation.
+- Put `Words` inside `Collection` as a tab.
+- Treat the opened web page as an `Article`.
+- Article owns related `Words`, `Excerpts`, and `AIThreads`.
+- Opening a URL alone does not create an article record.
+- An article record is created or updated only when the user saves a word, excerpt, or AI chat.
+- Article dedupe uses normalized URL with hash and common `utm_*` query parameters removed.
+- Empty article records are filtered out of `Collection`.
+- Article records capture visual metadata from the current page when an artifact is saved:
+  - favicon from page icon metadata
+  - main image from `og:image`/`twitter:image` first, then a readable DOM image fallback
+- Main article images and favicons are downloaded into Electron user data and served back to the renderer through an internal image protocol.
+- Collection keeps a stable favicon slot and falls back to a quiet generic site icon when no cached favicon is available.
+
+Local store:
+
+- New unified store lives in Electron user data as `reading-artifacts.json`.
+- Store shape:
+  - `articles`
+  - `words`
+  - `excerpts`
+  - `aiThreads`
+- Saved word records include:
+  - `word`
+  - dictionary `phonetic`
+  - dictionary `translation`
+  - fallback English `definition`
+  - `sourceSentence`
+  - `sourceUrl`
+  - `sourceTitle`
+  - `selector.exact`
+  - `selector.prefix`
+  - `selector.suffix`
+- Saved excerpts include:
+  - selected text
+  - optional note
+  - source article
+  - `TextQuoteSelector`-style context
+- Saved AI chats include:
+  - selected text
+  - question, defaulting to `解释这段内容`
+  - assistant answer
+  - source article
+
+Read surface:
+
+- `Read` includes both the home omnibox and embedded browser.
+- Returning from `Collection` to `Read` restores the last read surface instead of always going home.
+- Multi-word selection popover sends actions only after mouse release.
+- Excerpt action saves immediately and shows `已保存摘录`.
+- Ask action opens the AI panel, asks through Chat Completions when an OpenAI key exists, and saves the thread.
+- Ask action sends a temporary pending thread first, so the panel opens immediately while the answer is generated.
+- If no OpenAI key exists, ask uses a local mock answer so the artifact flow still works.
+- Double-click word mode still uses DOM Range and local sentence/source extraction, not LLM.
+- Word save dedupes by `articleId + lowercased word`.
+- Word save shows `已加入单词本` or `已在单词本中`.
+
+Right AI panel:
+
+- Tabs are `Assistant`, `Excerpts`, `History`.
+- `Assistant` shows the active AI thread when present.
+- `Excerpts` shows excerpts for the current article.
+- `History` shows AI chats for the current article.
+- Empty states:
+  - `No excerpts yet. Select a sentence and save your thoughts.`
+  - `No AI chats yet. Select text and ask AI.`
+
+Collection surface:
+
+- Tabs are `Articles`, `Excerpts`, `Words`, `AI Chats`.
+- `Articles` shows local article image thumbnail, title, favicon/site, counts, and last-opened time.
+- `Excerpts`, `Words`, and `AI Chats` are global lists enriched with their source article.
+- Clicking a collection row reopens the source URL in `Read`.
+
 Open questions:
 
 - Whether to bundle ECDICT directly or provide a first-run import/download step.
 - Whether OpenAI should later generate a contextual Chinese gloss after the local dictionary lookup.
+- Whether to migrate existing `wordbook.json` entries into `reading-artifacts.json`.

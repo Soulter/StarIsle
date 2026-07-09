@@ -14,25 +14,111 @@ declare global {
     input: string;
     url: string;
     title: string;
+    excerpt?: ExcerptItem;
+    thread?: AIThread;
+    pending?: boolean;
+    error?: boolean;
     createdAt: number;
   };
 
-  type WordbookEntry = {
+  type Article = {
     id: string;
+    url: string;
+    normalizedUrl: string;
+    title: string;
+    siteName: string;
+    favicon?: string;
+    faviconFileName?: string;
+    faviconPath?: string;
+    faviconLocalUrl?: string;
+    faviconMime?: string;
+    faviconCapturedAt?: number;
+    imageUrl?: string;
+    imageFileName?: string;
+    imagePath?: string;
+    imageLocalUrl?: string;
+    imageMime?: string;
+    imageCapturedAt?: number;
+    createdAt: number;
+    lastOpenedAt: number;
+    collectionIds: string[];
+    counts?: {
+      words: number;
+      excerpts: number;
+      aiThreads: number;
+    };
+  };
+
+  type TextQuoteSelector = {
+    exact: string;
+    prefix: string;
+    suffix: string;
+  };
+
+  type WordbookEntry = WordItem;
+
+  type WordItem = {
+    id: string;
+    articleId: string;
     word: string;
-    normalized: string;
-    sentence: string;
-    source: {
-      url: string;
-      title: string;
-    };
-    selector: {
-      exact: string;
-      prefix: string;
-      suffix: string;
-    };
+    phonetic?: string;
+    translation?: string;
+    definition?: string;
+    sourceSentence?: string;
+    sourceUrl: string;
+    sourceTitle?: string;
+    selector?: TextQuoteSelector;
+    article?: Article | null;
     createdAt: number;
     duplicate?: boolean;
+  };
+
+  type ExcerptItem = {
+    id: string;
+    articleId: string;
+    selectedText: string;
+    note?: string;
+    sourceUrl: string;
+    sourceTitle?: string;
+    contextBefore?: string;
+    contextAfter?: string;
+    textQuoteSelector?: TextQuoteSelector;
+    article?: Article | null;
+    createdAt: number;
+  };
+
+  type AIMessage = {
+    id: string;
+    role: "user" | "assistant";
+    content: string;
+    createdAt: number;
+  };
+
+  type AIThread = {
+    id: string;
+    articleId: string;
+    selectedText?: string;
+    sourceUrl: string;
+    sourceTitle?: string;
+    title?: string;
+    messages: AIMessage[];
+    saved?: boolean;
+    article?: Article | null;
+    createdAt: number;
+    updatedAt: number;
+  };
+
+  type ArtifactsSnapshot = {
+    articles: Article[];
+    words: WordItem[];
+    excerpts: ExcerptItem[];
+    aiThreads: AIThread[];
+    currentArticle: Article | null;
+    currentArticleArtifacts: {
+      words: WordItem[];
+      excerpts: ExcerptItem[];
+      aiThreads: AIThread[];
+    };
   };
 
   interface Window {
@@ -72,6 +158,17 @@ declare global {
       };
       wordbook: {
         onSaved: (listener: (payload: WordbookEntry) => void) => () => void;
+      };
+      artifacts: {
+        getSnapshot: (payload?: {
+          url?: string;
+          title?: string;
+          siteName?: string;
+          favicon?: string;
+          imageUrl?: string;
+          articleId?: string;
+        }) => Promise<ArtifactsSnapshot>;
+        onChanged: (listener: (payload: { articleId?: string }) => void) => () => void;
       };
     };
   }

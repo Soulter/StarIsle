@@ -44,5 +44,14 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
 
       return () => ipcRenderer.removeListener("wordbook:saved", wrapped);
     }
+  },
+  artifacts: {
+    getSnapshot: (payload) => ipcRenderer.invoke("artifacts:snapshot", payload),
+    onChanged: (listener) => {
+      const wrapped = (_event, payload) => listener(payload);
+      ipcRenderer.on("artifacts:changed", wrapped);
+
+      return () => ipcRenderer.removeListener("artifacts:changed", wrapped);
+    }
   }
 });

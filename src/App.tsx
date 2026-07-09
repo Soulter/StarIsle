@@ -4,12 +4,14 @@ import {
   BookOpen,
   Bot,
   Compass,
+  Globe2,
   Home,
   KeyRound,
   Library,
   Languages,
   PanelRightClose,
   PanelRightOpen,
+  Quote,
   RefreshCw,
   Search,
   ShieldPlus,
@@ -20,7 +22,10 @@ import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "
 
 import { normalizeInputToUrl } from "./lib/url";
 
-type AppRoute = { name: "home" } | { name: "browser"; url: string };
+type ReadRoute = { name: "home" } | { name: "browser"; url: string };
+type AppRoute = ReadRoute | { name: "collection" } | { name: "explore" };
+type CollectionTab = "articles" | "excerpts" | "words" | "aiChats";
+type PanelTab = "assistant" | "excerpts" | "history";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 
 type RecentItem = {
@@ -31,8 +36,56 @@ type RecentItem = {
 const wallpaperMode: WallpaperMode = "plain";
 const defaultOpenAIBase = "https://api.openai.com/v1";
 
+function formatTimestamp(value?: number) {
+  if (!value) {
+    return "";
+  }
+
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(new Date(value));
+}
+
+function clipText(value = "", maxLength = 220) {
+  return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
+}
+
+function createTemporaryThread(payload: SelectionAction, answer: string): AIThread {
+  const question = payload.input || "解释这段内容";
+
+  return {
+    id: `pending-${payload.createdAt}`,
+    articleId: "",
+    selectedText: payload.text,
+    sourceUrl: payload.url,
+    sourceTitle: payload.title,
+    title: question,
+    messages: [
+      {
+        id: `pending-user-${payload.createdAt}`,
+        role: "user",
+        content: question,
+        createdAt: payload.createdAt
+      },
+      {
+        id: `pending-assistant-${payload.createdAt}`,
+        role: "assistant",
+        content: answer,
+        createdAt: Date.now()
+      }
+    ],
+    saved: false,
+    createdAt: payload.createdAt,
+    updatedAt: Date.now()
+  };
+}
+
 function App() {
   const [route, setRoute] = useState<AppRoute>({ name: "home" });
+  const [lastReadRoute, setLastReadRoute] = useState<ReadRoute>({ name: "home" });
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
   const [notice, setNotice] = useState("");
 
@@ -54,7 +107,7 @@ function App() {
   }, [route.name]);
 
   useEffect(() => {
-    if (route.name === "home") {
+    if (route.name !== "browser") {
       window.knowledgeBrowser?.browser.hide();
     }
   }, [route.name]);
@@ -74,12 +127,23 @@ function App() {
       return [{ url: nextUrl, host }, ...withoutDuplicate].slice(0, 3);
     });
     setNotice("");
+    setLastReadRoute({ name: "browser", url: nextUrl });
     setRoute({ name: "browser", url: nextUrl });
+  }
+
+  function goHome() {
+    setLastReadRoute({ name: "home" });
+    setRoute({ name: "home" });
   }
 
   return (
     <main className={`app app--${wallpaperMode}`}>
-      <AppSidebar onShowNotice={setNotice} />
+      <AppSidebar
+        activeRoute={route.name === "collection" ? "collection" : route.name === "explore" ? "explore" : "read"}
+        onGoRead={() => setRoute(lastReadRoute)}
+        onGoCollection={() => setRoute({ name: "collection" })}
+        onGoExplore={() => setRoute({ name: "explore" })}
+      />
 
       {route.name === "home" ? (
         <HomePage
@@ -87,40 +151,62 @@ function App() {
           recentItems={recentItems}
           onOpenUrl={openUrl}
         />
-      ) : (
+      ) : route.name === "browser" ? (
         <BrowserPage
           initialUrl={route.url}
-          onHome={() => setRoute({ name: "home" })}
+          onHome={goHome}
           onOpenUrl={openUrl}
+          onCurrentUrlChange={(url) => setLastReadRoute({ name: "browser", url })}
           onShowNotice={setNotice}
           notice={notice}
         />
+      ) : route.name === "collection" ? (
+        <CollectionPage onOpenUrl={openUrl} />
+      ) : (
+        <ExplorePage />
       )}
     </main>
   );
 }
 
 type AppSidebarProps = {
-  onShowNotice: (message: string) => void;
+  activeRoute: "read" | "collection" | "explore";
+  onGoRead: () => void;
+  onGoCollection: () => void;
+  onGoExplore: () => void;
 };
 
-function AppSidebar({ onShowNotice }: AppSidebarProps) {
-  function showSoon(message: string) {
-    onShowNotice(message);
-    window.setTimeout(() => onShowNotice(""), 2200);
-  }
-
+function AppSidebar({ activeRoute, onGoRead, onGoCollection, onGoExplore }: AppSidebarProps) {
   return (
     <aside className="app-sidebar" aria-label="Primary">
-      <button className="sidebar-item sidebar-item--active" type="button" aria-current="page">
+      <div className="sidebar-brand" aria-label="StarIsle">
+        <span aria-hidden="true">⛰️</span>
+        <span>StarIsle</span>
+      </div>
+      <button
+        className={activeRoute === "read" ? "sidebar-item sidebar-item--active" : "sidebar-item"}
+        type="button"
+        aria-current={activeRoute === "read" ? "page" : undefined}
+        onClick={onGoRead}
+      >
         <BookOpen size={16} strokeWidth={1.9} />
         Read
       </button>
-      <button className="sidebar-item" type="button" onClick={() => showSoon("Collection coming soon.")}>
+      <button
+        className={activeRoute === "collection" ? "sidebar-item sidebar-item--active" : "sidebar-item"}
+        type="button"
+        aria-current={activeRoute === "collection" ? "page" : undefined}
+        onClick={onGoCollection}
+      >
         <Library size={16} strokeWidth={1.9} />
         Collection
       </button>
-      <button className="sidebar-item" type="button" onClick={() => showSoon("Explore coming soon.")}>
+      <button
+        className={activeRoute === "explore" ? "sidebar-item sidebar-item--active" : "sidebar-item"}
+        type="button"
+        aria-current={activeRoute === "explore" ? "page" : undefined}
+        onClick={onGoExplore}
+      >
         <Compass size={16} strokeWidth={1.9} />
         Explore
       </button>
@@ -240,15 +326,205 @@ function Omnibox({ inputRef, value, placeholder, onChange, onSubmit }: OmniboxPr
   );
 }
 
+type CollectionPageProps = {
+  onOpenUrl: (input: string) => void;
+};
+
+function CollectionPage({ onOpenUrl }: CollectionPageProps) {
+  const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
+  const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
+
+  async function refreshCollection() {
+    const nextSnapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot();
+
+    if (nextSnapshot) {
+      setSnapshot(nextSnapshot);
+    }
+  }
+
+  useEffect(() => {
+    void refreshCollection();
+  }, []);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.artifacts?.onChanged(() => {
+      void refreshCollection();
+    });
+  }, []);
+
+  const articles = snapshot?.articles ?? [];
+  const excerpts = snapshot?.excerpts ?? [];
+  const words = snapshot?.words ?? [];
+  const aiThreads = snapshot?.aiThreads ?? [];
+
+  return (
+    <section className="collection-page" aria-label="Collection">
+      <div className="collection-shell">
+        <header className="collection-header">
+          <h1>Collection</h1>
+          <div className="collection-tabs" role="tablist" aria-label="Collection sections">
+            <button className={activeTab === "articles" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("articles")}>
+              Articles
+            </button>
+            <button className={activeTab === "excerpts" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("excerpts")}>
+              Excerpts
+            </button>
+            <button className={activeTab === "words" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("words")}>
+              Words
+            </button>
+            <button className={activeTab === "aiChats" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("aiChats")}>
+              AI Chats
+            </button>
+          </div>
+        </header>
+
+        <div className="collection-list">
+          {activeTab === "articles" ? (
+            articles.length > 0 ? articles.map((article) => (
+              <button className="artifact-row artifact-row--article artifact-row--button" key={article.id} type="button" onClick={() => onOpenUrl(article.url)}>
+                <div className="artifact-thumb" data-has-image={article.imageLocalUrl ? "true" : "false"} aria-hidden="true">
+                  {article.imageLocalUrl ? (
+                    <img
+                      src={article.imageLocalUrl}
+                      alt=""
+                      onError={(event) => {
+                        event.currentTarget.hidden = true;
+                        event.currentTarget.closest<HTMLElement>(".artifact-thumb")?.setAttribute("data-has-image", "false");
+                      }}
+                    />
+                  ) : null}
+                  <BookOpen className="artifact-thumb__fallback" size={20} strokeWidth={1.8} />
+                </div>
+                <div className="artifact-row__main">
+                  <div className="artifact-title">{article.title || article.url}</div>
+                  <div className="artifact-site">
+                    <span className="artifact-favicon-frame" data-has-favicon={article.faviconLocalUrl ? "true" : "false"} aria-hidden="true">
+                      {article.faviconLocalUrl ? (
+                        <img
+                          className="artifact-favicon"
+                          src={article.faviconLocalUrl}
+                          alt=""
+                          onError={(event) => {
+                            event.currentTarget.hidden = true;
+                            event.currentTarget.closest<HTMLElement>(".artifact-favicon-frame")?.setAttribute("data-has-favicon", "false");
+                          }}
+                        />
+                      ) : null}
+                      <Globe2 className="artifact-favicon-fallback" size={13} strokeWidth={1.9} />
+                    </span>
+                    <span>{article.siteName || getHostLabel(article.url)}</span>
+                  </div>
+                </div>
+                <div className="artifact-row__side">
+                  <span>{article.counts?.excerpts ?? 0} excerpts · {article.counts?.words ?? 0} words · {article.counts?.aiThreads ?? 0} AI chats</span>
+                  <span>Last opened {formatTimestamp(article.lastOpenedAt)}</span>
+                </div>
+              </button>
+            )) : (
+              <EmptyCollectionState title="No articles yet." body="Open a page from Read to start collecting." />
+            )
+          ) : null}
+
+          {activeTab === "excerpts" ? (
+            excerpts.length > 0 ? excerpts.map((item) => (
+              <button className="artifact-row artifact-row--excerpt artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
+                <div className="artifact-excerpt-mark" aria-hidden="true">
+                  <Quote size={16} strokeWidth={2} />
+                </div>
+                <div className="artifact-row__main">
+                  <div className="artifact-quote">{clipText(item.selectedText, 360)}</div>
+                  {item.note ? <div className="artifact-note artifact-note--excerpt">{item.note}</div> : null}
+                  <div className="artifact-meta artifact-meta--source">{item.article?.title || item.sourceTitle || item.sourceUrl}</div>
+                </div>
+                <div className="artifact-row__side">
+                  <span>{formatTimestamp(item.createdAt)}</span>
+                </div>
+              </button>
+            )) : (
+              <EmptyCollectionState title="No excerpts yet." body="Select text while reading and save your thoughts." />
+            )
+          ) : null}
+
+          {activeTab === "words" ? (
+            words.length > 0 ? words.map((item) => (
+              <button className="artifact-row artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
+                <div className="artifact-row__main">
+                  <div className="artifact-title">{item.word} {item.phonetic ? <span className="artifact-phonetic">/{item.phonetic}/</span> : null}</div>
+                  <div className="artifact-note">{item.translation || item.definition || "No local definition"}</div>
+                  <div className="artifact-quote">{clipText(item.sourceSentence || "", 260)}</div>
+                  <div className="artifact-meta">Source: {item.article?.title || item.sourceTitle || item.sourceUrl}</div>
+                </div>
+                <div className="artifact-row__side">
+                  <span>{formatTimestamp(item.createdAt)}</span>
+                </div>
+              </button>
+            )) : (
+              <EmptyCollectionState title="No words yet." body="Select a word while reading and add it to your wordbook." />
+            )
+          ) : null}
+
+          {activeTab === "aiChats" ? (
+            aiThreads.length > 0 ? aiThreads.map((item) => (
+              <button className="artifact-row artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
+                <div className="artifact-row__main">
+                  <div className="artifact-title">Question: {item.title || item.messages.find((message) => message.role === "user")?.content}</div>
+                  <div className="artifact-quote">Based on: {clipText(item.selectedText || "", 260)}</div>
+                  <div className="artifact-meta">Source: {item.article?.title || item.sourceTitle || item.sourceUrl}</div>
+                </div>
+                <div className="artifact-row__side">
+                  <span>{formatTimestamp(item.updatedAt)}</span>
+                </div>
+              </button>
+            )) : (
+              <EmptyCollectionState title="No AI chats yet." body="Select text while reading and ask AI." />
+            )
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function EmptyCollectionState({ title, body }: { title: string; body: string }) {
+  return (
+    <div className="collection-empty">
+      <div>{title}</div>
+      <p>{body}</p>
+    </div>
+  );
+}
+
+function ExplorePage() {
+  return (
+    <section className="explore-page" aria-label="Explore">
+      <div className="explore-shell">
+        <header className="collection-header">
+          <h1>Explore</h1>
+        </header>
+        <EmptyCollectionState title="Explore is empty for now." body="Discovery workflows can live here later." />
+      </div>
+    </section>
+  );
+}
+
+function getHostLabel(value: string) {
+  try {
+    return new URL(value).host;
+  } catch {
+    return value;
+  }
+}
+
 type BrowserPageProps = {
   initialUrl: string;
   notice: string;
   onHome: () => void;
   onOpenUrl: (input: string) => void;
+  onCurrentUrlChange: (url: string) => void;
   onShowNotice: (message: string) => void;
 };
 
-function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: BrowserPageProps) {
+function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressInput, setAddressInput] = useState(initialUrl);
@@ -256,6 +532,7 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   const [canGoForward, setCanGoForward] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [panelTab, setPanelTab] = useState<PanelTab>("assistant");
   const [hasOpenAIKey, setHasOpenAIKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiBase, setApiBase] = useState(defaultOpenAIBase);
@@ -264,8 +541,8 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   const [translationBusy, setTranslationBusy] = useState(false);
   const [translationAutoEnabled, setTranslationAutoEnabled] = useState(false);
   const [translationStatus, setTranslationStatus] = useState("");
-  const [selectionActions, setSelectionActions] = useState<SelectionAction[]>([]);
-  const [wordbookEntries, setWordbookEntries] = useState<WordbookEntry[]>([]);
+  const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
+  const [activeThread, setActiveThread] = useState<AIThread | null>(null);
   const translationBusyRef = useRef(false);
 
   const host = useMemo(() => {
@@ -275,6 +552,19 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
       return "Reading";
     }
   }, [currentUrl]);
+  const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
+  const currentThreads = artifactsSnapshot?.currentArticleArtifacts.aiThreads ?? [];
+
+  async function refreshArtifacts(url = currentUrl, title = "") {
+    const snapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot({
+      url,
+      title
+    });
+
+    if (snapshot) {
+      setArtifactsSnapshot(snapshot);
+    }
+  }
 
   useEffect(() => {
     setCurrentUrl(initialUrl);
@@ -284,6 +574,7 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
       onShowNotice("Could not open this page.");
       window.setTimeout(() => onShowNotice(""), 2200);
     });
+    void refreshArtifacts(initialUrl);
   }, [initialUrl]);
 
   useEffect(() => {
@@ -291,6 +582,8 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
       if (state.url) {
         setCurrentUrl(state.url);
         setAddressInput(state.url);
+        onCurrentUrlChange(state.url);
+        void refreshArtifacts(state.url);
       }
 
       setCanGoBack(state.canGoBack);
@@ -304,24 +597,49 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   }, [aiPanelOpen]);
 
   useEffect(() => {
+    setActiveThread(null);
+  }, [currentUrl]);
+
+  useEffect(() => {
     return window.knowledgeBrowser?.selection?.onAction((payload) => {
-      setSelectionActions((items) => [payload, ...items].slice(0, 6));
       setAiPanelOpen(true);
-      setTranslationStatus(payload.action === "excerpt" ? "Excerpt saved." : "Question captured.");
-      onShowNotice(payload.action === "excerpt" ? "Excerpt saved." : "Question captured.");
+      setPanelTab(payload.action === "excerpt" ? "excerpts" : "assistant");
+
+      if (payload.pending && payload.action === "ask") {
+        setActiveThread(createTemporaryThread(payload, "正在生成回答..."));
+        setTranslationStatus("AI 正在回答...");
+        return;
+      }
+
+      if (payload.error && payload.action === "ask") {
+        setActiveThread(createTemporaryThread(payload, "保存失败，请重试"));
+      }
+
+      if (payload.thread) {
+        setActiveThread(payload.thread);
+      }
+
+      setTranslationStatus(payload.error ? "保存失败，请重试" : payload.action === "excerpt" ? "已保存摘录" : "AI 询问已保存");
+      onShowNotice(payload.error ? "保存失败，请重试" : payload.action === "excerpt" ? "已保存摘录" : "AI 询问已保存");
       window.setTimeout(() => onShowNotice(""), 1600);
+      void refreshArtifacts(payload.url, payload.title);
     });
   }, [onShowNotice]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.wordbook?.onSaved((payload) => {
-      setWordbookEntries((items) => [payload, ...items.filter((item) => item.id !== payload.id)].slice(0, 6));
-      setAiPanelOpen(true);
-      setTranslationStatus(payload.duplicate ? "Word already saved." : "Word saved.");
-      onShowNotice(payload.duplicate ? "Word already saved." : "Word saved.");
+      setTranslationStatus(payload.duplicate ? "已在单词本中" : "已加入单词本");
+      onShowNotice(payload.duplicate ? "已在单词本中" : "已加入单词本");
       window.setTimeout(() => onShowNotice(""), 1600);
+      void refreshArtifacts(payload.sourceUrl, payload.sourceTitle);
     });
   }, [onShowNotice]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.artifacts?.onChanged(() => {
+      void refreshArtifacts();
+    });
+  }, [currentUrl]);
 
   useEffect(() => {
     window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
@@ -462,6 +780,11 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
     setTranslationStatus("Translations cleared.");
   }
 
+  function restoreThread(thread: AIThread) {
+    setActiveThread(thread);
+    setPanelTab("assistant");
+  }
+
   return (
     <section className="browser-page" aria-label="Browser">
       <header className="browser-toolbar">
@@ -551,122 +874,144 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
             <span>AI Reading Assistant</span>
           </div>
           <div className="ai-panel__body">
-            <div className="translate-field">
-              <label htmlFor="openai-key">OpenAI key</label>
-              <div className="translate-row">
-                <input
-                  id="openai-key"
-                  className="panel-input"
-                  type="password"
-                  value={apiKeyInput}
-                  placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
-                  onChange={(event) => setApiKeyInput(event.target.value)}
-                />
-                <button className="panel-icon-button" type="button" aria-label="Save key" title="Save key" onClick={saveOpenAIKey}>
-                  <KeyRound size={16} strokeWidth={1.9} />
-                </button>
-              </div>
-              {hasOpenAIKey ? (
-                <button className="panel-link-button" type="button" onClick={clearOpenAIKey}>
-                  Clear key
-                </button>
-              ) : null}
+            <div className="panel-tabs" role="tablist" aria-label="Reading assistant">
+              <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("assistant")}>
+                Assistant
+              </button>
+              <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("excerpts")}>
+                Excerpts
+              </button>
+              <button className={panelTab === "history" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("history")}>
+                History
+              </button>
             </div>
 
-            <div className="translate-field">
-              <label htmlFor="target-language">Target</label>
-              <input
-                id="target-language"
-                className="panel-input"
-                value={targetLanguage}
-                onChange={(event) => setTargetLanguage(event.target.value)}
-              />
-            </div>
+            {panelTab === "assistant" ? (
+              <>
+                {activeThread ? (
+                  <section className="assistant-thread">
+                    <div className="assistant-label">Selected text</div>
+                    <p className="assistant-quote">{clipText(activeThread.selectedText || "", 360)}</p>
+                    <div className="assistant-label">Question</div>
+                    <p className="assistant-question">{activeThread.messages.find((message) => message.role === "user")?.content}</p>
+                    <div className="assistant-label">Answer</div>
+                    <p className="assistant-answer">{activeThread.messages.find((message) => message.role === "assistant")?.content}</p>
+                  </section>
+                ) : (
+                  <div className="panel-empty">Select text and ask AI.</div>
+                )}
 
-            <div className="translate-field">
-              <label htmlFor="openai-base">API base</label>
-              <div className="translate-row">
-                <input
-                  id="openai-base"
-                  className="panel-input"
-                  value={apiBase}
-                  placeholder={defaultOpenAIBase}
-                  spellCheck={false}
-                  onChange={(event) => setApiBase(event.target.value)}
-                />
-                <button className="panel-icon-button" type="button" aria-label="Save API base" title="Save API base" onClick={saveOpenAIBase}>
-                  <KeyRound size={16} strokeWidth={1.9} />
-                </button>
-              </div>
-            </div>
+                <section className="panel-section">
+                  <div className="selection-feed__title">Translation</div>
+                  <div className="translate-field">
+                    <label htmlFor="openai-key">OpenAI key</label>
+                    <div className="translate-row">
+                      <input
+                        id="openai-key"
+                        className="panel-input"
+                        type="password"
+                        value={apiKeyInput}
+                        placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
+                        onChange={(event) => setApiKeyInput(event.target.value)}
+                      />
+                      <button className="panel-icon-button" type="button" aria-label="Save key" title="Save key" onClick={saveOpenAIKey}>
+                        <KeyRound size={16} strokeWidth={1.9} />
+                      </button>
+                    </div>
+                    {hasOpenAIKey ? (
+                      <button className="panel-link-button" type="button" onClick={clearOpenAIKey}>
+                        Clear key
+                      </button>
+                    ) : null}
+                  </div>
 
-            <div className="translate-field">
-              <label htmlFor="translation-model">Model</label>
-              <input
-                id="translation-model"
-                className="panel-input"
-                value={translationModel}
-                onChange={(event) => setTranslationModel(event.target.value)}
-              />
-            </div>
+                  <div className="translate-field">
+                    <label htmlFor="target-language">Target</label>
+                    <input
+                      id="target-language"
+                      className="panel-input"
+                      value={targetLanguage}
+                      onChange={(event) => setTargetLanguage(event.target.value)}
+                    />
+                  </div>
 
-            <button
-              className={translationAutoEnabled ? "panel-command panel-command--active" : "panel-command"}
-              type="button"
-              disabled={translationBusy}
-              onClick={toggleTranslationMode}
-            >
-              <Languages size={16} strokeWidth={1.9} />
-              {translationAutoEnabled ? "Pause translate" : "Translate"}
-            </button>
+                  <div className="translate-field">
+                    <label htmlFor="openai-base">API base</label>
+                    <div className="translate-row">
+                      <input
+                        id="openai-base"
+                        className="panel-input"
+                        value={apiBase}
+                        placeholder={defaultOpenAIBase}
+                        spellCheck={false}
+                        onChange={(event) => setApiBase(event.target.value)}
+                      />
+                      <button className="panel-icon-button" type="button" aria-label="Save API base" title="Save API base" onClick={saveOpenAIBase}>
+                        <KeyRound size={16} strokeWidth={1.9} />
+                      </button>
+                    </div>
+                  </div>
 
-            <button className="panel-command panel-command--secondary" type="button" onClick={clearTranslations}>
-              <Trash2 size={16} strokeWidth={1.9} />
-              Clear translations
-            </button>
+                  <div className="translate-field">
+                    <label htmlFor="translation-model">Model</label>
+                    <input
+                      id="translation-model"
+                      className="panel-input"
+                      value={translationModel}
+                      onChange={(event) => setTranslationModel(event.target.value)}
+                    />
+                  </div>
+
+                  <button
+                    className={translationAutoEnabled ? "panel-command panel-command--active" : "panel-command"}
+                    type="button"
+                    disabled={translationBusy}
+                    onClick={toggleTranslationMode}
+                  >
+                    <Languages size={16} strokeWidth={1.9} />
+                    {translationAutoEnabled ? "Pause translate" : "Translate"}
+                  </button>
+
+                  <button className="panel-command panel-command--secondary" type="button" onClick={clearTranslations}>
+                    <Trash2 size={16} strokeWidth={1.9} />
+                    Clear translations
+                  </button>
+                </section>
+              </>
+            ) : null}
+
+            {panelTab === "excerpts" ? (
+              <section className="selection-feed" aria-label="Current article excerpts">
+                {currentExcerpts.length > 0 ? currentExcerpts.map((item) => (
+                  <article className="selection-card selection-card--excerpt" key={item.id}>
+                    <Quote className="selection-card__quote-icon" size={15} strokeWidth={2} aria-hidden="true" />
+                    <p className="selection-card__text">{item.selectedText}</p>
+                    {item.note ? <p className="selection-card__input selection-card__input--note">{item.note}</p> : null}
+                    <div className="selection-card__source">{formatTimestamp(item.createdAt)}</div>
+                  </article>
+                )) : (
+                  <div className="panel-empty">No excerpts yet. Select a sentence and save your thoughts.</div>
+                )}
+              </section>
+            ) : null}
+
+            {panelTab === "history" ? (
+              <section className="selection-feed" aria-label="Current article AI chats">
+                {currentThreads.length > 0 ? currentThreads.map((item) => (
+                  <button className="selection-card selection-card--button" key={item.id} type="button" onClick={() => restoreThread(item)}>
+                    <p className="selection-card__input">{item.title || "解释这段内容"}</p>
+                    <p className="selection-card__text">Based on: {clipText(item.selectedText || "", 160)}</p>
+                    <div className="selection-card__source">{formatTimestamp(item.updatedAt)}</div>
+                  </button>
+                )) : (
+                  <div className="panel-empty">No AI chats yet. Select text and ask AI.</div>
+                )}
+              </section>
+            ) : null}
 
             <div className="translation-status" role="status" aria-live="polite">
               {translationStatus}
             </div>
-
-            {selectionActions.length > 0 ? (
-              <section className="selection-feed" aria-label="Recent selection actions">
-                <div className="selection-feed__title">Selections</div>
-                {selectionActions.map((item) => (
-                  <article className="selection-card" key={`${item.createdAt}-${item.action}`}>
-                    <div className="selection-card__meta">
-                      <span className="selection-card__kind">
-                        {item.action === "excerpt" ? "✍️ 摘录" : "✨ 询问"}
-                      </span>
-                      <span className="selection-card__source">
-                        {item.title || item.url}
-                      </span>
-                    </div>
-                    {item.input ? (
-                      <p className="selection-card__input">{item.input}</p>
-                    ) : null}
-                    <p className="selection-card__text">{item.text}</p>
-                  </article>
-                ))}
-              </section>
-            ) : null}
-
-            {wordbookEntries.length > 0 ? (
-              <section className="selection-feed" aria-label="Recent saved words">
-                <div className="selection-feed__title">Wordbook</div>
-                {wordbookEntries.map((item) => (
-                  <article className="selection-card" key={item.id}>
-                    <div className="selection-card__meta">
-                      <span className="selection-card__kind">＋ {item.word}</span>
-                      <span className="selection-card__source">
-                        {item.source.title || item.source.url}
-                      </span>
-                    </div>
-                    <p className="selection-card__text">{item.sentence}</p>
-                  </article>
-                ))}
-              </section>
-            ) : null}
           </div>
         </aside>
       </div>

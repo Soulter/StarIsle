@@ -1,12 +1,30 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell } = require("electron");
+const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net } = require("electron");
+const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const TOOLBAR_HEIGHT = 64;
 const DEFAULT_SIDEBAR_WIDTH = 184;
 const AI_PANEL_WIDTH = 320;
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
+const DEFAULT_AI_MODEL = "gpt-5.4-mini";
+const ARTICLE_IMAGE_PROTOCOL = "kb-image";
+const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: ARTICLE_IMAGE_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true
+    }
+  }
+]);
 
 let mainWindow = null;
 let browserView = null;
@@ -16,6 +34,9 @@ let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let toolbarHeight = TOOLBAR_HEIGHT;
 let settingsCache = null;
 let dictionaryCache = null;
+let artifactsCache = null;
+const articleImageDownloads = new Set();
+const articleFaviconDownloads = new Set();
 
 function normalizeBoundsDimension(value) {
   return Math.max(0, Math.floor(value));
@@ -27,6 +48,18 @@ function getSettingsPath() {
 
 function getWordbookPath() {
   return path.join(app.getPath("userData"), "wordbook.json");
+}
+
+function getArtifactsPath() {
+  return path.join(app.getPath("userData"), "reading-artifacts.json");
+}
+
+function getArticleImagesDir() {
+  return path.join(app.getPath("userData"), "article-images");
+}
+
+function getArticleFaviconsDir() {
+  return path.join(app.getPath("userData"), "article-favicons");
 }
 
 async function readSettings() {
@@ -122,6 +155,656 @@ async function readWordbook() {
 async function writeWordbook(wordbook) {
   await fs.mkdir(path.dirname(getWordbookPath()), { recursive: true });
   await fs.writeFile(getWordbookPath(), JSON.stringify(wordbook, null, 2), "utf8");
+}
+
+function createEmptyArtifactsStore() {
+  return {
+    version: 1,
+    articles: [],
+    words: [],
+    excerpts: [],
+    aiThreads: []
+  };
+}
+
+async function readArtifactsStore() {
+  if (artifactsCache) {
+    return artifactsCache;
+  }
+
+  try {
+    const raw = await fs.readFile(getArtifactsPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    artifactsCache = {
+      ...createEmptyArtifactsStore(),
+      ...parsed,
+      articles: Array.isArray(parsed.articles) ? parsed.articles : [],
+      words: Array.isArray(parsed.words) ? parsed.words : [],
+      excerpts: Array.isArray(parsed.excerpts) ? parsed.excerpts : [],
+      aiThreads: Array.isArray(parsed.aiThreads) ? parsed.aiThreads : []
+    };
+  } catch {
+    artifactsCache = createEmptyArtifactsStore();
+  }
+
+  return artifactsCache;
+}
+
+async function writeArtifactsStore(store) {
+  artifactsCache = store;
+  await fs.mkdir(path.dirname(getArtifactsPath()), { recursive: true });
+  await fs.writeFile(getArtifactsPath(), JSON.stringify(store, null, 2), "utf8");
+}
+
+function createId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function normalizeArticleUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    url.hash = "";
+
+    for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"]) {
+      url.searchParams.delete(key);
+    }
+
+    return url.toString();
+  } catch {
+    return String(value || "").trim();
+  }
+}
+
+function getSiteName(value) {
+  try {
+    return new URL(value).host;
+  } catch {
+    return "";
+  }
+}
+
+function createArticleImageLocalUrl(article) {
+  const fileName = article?.imageFileName || (article?.imagePath ? path.basename(article.imagePath) : "");
+
+  return fileName ? `${ARTICLE_IMAGE_PROTOCOL}://article/${encodeURIComponent(fileName)}` : "";
+}
+
+function createArticleFaviconLocalUrl(article) {
+  const fileName = article?.faviconFileName || (article?.faviconPath ? path.basename(article.faviconPath) : "");
+
+  return fileName ? `${ARTICLE_IMAGE_PROTOCOL}://favicon/${encodeURIComponent(fileName)}` : "";
+}
+
+function toRendererArticle(store, article) {
+  if (!article) {
+    return null;
+  }
+
+  return {
+    ...article,
+    imageLocalUrl: createArticleImageLocalUrl(article),
+    faviconLocalUrl: createArticleFaviconLocalUrl(article),
+    counts: getArticleCounts(store, article.id)
+  };
+}
+
+function articleHasArtifacts(store, articleId) {
+  return store.words.some((item) => item.articleId === articleId) ||
+    store.excerpts.some((item) => item.articleId === articleId) ||
+    store.aiThreads.some((item) => item.articleId === articleId);
+}
+
+function isHttpUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function hashText(value) {
+  return crypto.createHash("sha1").update(String(value || "")).digest("hex").slice(0, 16);
+}
+
+function extensionFromImageType(contentType, imageUrl) {
+  const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+  const typeExtensions = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/avif": "avif",
+    "image/svg+xml": "svg",
+    "image/x-icon": "ico",
+    "image/vnd.microsoft.icon": "ico"
+  };
+
+  if (typeExtensions[type]) {
+    return typeExtensions[type];
+  }
+
+  try {
+    const ext = path.extname(new URL(imageUrl).pathname).replace(".", "").toLowerCase();
+
+    if (["jpg", "jpeg", "png", "webp", "gif", "avif", "svg", "ico"].includes(ext)) {
+      return ext === "jpeg" ? "jpg" : ext;
+    }
+  } catch {
+    return "";
+  }
+
+  return "";
+}
+
+async function articleImageFileExists(article) {
+  const fileName = article?.imageFileName || (article?.imagePath ? path.basename(article.imagePath) : "");
+
+  if (!fileName) {
+    return false;
+  }
+
+  return pathExists(path.join(getArticleImagesDir(), fileName));
+}
+
+async function articleFaviconFileExists(article) {
+  const fileName = article?.faviconFileName || (article?.faviconPath ? path.basename(article.faviconPath) : "");
+
+  if (!fileName) {
+    return false;
+  }
+
+  return pathExists(path.join(getArticleFaviconsDir(), fileName));
+}
+
+async function fetchImageWithBrowserSession(imageUrl, sourceUrl) {
+  const headers = {
+    Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+  };
+
+  if (browserView?.webContents?.session?.fetch) {
+    return browserView.webContents.session.fetch(imageUrl, {
+      headers,
+      referrer: sourceUrl || undefined
+    });
+  }
+
+  return fetch(imageUrl, {
+    headers: {
+      ...headers,
+      Referer: sourceUrl || ""
+    }
+  });
+}
+
+async function downloadArticleFavicon(article, faviconUrl) {
+  if (!article?.id || !isHttpUrl(faviconUrl)) {
+    return;
+  }
+
+  if (article.favicon === faviconUrl && await articleFaviconFileExists(article)) {
+    return;
+  }
+
+  if (articleFaviconDownloads.has(article.id)) {
+    return;
+  }
+
+  articleFaviconDownloads.add(article.id);
+
+  try {
+    const response = await fetchImageWithBrowserSession(faviconUrl, article.url);
+
+    if (!response.ok) {
+      return;
+    }
+
+    const contentLength = Number(response.headers.get("content-length"));
+
+    if (Number.isFinite(contentLength) && contentLength > MAX_ARTICLE_FAVICON_BYTES) {
+      return;
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    const extension = extensionFromImageType(contentType, faviconUrl);
+
+    if (!extension) {
+      return;
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+
+    if (arrayBuffer.byteLength > MAX_ARTICLE_FAVICON_BYTES) {
+      return;
+    }
+
+    const faviconFileName = `${article.id}-${hashText(faviconUrl)}.${extension}`;
+    const faviconPath = path.join(getArticleFaviconsDir(), faviconFileName);
+    await fs.mkdir(getArticleFaviconsDir(), { recursive: true });
+    await fs.writeFile(faviconPath, Buffer.from(arrayBuffer));
+
+    const store = await readArtifactsStore();
+    const current = findArticle(store, article.id);
+
+    if (!current || current.favicon !== faviconUrl) {
+      return;
+    }
+
+    current.faviconFileName = faviconFileName;
+    current.faviconPath = faviconPath;
+    current.faviconMime = contentType.split(";")[0].trim().toLowerCase();
+    current.faviconCapturedAt = Date.now();
+    await writeArtifactsStore(store);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("artifacts:changed", {
+        articleId: current.id
+      });
+    }
+  } catch {
+    // Favicon capture is opportunistic.
+  } finally {
+    articleFaviconDownloads.delete(article.id);
+  }
+}
+
+async function downloadArticleImage(article, imageUrl) {
+  if (!article?.id || !isHttpUrl(imageUrl)) {
+    return;
+  }
+
+  if (article.imageUrl === imageUrl && await articleImageFileExists(article)) {
+    return;
+  }
+
+  if (articleImageDownloads.has(article.id)) {
+    return;
+  }
+
+  articleImageDownloads.add(article.id);
+
+  try {
+    const response = await fetchImageWithBrowserSession(imageUrl, article.url);
+
+    if (!response.ok) {
+      return;
+    }
+
+    const contentLength = Number(response.headers.get("content-length"));
+
+    if (Number.isFinite(contentLength) && contentLength > MAX_ARTICLE_IMAGE_BYTES) {
+      return;
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    const extension = extensionFromImageType(contentType, imageUrl);
+
+    if (!extension) {
+      return;
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+
+    if (arrayBuffer.byteLength > MAX_ARTICLE_IMAGE_BYTES) {
+      return;
+    }
+
+    const imageFileName = `${article.id}-${hashText(imageUrl)}.${extension}`;
+    const imagePath = path.join(getArticleImagesDir(), imageFileName);
+    await fs.mkdir(getArticleImagesDir(), { recursive: true });
+    await fs.writeFile(imagePath, Buffer.from(arrayBuffer));
+
+    const store = await readArtifactsStore();
+    const current = findArticle(store, article.id);
+
+    if (!current || current.imageUrl !== imageUrl) {
+      return;
+    }
+
+    current.imageFileName = imageFileName;
+    current.imagePath = imagePath;
+    current.imageMime = contentType.split(";")[0].trim().toLowerCase();
+    current.imageCapturedAt = Date.now();
+    await writeArtifactsStore(store);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("artifacts:changed", {
+        articleId: current.id
+      });
+    }
+  } catch {
+    // Image capture is opportunistic; reading artifacts should never fail because a thumbnail did.
+  } finally {
+    articleImageDownloads.delete(article.id);
+  }
+}
+
+async function queueMissingArticleMediaDownloads(store) {
+  const articles = store.articles
+    .filter((article) => articleHasArtifacts(store, article.id))
+    .slice(0, 40);
+
+  for (const article of articles) {
+    if (article.favicon && !(await articleFaviconFileExists(article))) {
+      void downloadArticleFavicon(article, article.favicon);
+    }
+
+    if (article.imageUrl && !(await articleImageFileExists(article))) {
+      void downloadArticleImage(article, article.imageUrl);
+    }
+  }
+}
+
+function collectBrowserArticleMetadata() {
+  function normalizeText(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function resolveUrl(value) {
+    try {
+      const url = new URL(String(value || "").trim(), document.baseURI);
+
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        return url.href;
+      }
+    } catch {
+      return "";
+    }
+
+    return "";
+  }
+
+  function metaContent(selectors) {
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      const content = element?.getAttribute("content") || element?.getAttribute("href");
+
+      if (content) {
+        return normalizeText(content);
+      }
+    }
+
+    return "";
+  }
+
+  function pickFavicon() {
+    const links = Array.from(document.querySelectorAll("link[rel][href]"))
+      .filter((link) => {
+        const rel = String(link.getAttribute("rel") || "").toLowerCase();
+        return rel.includes("icon") || rel.includes("apple-touch-icon");
+      })
+      .map((link, index) => {
+        const sizes = String(link.getAttribute("sizes") || "");
+        const numericSize = Math.max(...sizes.split(/\s+/).map((item) => Number(item.split("x")[0])).filter(Number.isFinite), 0);
+        const rel = String(link.getAttribute("rel") || "").toLowerCase();
+
+        return {
+          href: resolveUrl(link.getAttribute("href")),
+          score: numericSize + (rel.includes("apple") ? 16 : 0) + index / 1000
+        };
+      })
+      .filter((item) => item.href)
+      .sort((a, b) => b.score - a.score);
+
+    return links[0]?.href || resolveUrl("/favicon.ico");
+  }
+
+  function pickImageFromMeta() {
+    return resolveUrl(metaContent([
+      'meta[property="og:image:secure_url"]',
+      'meta[property="og:image"]',
+      'meta[name="og:image"]',
+      'meta[name="twitter:image"]',
+      'meta[property="twitter:image"]',
+      'link[rel="image_src"]'
+    ]));
+  }
+
+  function pickImageFromDom() {
+    const scopedImages = Array.from(document.querySelectorAll("article img, main img, [role='main'] img, img"));
+    const candidates = [];
+
+    scopedImages.forEach((image, index) => {
+      if (!(image instanceof HTMLImageElement)) {
+        return;
+      }
+
+      const source = resolveUrl(image.currentSrc || image.src || image.getAttribute("src"));
+
+      if (!source || /\.(svg)(?:[?#].*)?$/i.test(source)) {
+        return;
+      }
+
+      const rect = image.getBoundingClientRect();
+      const naturalWidth = image.naturalWidth || image.width || rect.width;
+      const naturalHeight = image.naturalHeight || image.height || rect.height;
+
+      if (naturalWidth < 220 || naturalHeight < 120) {
+        return;
+      }
+
+      const inReadableRoot = image.closest("article, main, [role='main']");
+      const area = naturalWidth * naturalHeight;
+      const verticalPenalty = Math.max(0, rect.top) / 80;
+
+      candidates.push({
+        source,
+        score: (inReadableRoot ? 120000 : 0) + area - verticalPenalty - index
+      });
+    });
+
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.source || "";
+  }
+
+  return {
+    url: window.location.href,
+    title: normalizeText(document.title),
+    siteName: normalizeText(metaContent([
+      'meta[property="og:site_name"]',
+      'meta[name="application-name"]'
+    ])),
+    favicon: pickFavicon(),
+    imageUrl: pickImageFromMeta() || pickImageFromDom()
+  };
+}
+
+async function collectArticleMetadataForBrowser(extraMetadata = {}) {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return extraMetadata;
+  }
+
+  try {
+    const metadata = await browserView.webContents.executeJavaScript(
+      `(${collectBrowserArticleMetadata.toString()})()`,
+      true
+    );
+    const definedExtraMetadata = Object.fromEntries(
+      Object.entries(extraMetadata).filter(([, value]) => value !== undefined && value !== "")
+    );
+
+    return {
+      ...metadata,
+      ...definedExtraMetadata
+    };
+  } catch {
+    return extraMetadata;
+  }
+}
+
+async function ensureArticle(url, metadata = {}) {
+  const normalizedUrl = normalizeArticleUrl(url);
+
+  if (!normalizedUrl || !/^https?:\/\//.test(normalizedUrl)) {
+    return null;
+  }
+
+  const store = await readArtifactsStore();
+  const now = Date.now();
+  let article = store.articles.find((item) => item.normalizedUrl === normalizedUrl);
+
+  if (article) {
+    const nextImageUrl = metadata.imageUrl || article.imageUrl || "";
+    const nextFavicon = metadata.favicon || article.favicon || "";
+
+    article.url = url || article.url;
+    article.title = metadata.title || article.title || getSiteName(url);
+    article.siteName = metadata.siteName || article.siteName || getSiteName(url);
+    if (metadata.favicon && metadata.favicon !== article.favicon) {
+      article.faviconFileName = "";
+      article.faviconPath = "";
+      article.faviconMime = "";
+      article.faviconCapturedAt = 0;
+    }
+    article.favicon = nextFavicon;
+    if (metadata.imageUrl && metadata.imageUrl !== article.imageUrl) {
+      article.imageFileName = "";
+      article.imagePath = "";
+      article.imageMime = "";
+      article.imageCapturedAt = 0;
+    }
+    article.imageUrl = nextImageUrl;
+    article.lastOpenedAt = now;
+  } else {
+    article = {
+      id: createId("article"),
+      url,
+      normalizedUrl,
+      title: metadata.title || getSiteName(url) || url,
+      siteName: metadata.siteName || getSiteName(url),
+      favicon: metadata.favicon || "",
+      faviconFileName: "",
+      faviconPath: "",
+      faviconMime: "",
+      faviconCapturedAt: 0,
+      imageUrl: metadata.imageUrl || "",
+      imageFileName: "",
+      imagePath: "",
+      imageMime: "",
+      imageCapturedAt: 0,
+      createdAt: now,
+      lastOpenedAt: now,
+      collectionIds: []
+    };
+    store.articles.unshift(article);
+  }
+
+  await writeArtifactsStore(store);
+  return article;
+}
+
+function findArticleByUrl(store, url) {
+  const normalizedUrl = normalizeArticleUrl(url);
+
+  if (!normalizedUrl) {
+    return null;
+  }
+
+  return store.articles.find((item) => item.normalizedUrl === normalizedUrl) || null;
+}
+
+function isCurrentBrowserUrl(url) {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return false;
+  }
+
+  return normalizeArticleUrl(browserView.webContents.getURL()) === normalizeArticleUrl(url);
+}
+
+async function createOrUpdateArticleForArtifact(url, metadata = {}) {
+  const pageMetadata = isCurrentBrowserUrl(url)
+    ? await collectArticleMetadataForBrowser(metadata)
+    : metadata;
+  const article = await ensureArticle(url, {
+    title: pageMetadata.title || metadata.title,
+    siteName: pageMetadata.siteName || metadata.siteName || getSiteName(url),
+    favicon: pageMetadata.favicon || metadata.favicon,
+    imageUrl: pageMetadata.imageUrl || metadata.imageUrl
+  });
+
+  if (article?.imageUrl) {
+    void downloadArticleImage(article, article.imageUrl);
+  }
+
+  if (article?.favicon) {
+    void downloadArticleFavicon(article, article.favicon);
+  }
+
+  return article;
+}
+
+function getArticleCounts(store, articleId) {
+  return {
+    words: store.words.filter((item) => item.articleId === articleId).length,
+    excerpts: store.excerpts.filter((item) => item.articleId === articleId).length,
+    aiThreads: store.aiThreads.filter((item) => item.articleId === articleId).length
+  };
+}
+
+function enrichArticles(store) {
+  return store.articles
+    .slice()
+    .filter((article) => articleHasArtifacts(store, article.id))
+    .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)
+    .map((article) => toRendererArticle(store, article));
+}
+
+function findArticle(store, articleId) {
+  return store.articles.find((article) => article.id === articleId) || null;
+}
+
+function withArticle(store, item) {
+  return {
+    ...item,
+    article: toRendererArticle(store, findArticle(store, item.articleId))
+  };
+}
+
+function createArtifactsSnapshot(store, articleId = "") {
+  const currentArticle = articleId ? findArticle(store, articleId) : null;
+
+  return {
+    articles: enrichArticles(store),
+    words: store.words.slice().sort((a, b) => b.createdAt - a.createdAt).map((item) => withArticle(store, item)),
+    excerpts: store.excerpts.slice().sort((a, b) => b.createdAt - a.createdAt).map((item) => withArticle(store, item)),
+    aiThreads: store.aiThreads.slice().sort((a, b) => b.updatedAt - a.updatedAt).map((item) => withArticle(store, item)),
+    currentArticle: toRendererArticle(store, currentArticle),
+    currentArticleArtifacts: currentArticle
+      ? {
+          words: store.words.filter((item) => item.articleId === currentArticle.id).sort((a, b) => b.createdAt - a.createdAt),
+          excerpts: store.excerpts.filter((item) => item.articleId === currentArticle.id).sort((a, b) => b.createdAt - a.createdAt),
+          aiThreads: store.aiThreads.filter((item) => item.articleId === currentArticle.id).sort((a, b) => b.updatedAt - a.updatedAt)
+        }
+      : {
+          words: [],
+          excerpts: [],
+          aiThreads: []
+        }
+  };
+}
+
+function sanitizeArticlePayload(payload = {}) {
+  return {
+    url: truncatePayloadText(payload.url, 2000),
+    title: truncatePayloadText(payload.title, 240),
+    siteName: truncatePayloadText(payload.siteName, 240),
+    favicon: truncatePayloadText(payload.favicon, 2000),
+    imageUrl: truncatePayloadText(payload.imageUrl, 2000)
+  };
+}
+
+async function getArtifactsSnapshotForPayload(payload = {}) {
+  const articlePayload = sanitizeArticlePayload(payload);
+  const store = await readArtifactsStore();
+  const article = articlePayload.url ? findArticleByUrl(store, articlePayload.url) : null;
+  const currentArticleId = article && articleHasArtifacts(store, article.id)
+    ? article.id
+    : payload.articleId || "";
+
+  void queueMissingArticleMediaDownloads(store);
+
+  return createArtifactsSnapshot(store, currentArticleId);
 }
 
 function normalizeDictionaryWord(value) {
@@ -384,9 +1067,15 @@ function createBrowserView() {
   });
 
   browserView.webContents.on("did-start-loading", sendBrowserState);
-  browserView.webContents.on("did-stop-loading", sendBrowserState);
-  browserView.webContents.on("did-navigate", sendBrowserState);
-  browserView.webContents.on("did-navigate-in-page", sendBrowserState);
+  browserView.webContents.on("did-stop-loading", () => {
+    sendBrowserState();
+  });
+  browserView.webContents.on("did-navigate", () => {
+    sendBrowserState();
+  });
+  browserView.webContents.on("did-navigate-in-page", () => {
+    sendBrowserState();
+  });
   browserView.webContents.on("dom-ready", installSelectionToolbarInBrowser);
 
   mainWindow.contentView.addChildView(browserView);
@@ -814,6 +1503,36 @@ function installSelectionToolbar() {
     };
   }
 
+  function buildSelectionPayload(selection, exact) {
+    if (!selection || selection.rangeCount === 0) {
+      return {
+        exact,
+        prefix: "",
+        suffix: ""
+      };
+    }
+
+    const range = selection.getRangeAt(0);
+    const blockElement = getReadableBlock(range.startContainer);
+
+    if (!blockElement) {
+      return {
+        exact,
+        prefix: "",
+        suffix: ""
+      };
+    }
+
+    const prefixText = normalizeText(rangeTextBefore(range, blockElement));
+    const suffixText = normalizeText(rangeTextAfter(range, blockElement));
+
+    return {
+      exact,
+      prefix: prefixText.slice(-240),
+      suffix: suffixText.slice(0, 240)
+    };
+  }
+
   function renderDictionaryResult(result, token) {
     if (token !== lookupToken || !wordDefinition || !wordPhonetic) {
       return;
@@ -1043,6 +1762,7 @@ function installSelectionToolbar() {
       input: normalizeText(input?.value || "").slice(0, 1000),
       url: window.location.href,
       title: document.title,
+      selector: buildSelectionPayload(window.getSelection(), selectionText),
       createdAt: Date.now()
     };
 
@@ -1433,6 +2153,35 @@ function createMainWindow() {
   }
 }
 
+function registerArticleImageProtocol() {
+  protocol.handle(ARTICLE_IMAGE_PROTOCOL, async (request) => {
+    try {
+      const requestUrl = new URL(request.url);
+      const fileName = decodeURIComponent(requestUrl.pathname.replace(/^\/+/, ""));
+      const directoryByHost = {
+        article: getArticleImagesDir(),
+        favicon: getArticleFaviconsDir()
+      };
+      const directoryGetter = directoryByHost[requestUrl.hostname];
+
+      if (!directoryGetter || !fileName || fileName !== path.basename(fileName)) {
+        return new Response("Not found", { status: 404 });
+      }
+
+      const imagesDir = path.resolve(directoryGetter);
+      const imagePath = path.resolve(path.join(imagesDir, fileName));
+
+      if (!imagePath.startsWith(`${imagesDir}${path.sep}`) || !(await pathExists(imagePath))) {
+        return new Response("Not found", { status: 404 });
+      }
+
+      return net.fetch(pathToFileURL(imagePath).toString());
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
+}
+
 ipcMain.handle("browser:open", async (_event, url) => {
   const view = createBrowserView();
 
@@ -1616,6 +2365,11 @@ function sanitizeSelectionAction(payload) {
     input: truncatePayloadText(payload?.input, 1000),
     url: truncatePayloadText(payload?.url, 2000),
     title: truncatePayloadText(payload?.title, 240),
+    selector: {
+      exact: truncatePayloadText(payload?.selector?.exact || text, 8000),
+      prefix: truncatePayloadText(payload?.selector?.prefix, 500),
+      suffix: truncatePayloadText(payload?.selector?.suffix, 500)
+    },
     createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
   };
 }
@@ -1649,7 +2403,183 @@ function sanitizeWordbookPayload(payload) {
   };
 }
 
-ipcMain.on("selection:action", (event, payload) => {
+async function answerSelectionQuestion({ article, selectedText, question }) {
+  const apiKey = await getOpenAIKey();
+
+  if (!apiKey) {
+    return `（Mock）${question || "解释这段内容"}：这段内容的重点是 ${selectedText.slice(0, 120)}${selectedText.length > 120 ? "..." : ""}`;
+  }
+
+  const apiBase = await getOpenAIBase();
+  const response = await fetch(`${apiBase}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model: DEFAULT_AI_MODEL,
+      messages: [
+        {
+          role: "system",
+          content: "你是一个阅读助手。回答要清晰、简洁。如果用户问的是解释，请先解释这段话的意思，再说明它在上下文中可能承担的作用。"
+        },
+        {
+          role: "user",
+          content: [
+            `文章标题：${article?.title || ""}`,
+            `文章 URL：${article?.url || ""}`,
+            `用户选中的内容：${selectedText}`,
+            `用户的问题：${question}`
+          ].join("\n\n")
+        }
+      ]
+    })
+  });
+
+  if (!response.ok) {
+    return "AI 请求失败，但这次询问已经保存。";
+  }
+
+  const data = await response.json();
+  return collectChatCompletionText(data) || "AI 没有返回内容，但这次询问已经保存。";
+}
+
+async function saveWordArtifact(payload) {
+  const entry = sanitizeWordbookPayload(payload);
+
+  if (!entry) {
+    throw new Error("INVALID_WORDBOOK_ENTRY");
+  }
+
+  const dictionary = await lookupDictionaryWord(entry.word);
+  const article = await createOrUpdateArticleForArtifact(entry.source.url, {
+    title: entry.source.title,
+    siteName: getSiteName(entry.source.url)
+  });
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  const store = await readArtifactsStore();
+  const existing = store.words.find((item) =>
+    item.articleId === article.id &&
+    normalizeDictionaryWord(item.word) === entry.normalized
+  );
+
+  if (existing) {
+    return {
+      entry: withArticle(store, existing),
+      duplicate: true
+    };
+  }
+
+  const wordItem = {
+    id: createId("word"),
+    articleId: article.id,
+    word: entry.word,
+    phonetic: dictionary.found ? dictionary.phonetic : "",
+    translation: dictionary.found ? (dictionary.translation || []).join("\n") : "",
+    definition: dictionary.found ? (dictionary.definition || []).join("\n") : "",
+    sourceSentence: entry.sentence,
+    sourceUrl: entry.source.url,
+    sourceTitle: entry.source.title || article.title,
+    selector: entry.selector,
+    createdAt: entry.createdAt
+  };
+
+  store.words.unshift(wordItem);
+  await writeArtifactsStore(store);
+
+  return {
+    entry: withArticle(store, wordItem),
+    duplicate: false
+  };
+}
+
+async function saveExcerptArtifact(action) {
+  const article = await createOrUpdateArticleForArtifact(action.url, {
+    title: action.title,
+    siteName: getSiteName(action.url)
+  });
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  const store = await readArtifactsStore();
+  const excerpt = {
+    id: createId("excerpt"),
+    articleId: article.id,
+    selectedText: action.text,
+    note: action.input,
+    sourceUrl: action.url,
+    sourceTitle: action.title || article.title,
+    contextBefore: action.selector.prefix,
+    contextAfter: action.selector.suffix,
+    textQuoteSelector: action.selector,
+    createdAt: action.createdAt
+  };
+
+  store.excerpts.unshift(excerpt);
+  await writeArtifactsStore(store);
+
+  return withArticle(store, excerpt);
+}
+
+async function saveAIThreadArtifact(action) {
+  const article = await createOrUpdateArticleForArtifact(action.url, {
+    title: action.title,
+    siteName: getSiteName(action.url)
+  });
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  const question = action.input || "解释这段内容";
+  const selectedText = action.text.slice(0, 3000);
+  const now = Date.now();
+  const answer = await answerSelectionQuestion({
+    article,
+    selectedText,
+    question
+  });
+  const store = await readArtifactsStore();
+  const thread = {
+    id: createId("thread"),
+    articleId: article.id,
+    selectedText,
+    sourceUrl: action.url,
+    sourceTitle: action.title || article.title,
+    title: question,
+    messages: [
+      {
+        id: createId("msg"),
+        role: "user",
+        content: question,
+        createdAt: now
+      },
+      {
+        id: createId("msg"),
+        role: "assistant",
+        content: answer,
+        createdAt: Date.now()
+      }
+    ],
+    saved: false,
+    createdAt: now,
+    updatedAt: Date.now()
+  };
+
+  store.aiThreads.unshift(thread);
+  await writeArtifactsStore(store);
+
+  return withArticle(store, thread);
+}
+
+async function handleSelectionAction(event, payload) {
   if (!browserView || event.sender !== browserView.webContents) {
     return;
   }
@@ -1660,7 +2590,41 @@ ipcMain.on("selection:action", (event, payload) => {
     return;
   }
 
-  mainWindow.webContents.send("selection:action", action);
+  try {
+    if (action.action === "excerpt") {
+      const excerpt = await saveExcerptArtifact(action);
+      mainWindow.webContents.send("selection:action", {
+        ...action,
+        excerpt
+      });
+      mainWindow.webContents.send("artifacts:changed", {
+        articleId: excerpt.articleId
+      });
+    } else {
+      mainWindow.webContents.send("selection:action", {
+        ...action,
+        pending: true
+      });
+
+      const thread = await saveAIThreadArtifact(action);
+      mainWindow.webContents.send("selection:action", {
+        ...action,
+        thread
+      });
+      mainWindow.webContents.send("artifacts:changed", {
+        articleId: thread.articleId
+      });
+    }
+  } catch {
+    mainWindow.webContents.send("selection:action", {
+      ...action,
+      error: true
+    });
+  }
+}
+
+ipcMain.on("selection:action", (event, payload) => {
+  void handleSelectionAction(event, payload);
 });
 
 ipcMain.handle("wordbook:lookup", async (_event, payload = {}) => {
@@ -1682,40 +2646,27 @@ ipcMain.handle("wordbook:save", async (event, payload = {}) => {
     throw new Error("INVALID_WORDBOOK_SENDER");
   }
 
-  const entry = sanitizeWordbookPayload(payload);
-
-  if (!entry) {
-    throw new Error("INVALID_WORDBOOK_ENTRY");
-  }
-
-  const wordbook = await readWordbook();
-  const existing = wordbook.entries.find((item) =>
-    item.normalized === entry.normalized &&
-    item.sentence === entry.sentence &&
-    item.source?.url === entry.source.url
-  );
-
-  if (!existing) {
-    wordbook.entries.unshift(entry);
-    await writeWordbook(wordbook);
-  }
-
-  const savedEntry = existing || entry;
+  const result = await saveWordArtifact(payload);
 
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("wordbook:saved", {
-      ...savedEntry,
-      duplicate: Boolean(existing)
+      ...result.entry,
+      duplicate: result.duplicate
+    });
+    mainWindow.webContents.send("artifacts:changed", {
+      articleId: result.entry.articleId
     });
   }
 
-  return {
-    entry: savedEntry,
-    duplicate: Boolean(existing)
-  };
+  return result;
+});
+
+ipcMain.handle("artifacts:snapshot", async (_event, payload = {}) => {
+  return getArtifactsSnapshotForPayload(payload);
 });
 
 app.whenReady().then(() => {
+  registerArticleImageProtocol();
   createMainWindow();
 
   app.on("activate", () => {
