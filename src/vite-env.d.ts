@@ -11,6 +11,13 @@ declare global {
   interface Window {
     knowledgeBrowser?: {
       platform: NodeJS.Platform;
+      settings: {
+        hasOpenAIKey: () => Promise<boolean>;
+        getOpenAIConfig: () => Promise<{ hasKey: boolean; apiBase: string }>;
+        saveOpenAIKey: (apiKey: string) => Promise<{ hasKey: boolean; encrypted: boolean }>;
+        saveOpenAIBase: (apiBase: string) => Promise<{ apiBase: string }>;
+        clearOpenAIKey: () => Promise<{ hasKey: boolean }>;
+      };
       browser: {
         open: (url: string) => Promise<void>;
         hide: () => Promise<void>;
@@ -21,6 +28,17 @@ declare global {
         reload: () => Promise<void>;
         stop: () => Promise<void>;
         onState: (listener: (state: BrowserState) => void) => () => void;
+      };
+      translation: {
+        translateVisible: (options: {
+          targetLanguage: string;
+          model: string;
+        }) => Promise<{
+          collected: number;
+          translated?: number;
+          applied: number;
+        }>;
+        clear: () => Promise<boolean>;
       };
     };
   }

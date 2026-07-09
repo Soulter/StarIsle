@@ -2,6 +2,13 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("knowledgeBrowser", {
   platform: process.platform,
+  settings: {
+    hasOpenAIKey: () => ipcRenderer.invoke("settings:has-openai-key"),
+    getOpenAIConfig: () => ipcRenderer.invoke("settings:get-openai-config"),
+    saveOpenAIKey: (apiKey) => ipcRenderer.invoke("settings:save-openai-key", apiKey),
+    saveOpenAIBase: (apiBase) => ipcRenderer.invoke("settings:save-openai-base", apiBase),
+    clearOpenAIKey: () => ipcRenderer.invoke("settings:clear-openai-key")
+  },
   browser: {
     open: (url) => ipcRenderer.invoke("browser:open", url),
     hide: () => ipcRenderer.invoke("browser:hide"),
@@ -17,5 +24,9 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
 
       return () => ipcRenderer.removeListener("browser:state", wrapped);
     }
+  },
+  translation: {
+    translateVisible: (options) => ipcRenderer.invoke("translation:translate-visible", options),
+    clear: () => ipcRenderer.invoke("translation:clear")
   }
 });

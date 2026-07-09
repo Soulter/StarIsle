@@ -5,13 +5,16 @@ import {
   Bot,
   Compass,
   Home,
+  KeyRound,
   Library,
+  Languages,
   PanelRightClose,
   PanelRightOpen,
   RefreshCw,
   Search,
   ShieldPlus,
-  StopCircle
+  StopCircle,
+  Trash2
 } from "lucide-react";
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 
@@ -26,6 +29,7 @@ type RecentItem = {
 };
 
 const wallpaperMode: WallpaperMode = "plain";
+const defaultOpenAIBase = "https://api.openai.com/v1";
 
 function App() {
   const [route, setRoute] = useState<AppRoute>({ name: "home" });
@@ -252,6 +256,15 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   const [canGoForward, setCanGoForward] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [hasOpenAIKey, setHasOpenAIKey] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [apiBase, setApiBase] = useState(defaultOpenAIBase);
+  const [targetLanguage, setTargetLanguage] = useState("Simplified Chinese");
+  const [translationModel, setTranslationModel] = useState("gpt-5.4-mini");
+  const [translationBusy, setTranslationBusy] = useState(false);
+  const [translationAutoEnabled, setTranslationAutoEnabled] = useState(false);
+  const [translationStatus, setTranslationStatus] = useState("");
+  const translationBusyRef = useRef(false);
 
   const host = useMemo(() => {
     try {
@@ -289,6 +302,25 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   }, [aiPanelOpen]);
 
   useEffect(() => {
+    window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
+      setHasOpenAIKey(result.hasKey);
+      setApiBase(result.apiBase || defaultOpenAIBase);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!translationAutoEnabled) {
+      return;
+    }
+
+    const interval = window.setInterval(() => {
+      void translateVisibleArea({ silent: true });
+    }, 1400);
+
+    return () => window.clearInterval(interval);
+  }, [translationAutoEnabled, targetLanguage, translationModel]);
+
+  useEffect(() => {
     return () => {
       window.knowledgeBrowser?.browser.hide();
     };
@@ -320,6 +352,92 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
     setCurrentUrl(normalized);
     setAddressInput(normalized);
     onOpenUrl(normalized);
+  }
+
+  async function saveOpenAIKey() {
+    if (!apiKeyInput.trim()) {
+      setTranslationStatus("Enter an OpenAI API key.");
+      return;
+    }
+
+    try {
+      await window.knowledgeBrowser?.settings.saveOpenAIKey(apiKeyInput);
+      setHasOpenAIKey(true);
+      setApiKeyInput("");
+      setTranslationStatus("OpenAI key saved.");
+    } catch {
+      setTranslationStatus("Could not save OpenAI key.");
+    }
+  }
+
+  async function clearOpenAIKey() {
+    setTranslationAutoEnabled(false);
+    await window.knowledgeBrowser?.settings.clearOpenAIKey();
+    setHasOpenAIKey(false);
+    setApiKeyInput("");
+    setTranslationStatus("OpenAI key cleared.");
+  }
+
+  async function saveOpenAIBase() {
+    try {
+      const result = await window.knowledgeBrowser?.settings.saveOpenAIBase(apiBase);
+      setApiBase(result?.apiBase || defaultOpenAIBase);
+      setTranslationStatus("API base saved.");
+    } catch {
+      setTranslationStatus("Could not save API base.");
+    }
+  }
+
+  async function translateVisibleArea(options: { silent?: boolean } = {}) {
+    if (translationBusyRef.current) {
+      return;
+    }
+
+    translationBusyRef.current = true;
+    setTranslationBusy(true);
+
+    if (!options.silent) {
+      setTranslationStatus("Translating visible area...");
+    }
+
+    try {
+      const result = await window.knowledgeBrowser?.translation.translateVisible({
+        targetLanguage,
+        model: translationModel
+      });
+
+      if (!result || result.collected === 0) {
+        if (!options.silent) {
+          setTranslationStatus("No visible text found.");
+        }
+      } else {
+        setTranslationStatus(`Translated ${result.applied} visible blocks.`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      setTranslationAutoEnabled(false);
+      setTranslationStatus(message.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key first." : "Translation failed.");
+    } finally {
+      translationBusyRef.current = false;
+      setTranslationBusy(false);
+    }
+  }
+
+  async function toggleTranslationMode() {
+    if (translationAutoEnabled) {
+      setTranslationAutoEnabled(false);
+      setTranslationStatus("Translate mode paused.");
+      return;
+    }
+
+    setTranslationAutoEnabled(true);
+    await translateVisibleArea();
+  }
+
+  async function clearTranslations() {
+    setTranslationAutoEnabled(false);
+    await window.knowledgeBrowser?.translation.clear();
+    setTranslationStatus("Translations cleared.");
   }
 
   return (
@@ -410,12 +528,84 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
             <Bot size={18} strokeWidth={1.9} />
             <span>AI Reading Assistant</span>
           </div>
-          <p>Coming soon.</p>
-          <div className="ai-panel__tabs" aria-hidden="true">
-            <span>Overview</span>
-            <span>Ask</span>
-            <span>Translate</span>
-            <span>Notes</span>
+          <div className="ai-panel__body">
+            <div className="translate-field">
+              <label htmlFor="openai-key">OpenAI key</label>
+              <div className="translate-row">
+                <input
+                  id="openai-key"
+                  className="panel-input"
+                  type="password"
+                  value={apiKeyInput}
+                  placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
+                  onChange={(event) => setApiKeyInput(event.target.value)}
+                />
+                <button className="panel-icon-button" type="button" aria-label="Save key" title="Save key" onClick={saveOpenAIKey}>
+                  <KeyRound size={16} strokeWidth={1.9} />
+                </button>
+              </div>
+              {hasOpenAIKey ? (
+                <button className="panel-link-button" type="button" onClick={clearOpenAIKey}>
+                  Clear key
+                </button>
+              ) : null}
+            </div>
+
+            <div className="translate-field">
+              <label htmlFor="target-language">Target</label>
+              <input
+                id="target-language"
+                className="panel-input"
+                value={targetLanguage}
+                onChange={(event) => setTargetLanguage(event.target.value)}
+              />
+            </div>
+
+            <div className="translate-field">
+              <label htmlFor="openai-base">API base</label>
+              <div className="translate-row">
+                <input
+                  id="openai-base"
+                  className="panel-input"
+                  value={apiBase}
+                  placeholder={defaultOpenAIBase}
+                  spellCheck={false}
+                  onChange={(event) => setApiBase(event.target.value)}
+                />
+                <button className="panel-icon-button" type="button" aria-label="Save API base" title="Save API base" onClick={saveOpenAIBase}>
+                  <KeyRound size={16} strokeWidth={1.9} />
+                </button>
+              </div>
+            </div>
+
+            <div className="translate-field">
+              <label htmlFor="translation-model">Model</label>
+              <input
+                id="translation-model"
+                className="panel-input"
+                value={translationModel}
+                onChange={(event) => setTranslationModel(event.target.value)}
+              />
+            </div>
+
+            <button
+              className={translationAutoEnabled ? "panel-command panel-command--active" : "panel-command"}
+              type="button"
+              disabled={translationBusy}
+              onClick={toggleTranslationMode}
+            >
+              <Languages size={16} strokeWidth={1.9} />
+              {translationAutoEnabled ? "Pause translate" : "Translate"}
+            </button>
+
+            <button className="panel-command panel-command--secondary" type="button" onClick={clearTranslations}>
+              <Trash2 size={16} strokeWidth={1.9} />
+              Clear translations
+            </button>
+
+            <div className="translation-status" role="status" aria-live="polite">
+              {translationStatus}
+            </div>
           </div>
         </aside>
       </div>
