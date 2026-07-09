@@ -135,6 +135,7 @@ function createBrowserView() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      preload: path.join(__dirname, "browser-preload.cjs"),
       sandbox: true,
       partition: "persist:knowledge-browser"
     }
@@ -153,11 +154,447 @@ function createBrowserView() {
   browserView.webContents.on("did-stop-loading", sendBrowserState);
   browserView.webContents.on("did-navigate", sendBrowserState);
   browserView.webContents.on("did-navigate-in-page", sendBrowserState);
+  browserView.webContents.on("dom-ready", installSelectionToolbarInBrowser);
 
   mainWindow.contentView.addChildView(browserView);
   updateBrowserBounds();
 
   return browserView;
+}
+
+async function installSelectionToolbarInBrowser() {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return;
+  }
+
+  try {
+    await browserView.webContents.executeJavaScript(
+      `(${installSelectionToolbar.toString()})()`,
+      true
+    );
+  } catch {
+    // Some pages block script execution during early navigations; the next DOM-ready will retry.
+  }
+}
+
+function installSelectionToolbar() {
+  if (window.__kbSelectionToolbarInstalled) {
+    return true;
+  }
+
+  window.__kbSelectionToolbarInstalled = true;
+
+  const rootId = "__kb_selection_popover";
+  const styleId = "__kb_selection_style";
+  const minTextLength = 2;
+  const maxTextLength = 8000;
+  let root = null;
+  let input = null;
+  let status = null;
+  let selectionText = "";
+  let selectionTimer = 0;
+  let hideTimer = 0;
+  let restTimer = 0;
+
+  function normalizeText(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function clamp(value, min, max) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  function ensureStyle() {
+    if (document.getElementById(styleId)) {
+      return;
+    }
+
+    const style = document.createElement("style");
+    style.id = styleId;
+    style.textContent = `
+      #${rootId} {
+        all: initial;
+        position: fixed;
+        top: 0;
+        left: 0;
+        z-index: 2147483647;
+        display: none;
+        width: min(438px, calc(100vw - 28px));
+        color: #171717;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        letter-spacing: 0;
+        opacity: 1;
+        transform: translate3d(0, 0, 0);
+        transition: opacity 220ms ease;
+      }
+
+      #${rootId}[data-visible="true"] {
+        display: block;
+      }
+
+      #${rootId}[data-resting="true"] {
+        opacity: 0.42;
+      }
+
+      #${rootId}[data-resting="true"]:hover,
+      #${rootId}[data-resting="true"]:focus-within {
+        opacity: 1;
+      }
+
+      #${rootId} .kb-selection-card {
+        box-sizing: border-box;
+        display: grid;
+        grid-template-columns: minmax(160px, 1fr) auto;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        padding: 8px;
+        border: 1px solid rgba(17, 17, 17, 0.07);
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.97);
+        box-shadow:
+          0 18px 48px rgba(17, 24, 39, 0.16),
+          0 3px 12px rgba(17, 24, 39, 0.08);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+      }
+
+      #${rootId} input {
+        all: unset;
+        box-sizing: border-box;
+        width: 100%;
+        min-width: 0;
+        height: 38px;
+        padding: 0 12px;
+        border-radius: 12px;
+        background: #f5f5f3;
+        color: #171717;
+        font: 500 14px/38px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+
+      #${rootId} input::placeholder {
+        color: #8b8d91;
+      }
+
+      #${rootId} .kb-selection-actions {
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      #${rootId} button {
+        all: unset;
+        box-sizing: border-box;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 38px;
+        padding: 0 12px;
+        border-radius: 12px;
+        cursor: pointer;
+        font: 700 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        white-space: nowrap;
+        transition:
+          background 130ms ease,
+          color 130ms ease,
+          transform 130ms ease;
+      }
+
+      #${rootId} button:hover {
+        transform: translateY(-1px);
+      }
+
+      #${rootId} .kb-selection-excerpt {
+        background: #f0f0ee;
+        color: #1f2023;
+      }
+
+      #${rootId} .kb-selection-ask {
+        background: #161719;
+        color: #ffffff;
+      }
+
+      #${rootId} .kb-selection-status {
+        box-sizing: border-box;
+        display: none;
+        grid-column: 1 / -1;
+        min-height: 18px;
+        padding: 0 8px 2px;
+        color: #6d737a;
+        font: 600 12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+
+      #${rootId}[data-state="sent"] .kb-selection-status {
+        display: block;
+      }
+
+      @media (max-width: 520px) {
+        #${rootId} .kb-selection-card {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        #${rootId} .kb-selection-actions button {
+          flex: 1 1 0;
+        }
+      }
+    `;
+    document.documentElement.appendChild(style);
+  }
+
+  function ensureRoot() {
+    if (root && document.documentElement.contains(root)) {
+      return root;
+    }
+
+    ensureStyle();
+
+    root = document.createElement("div");
+    root.id = rootId;
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-label", "Selection actions");
+    root.innerHTML = `
+      <div class="kb-selection-card">
+        <input class="kb-selection-input" type="text" placeholder="写摘录笔记，或输入问题" />
+        <div class="kb-selection-actions">
+          <button class="kb-selection-excerpt" type="button">✍️ 摘录</button>
+          <button class="kb-selection-ask" type="button">✨ 询问</button>
+        </div>
+        <div class="kb-selection-status" aria-live="polite"></div>
+      </div>
+    `;
+
+    input = root.querySelector(".kb-selection-input");
+    status = root.querySelector(".kb-selection-status");
+
+    root.addEventListener("mousedown", (event) => {
+      event.stopPropagation();
+    });
+    root.addEventListener("mouseenter", wakePopover);
+    root.addEventListener("mouseleave", scheduleRest);
+    root.addEventListener("focusin", wakePopover);
+    root.addEventListener("focusout", scheduleRest);
+
+    root.querySelector(".kb-selection-excerpt").addEventListener("click", () => submitAction("excerpt"));
+    root.querySelector(".kb-selection-ask").addEventListener("click", () => submitAction("ask"));
+
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        hidePopover();
+      }
+
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        submitAction("ask");
+      }
+    });
+
+    document.documentElement.appendChild(root);
+    return root;
+  }
+
+  function getSelectionRect(selection) {
+    if (!selection || selection.rangeCount === 0) {
+      return null;
+    }
+
+    const range = selection.getRangeAt(0);
+
+    function cloneRect(rect, fallbackRect = null) {
+      return {
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        left: rect.left,
+        width: rect.width,
+        height: rect.height,
+        fallbackRect
+      };
+    }
+
+    function isUsableRect(rect) {
+      const visibleWidth = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0);
+      const visibleHeight = Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0);
+      return visibleWidth > 4 && visibleHeight > 4;
+    }
+
+    const rects = Array.from(range.getClientRects()).filter(isUsableRect);
+    const firstSelectionRect = rects[0] || range.getBoundingClientRect();
+    const fallbackRect = cloneRect(firstSelectionRect);
+    const startNode = range.startContainer;
+    const startElement = startNode?.nodeType === Node.TEXT_NODE ? startNode.parentElement : startNode;
+    const blockElement = startElement instanceof HTMLElement
+      ? startElement.closest("p, li, blockquote, figcaption, h1, h2, h3, h4, h5, h6, section, article")
+      : null;
+
+    if (blockElement instanceof HTMLElement) {
+      const blockRect = blockElement.getBoundingClientRect();
+
+      if (
+        isUsableRect(blockRect) &&
+        Math.abs(blockRect.top - firstSelectionRect.top) < window.innerHeight
+      ) {
+        return cloneRect(blockRect, fallbackRect);
+      }
+    }
+
+    if (rects.length > 0) {
+      return fallbackRect;
+    }
+
+    return firstSelectionRect.width > 0 && firstSelectionRect.height > 0 ? fallbackRect : null;
+  }
+
+  function positionPopover(rect) {
+    const popover = ensureRoot();
+    const width = popover.offsetWidth || 438;
+    const height = popover.offsetHeight || 58;
+
+    if (rect.fallbackRect && rect.top - height - 12 < 12) {
+      rect = rect.fallbackRect;
+    }
+
+    const left = clamp((rect.left + rect.right) / 2 - width / 2, 14, window.innerWidth - width - 14);
+    const topAbove = rect.top - height - 12;
+    const topBelow = rect.bottom + 12;
+    const top = topAbove >= 12 ? topAbove : clamp(topBelow, 12, window.innerHeight - height - 12);
+
+    popover.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  }
+
+  function hidePopover() {
+    if (!root) {
+      return;
+    }
+
+    window.clearTimeout(restTimer);
+    root.dataset.visible = "false";
+    root.dataset.state = "idle";
+    root.dataset.resting = "false";
+  }
+
+  function wakePopover() {
+    window.clearTimeout(restTimer);
+
+    if (root) {
+      root.dataset.resting = "false";
+    }
+  }
+
+  function scheduleRest() {
+    window.clearTimeout(restTimer);
+    restTimer = window.setTimeout(() => {
+      if (!root || root.dataset.visible !== "true" || root.matches(":hover") || root.contains(document.activeElement)) {
+        return;
+      }
+
+      root.dataset.resting = "true";
+    }, 1800);
+  }
+
+  function showPopover() {
+    const activeElement = document.activeElement;
+
+    if (root && root.contains(activeElement)) {
+      return;
+    }
+
+    const selection = window.getSelection();
+    const text = normalizeText(selection?.toString());
+
+    if (!selection || text.length < minTextLength || selection.rangeCount === 0) {
+      hidePopover();
+      return;
+    }
+
+    const anchorNode = selection.anchorNode;
+    const anchorElement = anchorNode?.nodeType === Node.TEXT_NODE ? anchorNode.parentElement : anchorNode;
+
+    if (
+      anchorElement instanceof HTMLElement &&
+      anchorElement.closest(`input, textarea, select, button, [contenteditable="true"], #${rootId}`)
+    ) {
+      hidePopover();
+      return;
+    }
+
+    const rect = getSelectionRect(selection);
+
+    if (!rect) {
+      hidePopover();
+      return;
+    }
+
+    selectionText = text.slice(0, maxTextLength);
+    const popover = ensureRoot();
+    popover.dataset.visible = "true";
+    popover.dataset.state = "ready";
+    popover.dataset.resting = "false";
+    status.textContent = "";
+    input.value = "";
+
+    window.requestAnimationFrame(() => positionPopover(rect));
+    scheduleRest();
+  }
+
+  function submitAction(action) {
+    if (!selectionText) {
+      hidePopover();
+      return;
+    }
+
+    const payload = {
+      action,
+      text: selectionText,
+      input: normalizeText(input?.value || "").slice(0, 1000),
+      url: window.location.href,
+      title: document.title,
+      createdAt: Date.now()
+    };
+
+    if (window.__knowledgeSelection?.sendAction) {
+      window.__knowledgeSelection.sendAction(payload);
+    }
+
+    if (status) {
+      status.textContent = action === "excerpt" ? "已摘录" : "已发送";
+    }
+
+    if (root) {
+      root.dataset.state = "sent";
+      root.dataset.resting = "false";
+    }
+
+    window.clearTimeout(restTimer);
+    window.clearTimeout(hideTimer);
+    hideTimer = window.setTimeout(hidePopover, 900);
+  }
+
+  function scheduleShow(delay = 70) {
+    window.clearTimeout(selectionTimer);
+    selectionTimer = window.setTimeout(showPopover, delay);
+  }
+
+  document.addEventListener("selectionchange", () => scheduleShow(120));
+  document.addEventListener("mouseup", () => scheduleShow(40), true);
+  document.addEventListener("keyup", (event) => {
+    if (event.key === "Escape") {
+      hidePopover();
+      return;
+    }
+
+    scheduleShow(40);
+  }, true);
+  document.addEventListener("mousedown", (event) => {
+    if (root && !root.contains(event.target)) {
+      hidePopover();
+    }
+  }, true);
+  window.addEventListener("scroll", hidePopover, true);
+  window.addEventListener("resize", hidePopover);
+
+  return true;
 }
 
 function collectVisibleTranslatableBlocks() {
@@ -648,6 +1085,44 @@ ipcMain.handle("translation:clear", async () => {
     `(${clearVisibleTranslations.toString()})()`,
     true
   );
+});
+
+function truncatePayloadText(value, maxLength) {
+  return String(value || "").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+
+function sanitizeSelectionAction(payload) {
+  const action = payload?.action === "ask" || payload?.action === "excerpt" ? payload.action : "";
+  const text = truncatePayloadText(payload?.text, 8000);
+
+  if (!action || !text) {
+    return null;
+  }
+
+  const createdAt = Number(payload?.createdAt);
+
+  return {
+    action,
+    text,
+    input: truncatePayloadText(payload?.input, 1000),
+    url: truncatePayloadText(payload?.url, 2000),
+    title: truncatePayloadText(payload?.title, 240),
+    createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
+  };
+}
+
+ipcMain.on("selection:action", (event, payload) => {
+  if (!browserView || event.sender !== browserView.webContents) {
+    return;
+  }
+
+  const action = sanitizeSelectionAction(payload);
+
+  if (!action || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  mainWindow.webContents.send("selection:action", action);
 });
 
 app.whenReady().then(() => {

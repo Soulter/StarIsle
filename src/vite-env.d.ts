@@ -8,6 +8,15 @@ declare global {
     isLoading: boolean;
   };
 
+  type SelectionAction = {
+    action: "excerpt" | "ask";
+    text: string;
+    input: string;
+    url: string;
+    title: string;
+    createdAt: number;
+  };
+
   interface Window {
     knowledgeBrowser?: {
       platform: NodeJS.Platform;
@@ -39,6 +48,9 @@ declare global {
           applied: number;
         }>;
         clear: () => Promise<boolean>;
+      };
+      selection: {
+        onAction: (listener: (payload: SelectionAction) => void) => () => void;
       };
     };
   }

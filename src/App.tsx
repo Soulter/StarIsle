@@ -264,6 +264,7 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   const [translationBusy, setTranslationBusy] = useState(false);
   const [translationAutoEnabled, setTranslationAutoEnabled] = useState(false);
   const [translationStatus, setTranslationStatus] = useState("");
+  const [selectionActions, setSelectionActions] = useState<SelectionAction[]>([]);
   const translationBusyRef = useRef(false);
 
   const host = useMemo(() => {
@@ -300,6 +301,16 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
   useEffect(() => {
     window.knowledgeBrowser?.browser.setPanelOpen(aiPanelOpen);
   }, [aiPanelOpen]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.selection.onAction((payload) => {
+      setSelectionActions((items) => [payload, ...items].slice(0, 6));
+      setAiPanelOpen(true);
+      setTranslationStatus(payload.action === "excerpt" ? "Excerpt saved." : "Question captured.");
+      onShowNotice(payload.action === "excerpt" ? "Excerpt saved." : "Question captured.");
+      window.setTimeout(() => onShowNotice(""), 1600);
+    });
+  }, [onShowNotice]);
 
   useEffect(() => {
     window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
@@ -606,6 +617,28 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onShowNotice }: Br
             <div className="translation-status" role="status" aria-live="polite">
               {translationStatus}
             </div>
+
+            {selectionActions.length > 0 ? (
+              <section className="selection-feed" aria-label="Recent selection actions">
+                <div className="selection-feed__title">Selections</div>
+                {selectionActions.map((item) => (
+                  <article className="selection-card" key={`${item.createdAt}-${item.action}`}>
+                    <div className="selection-card__meta">
+                      <span className="selection-card__kind">
+                        {item.action === "excerpt" ? "✍️ 摘录" : "✨ 询问"}
+                      </span>
+                      <span className="selection-card__source">
+                        {item.title || item.url}
+                      </span>
+                    </div>
+                    {item.input ? (
+                      <p className="selection-card__input">{item.input}</p>
+                    ) : null}
+                    <p className="selection-card__text">{item.text}</p>
+                  </article>
+                ))}
+              </section>
+            ) : null}
           </div>
         </aside>
       </div>

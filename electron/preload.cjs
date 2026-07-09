@@ -28,5 +28,13 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   translation: {
     translateVisible: (options) => ipcRenderer.invoke("translation:translate-visible", options),
     clear: () => ipcRenderer.invoke("translation:clear")
+  },
+  selection: {
+    onAction: (listener) => {
+      const wrapped = (_event, payload) => listener(payload);
+      ipcRenderer.on("selection:action", wrapped);
+
+      return () => ipcRenderer.removeListener("selection:action", wrapped);
+    }
   }
 });
