@@ -129,6 +129,11 @@ declare global {
     localUrl?: string;
   };
 
+  type TranslationSettings = {
+    enabled: boolean;
+    targetLanguage: string;
+  };
+
   interface Window {
     knowledgeBrowser?: {
       platform: NodeJS.Platform;
@@ -152,6 +157,8 @@ declare global {
         onState: (listener: (state: BrowserState) => void) => () => void;
       };
       translation: {
+        getSettings?: () => Promise<TranslationSettings>;
+        saveSettings?: (settings: Partial<TranslationSettings>) => Promise<TranslationSettings>;
         translateVisible: (options: {
           targetLanguage: string;
           model: string;

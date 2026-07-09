@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     }
   },
   translation: {
+    getSettings: () => ipcRenderer.invoke("translation:get-settings"),
+    saveSettings: (settings) => ipcRenderer.invoke("translation:save-settings", settings),
     translateVisible: (options) => ipcRenderer.invoke("translation:translate-visible", options),
     clear: () => ipcRenderer.invoke("translation:clear")
   },

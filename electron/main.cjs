@@ -134,6 +134,15 @@ function normalizeOpenAIModel(value) {
   return text || DEFAULT_AI_MODEL;
 }
 
+function normalizeTranslationSettings(value = {}) {
+  const targetLanguage = String(value.targetLanguage || "").trim() || "Simplified Chinese";
+
+  return {
+    enabled: value.enabled !== false,
+    targetLanguage
+  };
+}
+
 async function getOpenAIBase() {
   const settings = await readSettings();
   return normalizeOpenAIBase(settings.openaiBase);
@@ -142,6 +151,11 @@ async function getOpenAIBase() {
 async function getOpenAIModel() {
   const settings = await readSettings();
   return normalizeOpenAIModel(settings.openaiModel);
+}
+
+async function getTranslationSettings() {
+  const settings = await readSettings();
+  return normalizeTranslationSettings(settings.translation);
 }
 
 function createWallpaperLocalUrl(fileName) {
@@ -1996,6 +2010,7 @@ function collectVisibleTranslatableBlocks() {
   let nextId = Number(document.documentElement.dataset.kbTranslateNextId || "1");
   const seen = new Set();
   const blocks = [];
+  const verticalBuffer = Math.round(window.innerHeight * 0.85);
 
   function normalizeText(text) {
     return text.replace(/\s+/g, " ").trim();
@@ -2014,9 +2029,11 @@ function collectVisibleTranslatableBlocks() {
 
     const rect = element.getBoundingClientRect();
     const visibleWidth = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0);
-    const visibleHeight = Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0);
+    const bandTop = -verticalBuffer;
+    const bandBottom = window.innerHeight + verticalBuffer;
+    const bandHeight = Math.min(rect.bottom, bandBottom) - Math.max(rect.top, bandTop);
 
-    return visibleWidth > 24 && visibleHeight > 8;
+    return visibleWidth > 24 && bandHeight > 8;
   }
 
   function isNestedInSelectedBlock(element, selectedElements) {
@@ -2050,7 +2067,7 @@ function collectVisibleTranslatableBlocks() {
   });
 
   for (const element of visibleCandidates) {
-    if (blocks.length >= 24) {
+    if (blocks.length >= 36) {
       break;
     }
 
@@ -2430,6 +2447,23 @@ ipcMain.handle("settings:save-openai-model", async (_event, model) => {
   return {
     model: settings.openaiModel
   };
+});
+
+ipcMain.handle("translation:get-settings", async () => {
+  return getTranslationSettings();
+});
+
+ipcMain.handle("translation:save-settings", async (_event, nextSettings = {}) => {
+  const settings = await readSettings();
+  const currentTranslation = normalizeTranslationSettings(settings.translation);
+
+  settings.translation = normalizeTranslationSettings({
+    ...currentTranslation,
+    ...nextSettings
+  });
+  await writeSettings(settings);
+
+  return normalizeTranslationSettings(settings.translation);
 });
 
 ipcMain.handle("wallpaper:get-settings", async () => {

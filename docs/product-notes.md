@@ -19,6 +19,8 @@
 - Home wallpaper fades in after the image has loaded.
 - Bing daily image metadata is shown as a low-emphasis bottom-right photo credit when available.
 - Settings owns model BYOK configuration: OpenAI key, API base, and default model.
+- Settings owns immersive translation configuration: auto-start on/off and target language.
+- Target language is selected from a full ISO 639-1 language list plus common regional/script variants.
 - Settings owns home wallpaper configuration: hidden/shown, Bing daily image, or local image.
 - Local wallpaper images are copied into Electron user data and served through the internal `kb-image://wallpaper/...` protocol when the updated preload is available.
 - Embedded page is rendered with Electron `WebContentsView`.
@@ -26,11 +28,13 @@
 
 ## Immersive Translation
 
-- Manual start from the AI panel.
+- Defaults to auto-start while reading when enabled in Settings.
+- The browser AI panel no longer shows translation controls.
 - BYOK OpenAI key, stored in Electron user data through `safeStorage` when available.
 - Configurable OpenAI-compatible API base.
 - Uses Chat Completions, not Responses API.
-- Translates only visible DOM blocks.
+- Translates visible and near-viewport DOM blocks.
+- The collection window includes a buffer above and below the viewport so nearby content can be translated before the user scrolls to it.
 - When translate mode is active, the renderer polls visible blocks so scrolling continues translation.
 - Already translated blocks are skipped in the page DOM.
 - Prompt keeps established technical terms, product names, model names, API/library names, acronyms, commands, variables, citations, and code-like phrases in the source language when that is more natural for technical readers.

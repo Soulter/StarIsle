@@ -7,9 +7,7 @@ import {
   Globe2,
   Home,
   ImageOff,
-  KeyRound,
   Library,
-  Languages,
   PanelRightClose,
   PanelRightOpen,
   Quote,
@@ -18,7 +16,6 @@ import {
   Settings as SettingsIcon,
   ShieldPlus,
   StopCircle,
-  Trash2,
   Upload,
   Wallpaper
 } from "lucide-react";
@@ -46,14 +43,105 @@ type HomeWallpaper = {
   copyrightLink: string;
 };
 
+type TargetLanguageOption = {
+  value: string;
+  label: string;
+};
+
 const wallpaperMode: WallpaperMode = "bing-daily";
 const defaultOpenAIBase = "https://api.openai.com/v1";
 const defaultOpenAIModel = "gpt-5.4-mini";
+const defaultTargetLanguage = "Simplified Chinese";
 const openAIModelKey = "starisle:openai-model";
+const translationSettingsKey = "starisle:translation-settings";
 const fallbackBingDailyImageUrl = "https://bingw.jasonzeng.dev/?resolution=1920x1080&index=0";
 const fallbackBingDailyMetadataUrl = "https://bingw.jasonzeng.dev/?resolution=1920x1080&index=0&format=json";
 const legacyHomeWallpaperEnabledKey = "starisle:home-wallpaper-enabled";
 const homeWallpaperSettingsKey = "starisle:home-wallpaper-settings";
+const targetLanguageOverrides: TargetLanguageOption[] = [
+  { value: "Simplified Chinese", label: "Chinese, Simplified" },
+  { value: "Traditional Chinese", label: "Chinese, Traditional" },
+  { value: "English", label: "English" },
+  { value: "Spanish (Latin America)", label: "Spanish, Latin America" },
+  { value: "Spanish (Spain)", label: "Spanish, Spain" },
+  { value: "Portuguese (Brazil)", label: "Portuguese, Brazil" },
+  { value: "Portuguese (Portugal)", label: "Portuguese, Portugal" },
+  { value: "French", label: "French" },
+  { value: "German", label: "German" },
+  { value: "Japanese", label: "Japanese" },
+  { value: "Korean", label: "Korean" }
+];
+const iso639LanguageCodes = [
+  "aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az",
+  "ba", "be", "bg", "bh", "bi", "bm", "bn", "bo", "br", "bs",
+  "ca", "ce", "ch", "co", "cr", "cs", "cu", "cv", "cy",
+  "da", "de", "dv", "dz",
+  "ee", "el", "en", "eo", "es", "et", "eu",
+  "fa", "ff", "fi", "fj", "fo", "fr", "fy",
+  "ga", "gd", "gl", "gn", "gu", "gv",
+  "ha", "he", "hi", "ho", "hr", "ht", "hu", "hy", "hz",
+  "ia", "id", "ie", "ig", "ii", "ik", "io", "is", "it", "iu",
+  "ja", "jv",
+  "ka", "kg", "ki", "kj", "kk", "kl", "km", "kn", "ko", "kr", "ks", "ku", "kv", "kw", "ky",
+  "la", "lb", "lg", "li", "ln", "lo", "lt", "lu", "lv",
+  "mg", "mh", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my",
+  "na", "nb", "nd", "ne", "ng", "nl", "nn", "no", "nr", "nv", "ny",
+  "oc", "oj", "om", "or", "os",
+  "pa", "pi", "pl", "ps", "pt",
+  "qu",
+  "rm", "rn", "ro", "ru", "rw",
+  "sa", "sc", "sd", "se", "sg", "si", "sk", "sl", "sm", "sn", "so", "sq", "sr", "ss", "st", "su", "sv", "sw",
+  "ta", "te", "tg", "th", "ti", "tk", "tl", "tn", "to", "tr", "ts", "tt", "tw", "ty",
+  "ug", "uk", "ur", "uz",
+  "ve", "vi", "vo",
+  "wa", "wo",
+  "xh",
+  "yi", "yo",
+  "za", "zh", "zu"
+];
+
+function getLanguageDisplayName(code: string) {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(code) || code.toUpperCase();
+  } catch {
+    return code.toUpperCase();
+  }
+}
+
+function buildTargetLanguageOptions() {
+  const seen = new Set<string>();
+  const options = [...targetLanguageOverrides];
+  const generated = iso639LanguageCodes
+    .map((code) => {
+      const label = getLanguageDisplayName(code);
+      return { value: label, label };
+    })
+    .sort((a, b) => a.label.localeCompare(b.label));
+
+  return [...options, ...generated].filter((option) => {
+    const key = option.value.toLowerCase();
+
+    if (seen.has(key)) {
+      return false;
+    }
+
+    seen.add(key);
+    return true;
+  });
+}
+
+const targetLanguageOptions = buildTargetLanguageOptions();
+
+function getTargetLanguageOptions(currentLanguage: string) {
+  if (!currentLanguage || targetLanguageOptions.some((option) => option.value === currentLanguage)) {
+    return targetLanguageOptions;
+  }
+
+  return [
+    { value: currentLanguage, label: `${currentLanguage} (current)` },
+    ...targetLanguageOptions
+  ];
+}
 
 function formatTimestamp(value?: number) {
   if (!value) {
@@ -84,6 +172,13 @@ function normalizeWallpaperSettings(value: Partial<WallpaperSettings> = {}): Wal
   };
 }
 
+function normalizeTranslationSettings(value: Partial<TranslationSettings> = {}): TranslationSettings {
+  return {
+    enabled: value.enabled !== false,
+    targetLanguage: value.targetLanguage?.trim() || defaultTargetLanguage
+  };
+}
+
 function getInitialHomeWallpaperSettings(): WallpaperSettings {
   try {
     const raw = window.localStorage.getItem(homeWallpaperSettingsKey);
@@ -104,6 +199,24 @@ function getInitialHomeWallpaperSettings(): WallpaperSettings {
 function persistHomeWallpaperSettings(settings: WallpaperSettings) {
   window.localStorage.setItem(homeWallpaperSettingsKey, JSON.stringify(settings));
   window.localStorage.setItem(legacyHomeWallpaperEnabledKey, settings.enabled ? "true" : "false");
+}
+
+function getInitialTranslationSettings(): TranslationSettings {
+  try {
+    const raw = window.localStorage.getItem(translationSettingsKey);
+
+    if (raw) {
+      return normalizeTranslationSettings(JSON.parse(raw));
+    }
+  } catch {
+    // Fall through to the default below.
+  }
+
+  return normalizeTranslationSettings();
+}
+
+function persistTranslationSettings(settings: TranslationSettings) {
+  window.localStorage.setItem(translationSettingsKey, JSON.stringify(settings));
 }
 
 function normalizeFallbackWallpaper(data: {
@@ -162,6 +275,7 @@ function App() {
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
   const [notice, setNotice] = useState("");
   const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
+  const [translationSettings, setTranslationSettings] = useState(getInitialTranslationSettings);
 
   function applyWallpaperSettings(nextSettings: WallpaperSettings) {
     const normalized = normalizeWallpaperSettings(nextSettings);
@@ -171,9 +285,20 @@ function App() {
     void window.knowledgeBrowser?.wallpaper?.saveSettings?.(normalized);
   }
 
+  function applyTranslationSettings(nextSettings: TranslationSettings) {
+    const normalized = normalizeTranslationSettings(nextSettings);
+
+    setTranslationSettings(normalized);
+    persistTranslationSettings(normalized);
+    void window.knowledgeBrowser?.translation?.saveSettings?.(normalized);
+  }
+
   useEffect(() => {
     window.knowledgeBrowser?.wallpaper?.getSettings?.().then((settings) => {
       applyWallpaperSettings(settings);
+    });
+    window.knowledgeBrowser?.translation?.getSettings?.().then((settings) => {
+      applyTranslationSettings(settings);
     });
   }, []);
 
@@ -245,6 +370,7 @@ function App() {
       ) : route.name === "browser" ? (
         <BrowserPage
           initialUrl={route.url}
+          translationSettings={translationSettings}
           onHome={goHome}
           onOpenUrl={openUrl}
           onCurrentUrlChange={(url) => setLastReadRoute({ name: "browser", url })}
@@ -258,7 +384,9 @@ function App() {
       ) : (
         <SettingsPage
           wallpaperSettings={wallpaperSettings}
+          translationSettings={translationSettings}
           onWallpaperSettingsChange={applyWallpaperSettings}
+          onTranslationSettingsChange={applyTranslationSettings}
         />
       )}
     </main>
@@ -753,10 +881,12 @@ function ExplorePage() {
 
 type SettingsPageProps = {
   wallpaperSettings: WallpaperSettings;
+  translationSettings: TranslationSettings;
   onWallpaperSettingsChange: (settings: WallpaperSettings) => void;
+  onTranslationSettingsChange: (settings: TranslationSettings) => void;
 };
 
-function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: SettingsPageProps) {
+function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSettingsChange, onTranslationSettingsChange }: SettingsPageProps) {
   const fallbackFileInputRef = useRef<HTMLInputElement>(null);
   const objectUrlRef = useRef("");
   const [hasOpenAIKey, setHasOpenAIKey] = useState(false);
@@ -764,6 +894,7 @@ function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: Settings
   const [apiBase, setApiBase] = useState(defaultOpenAIBase);
   const [openAIModel, setOpenAIModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
   const [settingsStatus, setSettingsStatus] = useState("");
+  const [translationStatus, setTranslationStatus] = useState("");
   const [wallpaperStatus, setWallpaperStatus] = useState("");
 
   useEffect(() => {
@@ -788,9 +919,15 @@ function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: Settings
     }));
   }
 
+  function updateTranslationSettings(patch: Partial<TranslationSettings>) {
+    onTranslationSettingsChange(normalizeTranslationSettings({
+      ...translationSettings,
+      ...patch
+    }));
+  }
+
   async function saveOpenAIKey() {
     if (!apiKeyInput.trim()) {
-      setSettingsStatus("Enter an OpenAI API key.");
       return;
     }
 
@@ -812,9 +949,11 @@ function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: Settings
   }
 
   async function saveOpenAIBase() {
+    const nextBase = apiBase.trim() || defaultOpenAIBase;
+
     try {
-      const result = await window.knowledgeBrowser?.settings.saveOpenAIBase(apiBase);
-      setApiBase(result?.apiBase || defaultOpenAIBase);
+      const result = await window.knowledgeBrowser?.settings.saveOpenAIBase(nextBase);
+      setApiBase(result?.apiBase || nextBase);
       setSettingsStatus("API base saved.");
     } catch {
       setSettingsStatus("Could not save API base.");
@@ -834,6 +973,13 @@ function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: Settings
     } catch {
       setSettingsStatus("Could not save model.");
     }
+  }
+
+  function saveTargetLanguage(nextLanguage: string) {
+    const normalizedLanguage = nextLanguage.trim() || defaultTargetLanguage;
+
+    updateTranslationSettings({ targetLanguage: normalizedLanguage });
+    setTranslationStatus("Target language saved.");
   }
 
   async function chooseLocalWallpaper() {
@@ -896,19 +1042,21 @@ function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: Settings
 
             <div className="settings-field">
               <label htmlFor="settings-openai-key">OpenAI key</label>
-              <div className="settings-row">
-                <input
-                  id="settings-openai-key"
-                  className="panel-input"
-                  type="password"
-                  value={apiKeyInput}
-                  placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
-                  onChange={(event) => setApiKeyInput(event.target.value)}
-                />
-                <button className="panel-icon-button" type="button" aria-label="Save key" title="Save key" onClick={saveOpenAIKey}>
-                  <KeyRound size={16} strokeWidth={1.9} />
-                </button>
-              </div>
+              <input
+                id="settings-openai-key"
+                className="panel-input"
+                type="password"
+                value={apiKeyInput}
+                placeholder={hasOpenAIKey ? "Saved" : "sk-..."}
+                onChange={(event) => setApiKeyInput(event.target.value)}
+                onBlur={saveOpenAIKey}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  }
+                }}
+              />
               {hasOpenAIKey ? (
                 <button className="panel-link-button" type="button" onClick={clearOpenAIKey}>
                   Clear key
@@ -918,40 +1066,91 @@ function SettingsPage({ wallpaperSettings, onWallpaperSettingsChange }: Settings
 
             <div className="settings-field">
               <label htmlFor="settings-openai-base">API base</label>
-              <div className="settings-row">
-                <input
-                  id="settings-openai-base"
-                  className="panel-input"
-                  value={apiBase}
-                  placeholder={defaultOpenAIBase}
-                  spellCheck={false}
-                  onChange={(event) => setApiBase(event.target.value)}
-                />
-                <button className="panel-icon-button" type="button" aria-label="Save API base" title="Save API base" onClick={saveOpenAIBase}>
-                  <KeyRound size={16} strokeWidth={1.9} />
+              <input
+                id="settings-openai-base"
+                className="panel-input"
+                value={apiBase}
+                placeholder={defaultOpenAIBase}
+                spellCheck={false}
+                onChange={(event) => setApiBase(event.target.value)}
+                onBlur={saveOpenAIBase}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  }
+                }}
+              />
+            </div>
+
+            <div className="settings-field">
+              <label htmlFor="settings-openai-model">Default model</label>
+              <input
+                id="settings-openai-model"
+                className="panel-input"
+                value={openAIModel}
+                placeholder={defaultOpenAIModel}
+                spellCheck={false}
+                onChange={(event) => setOpenAIModel(event.target.value)}
+                onBlur={saveOpenAIModel}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  }
+                }}
+              />
+            </div>
+
+            <div className="settings-status" role="status" aria-live="polite">
+              {settingsStatus}
+            </div>
+          </section>
+
+          <section className="settings-section" aria-labelledby="settings-translation">
+            <div className="settings-section__head">
+              <h2 id="settings-translation">Immersive translation</h2>
+              <p>{translationSettings.enabled ? "Starts automatically while reading" : "Off until enabled"}</p>
+            </div>
+
+            <div className="settings-field">
+              <label>Start immersive translation</label>
+              <div className="segmented-control" role="group" aria-label="Start immersive translation">
+                <button
+                  className={translationSettings.enabled ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                  type="button"
+                  onClick={() => updateTranslationSettings({ enabled: true })}
+                >
+                  Yes
+                </button>
+                <button
+                  className={!translationSettings.enabled ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                  type="button"
+                  onClick={() => updateTranslationSettings({ enabled: false })}
+                >
+                  No
                 </button>
               </div>
             </div>
 
             <div className="settings-field">
-              <label htmlFor="settings-openai-model">Default model</label>
-              <div className="settings-row">
-                <input
-                  id="settings-openai-model"
-                  className="panel-input"
-                  value={openAIModel}
-                  placeholder={defaultOpenAIModel}
-                  spellCheck={false}
-                  onChange={(event) => setOpenAIModel(event.target.value)}
-                />
-                <button className="panel-icon-button" type="button" aria-label="Save model" title="Save model" onClick={saveOpenAIModel}>
-                  <KeyRound size={16} strokeWidth={1.9} />
-                </button>
-              </div>
+              <label htmlFor="settings-target-language">Target language</label>
+              <select
+                id="settings-target-language"
+                className="panel-input settings-select"
+                value={translationSettings.targetLanguage}
+                onChange={(event) => saveTargetLanguage(event.target.value)}
+              >
+                {getTargetLanguageOptions(translationSettings.targetLanguage).map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="settings-status" role="status" aria-live="polite">
-              {settingsStatus}
+              {translationStatus}
             </div>
           </section>
 
@@ -1048,13 +1247,14 @@ function getHostLabel(value: string) {
 type BrowserPageProps = {
   initialUrl: string;
   notice: string;
+  translationSettings: TranslationSettings;
   onHome: () => void;
   onOpenUrl: (input: string) => void;
   onCurrentUrlChange: (url: string) => void;
   onShowNotice: (message: string) => void;
 };
 
-function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange, onShowNotice }: BrowserPageProps) {
+function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUrl, onCurrentUrlChange, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressInput, setAddressInput] = useState(initialUrl);
@@ -1063,10 +1263,8 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
   const [isLoading, setIsLoading] = useState(true);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>("assistant");
-  const [targetLanguage, setTargetLanguage] = useState("Simplified Chinese");
   const [translationModel, setTranslationModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
-  const [translationBusy, setTranslationBusy] = useState(false);
-  const [translationAutoEnabled, setTranslationAutoEnabled] = useState(false);
+  const [translationAutoEnabled, setTranslationAutoEnabled] = useState(translationSettings.enabled);
   const [translationStatus, setTranslationStatus] = useState("");
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
@@ -1178,16 +1376,30 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
   }, []);
 
   useEffect(() => {
+    setTranslationAutoEnabled(translationSettings.enabled);
+
+    if (!translationSettings.enabled) {
+      void window.knowledgeBrowser?.translation.clear();
+    }
+  }, [translationSettings.enabled]);
+
+  useEffect(() => {
+    if (translationAutoEnabled && !isLoading) {
+      void translateVisibleArea({ silent: true });
+    }
+  }, [translationAutoEnabled, isLoading, currentUrl, translationSettings.targetLanguage, translationModel]);
+
+  useEffect(() => {
     if (!translationAutoEnabled) {
       return;
     }
 
     const interval = window.setInterval(() => {
       void translateVisibleArea({ silent: true });
-    }, 1400);
+    }, 1100);
 
     return () => window.clearInterval(interval);
-  }, [translationAutoEnabled, targetLanguage, translationModel]);
+  }, [translationAutoEnabled, translationSettings.targetLanguage, translationModel]);
 
   useEffect(() => {
     return () => {
@@ -1229,7 +1441,6 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
     }
 
     translationBusyRef.current = true;
-    setTranslationBusy(true);
 
     if (!options.silent) {
       setTranslationStatus("Translating visible area...");
@@ -1237,7 +1448,7 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
 
     try {
       const result = await window.knowledgeBrowser?.translation.translateVisible({
-        targetLanguage,
+        targetLanguage: translationSettings.targetLanguage,
         model: translationModel
       });
 
@@ -1245,34 +1456,18 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
         if (!options.silent) {
           setTranslationStatus("No visible text found.");
         }
-      } else {
+      } else if (!options.silent) {
         setTranslationStatus(`Translated ${result.applied} visible blocks.`);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       setTranslationAutoEnabled(false);
-      setTranslationStatus(message.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key first." : "Translation failed.");
+      if (!options.silent) {
+        setTranslationStatus(message.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key first." : "Translation failed.");
+      }
     } finally {
       translationBusyRef.current = false;
-      setTranslationBusy(false);
     }
-  }
-
-  async function toggleTranslationMode() {
-    if (translationAutoEnabled) {
-      setTranslationAutoEnabled(false);
-      setTranslationStatus("Translate mode paused.");
-      return;
-    }
-
-    setTranslationAutoEnabled(true);
-    await translateVisibleArea();
-  }
-
-  async function clearTranslations() {
-    setTranslationAutoEnabled(false);
-    await window.knowledgeBrowser?.translation.clear();
-    setTranslationStatus("Translations cleared.");
   }
 
   function restoreThread(thread: AIThread) {
@@ -1382,48 +1577,18 @@ function BrowserPage({ initialUrl, notice, onHome, onOpenUrl, onCurrentUrlChange
             </div>
 
             {panelTab === "assistant" ? (
-              <>
-                {activeThread ? (
-                  <section className="assistant-thread">
-                    <div className="assistant-label">Selected text</div>
-                    <p className="assistant-quote">{clipText(activeThread.selectedText || "", 360)}</p>
-                    <div className="assistant-label">Question</div>
-                    <p className="assistant-question">{activeThread.messages.find((message) => message.role === "user")?.content}</p>
-                    <div className="assistant-label">Answer</div>
-                    <p className="assistant-answer">{activeThread.messages.find((message) => message.role === "assistant")?.content}</p>
-                  </section>
-                ) : (
-                  <div className="panel-empty">Select text and ask AI.</div>
-                )}
-
-                <section className="panel-section">
-                  <div className="selection-feed__title">Translation</div>
-                  <div className="translate-field">
-                    <label htmlFor="target-language">Target</label>
-                    <input
-                      id="target-language"
-                      className="panel-input"
-                      value={targetLanguage}
-                      onChange={(event) => setTargetLanguage(event.target.value)}
-                    />
-                  </div>
-
-                  <button
-                    className={translationAutoEnabled ? "panel-command panel-command--active" : "panel-command"}
-                    type="button"
-                    disabled={translationBusy}
-                    onClick={toggleTranslationMode}
-                  >
-                    <Languages size={16} strokeWidth={1.9} />
-                    {translationAutoEnabled ? "Pause translate" : "Translate"}
-                  </button>
-
-                  <button className="panel-command panel-command--secondary" type="button" onClick={clearTranslations}>
-                    <Trash2 size={16} strokeWidth={1.9} />
-                    Clear translations
-                  </button>
+              activeThread ? (
+                <section className="assistant-thread">
+                  <div className="assistant-label">Selected text</div>
+                  <p className="assistant-quote">{clipText(activeThread.selectedText || "", 360)}</p>
+                  <div className="assistant-label">Question</div>
+                  <p className="assistant-question">{activeThread.messages.find((message) => message.role === "user")?.content}</p>
+                  <div className="assistant-label">Answer</div>
+                  <p className="assistant-answer">{activeThread.messages.find((message) => message.role === "assistant")?.content}</p>
                 </section>
-              </>
+              ) : (
+                <div className="panel-empty">Select text and ask AI.</div>
+              )
             ) : null}
 
             {panelTab === "excerpts" ? (
