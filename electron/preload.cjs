@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   browser: {
     open: (url) => ipcRenderer.invoke("browser:open", url),
     hide: () => ipcRenderer.invoke("browser:hide"),
+    captureSnapshot: (target) => ipcRenderer.invoke("browser:capture-snapshot", target),
+    playCollectFlash: () => ipcRenderer.invoke("browser:play-collect-flash"),
     setPanelOpen: (open) => ipcRenderer.invoke("browser:set-panel-open", open),
     setLayout: (layout) => ipcRenderer.invoke("browser:set-layout", layout),
     setBounds: (bounds) => ipcRenderer.invoke("browser:set-bounds", bounds),

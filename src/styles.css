@@ -498,15 +498,19 @@ button {
   text-align: center;
 }
 
+.notice-slot:empty {
+  display: none;
+}
+
 .recent-strip {
   display: flex;
   justify-content: center;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: -8px;
 }
 
 .recent-link {
-  max-width: 220px;
+  max-width: 320px;
   height: 34px;
   padding: 0 12px;
   overflow: hidden;
@@ -3389,9 +3393,17 @@ button {
 }
 
 .text-button--collect {
-  padding: 0 14px;
+  justify-content: center;
+  width: 94px;
+  padding: 0 12px;
+  overflow: hidden;
   background: #202124;
   color: #ffffff;
+  white-space: nowrap;
+  transition:
+    width 420ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 180ms ease,
+    color 180ms ease;
 }
 
 .text-button--collect:hover {
@@ -3405,7 +3417,20 @@ button {
   cursor: default;
 }
 
+.text-button--collect[data-state="collecting"] {
+  width: 118px;
+  background: #3a83f7;
+  color: #ffffff;
+}
+
+.text-button--collect[data-state="collecting"]:hover,
+.text-button--collect[data-state="collecting"]:disabled {
+  background: #3a83f7;
+  color: #ffffff;
+}
+
 .text-button--collect[data-state="collected"] {
+  width: 108px;
   background: #eceeeb;
   color: #30343a;
 }
@@ -3413,6 +3438,158 @@ button {
 .text-button--collect[data-state="collected"]:hover {
   background: #e2e5e0;
   color: #202124;
+}
+
+.text-button--collect[data-capture-active="true"] {
+  animation: collect-button-receive 300ms cubic-bezier(0.16, 1, 0.3, 1) 900ms both;
+}
+
+.collecting-dots {
+  display: inline-flex;
+  flex: 0 0 18px;
+  align-items: center;
+  justify-content: space-between;
+  width: 18px;
+  height: 14px;
+}
+
+.collecting-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: collecting-dot-hop 1700ms ease-in-out infinite;
+}
+
+.collecting-dots i:nth-child(2) {
+  animation-delay: 120ms;
+}
+
+.collecting-dots i:nth-child(3) {
+  animation-delay: 240ms;
+}
+
+@keyframes collecting-dot-hop {
+  0%,
+  22%,
+  100% {
+    opacity: 0.62;
+    transform: translateY(1px);
+  }
+
+  9% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes collect-button-receive {
+  0% {
+    transform: scale(1);
+  }
+
+  48% {
+    transform: scale(1.075);
+  }
+
+  100% {
+    transform: scale(1);
+  }
+}
+
+.collect-snapshot-effect {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.collect-snapshot-effect__flash {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 255, 255, 0.92);
+  opacity: 0;
+}
+
+.collect-snapshot-effect__image {
+  position: absolute;
+  overflow: hidden;
+  background: #ffffff;
+  transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: center;
+  will-change: border-radius, box-shadow, opacity, transform;
+}
+
+.collect-snapshot-effect__image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  user-select: none;
+}
+
+.collect-snapshot-effect--active .collect-snapshot-effect__flash {
+  animation: collect-camera-flash 560ms ease-out both;
+}
+
+.collect-snapshot-effect--active .collect-snapshot-effect__image {
+  animation: collect-snapshot-fly 1180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes collect-camera-flash {
+  0% {
+    opacity: 0;
+  }
+
+  16% {
+    opacity: 0.74;
+  }
+
+  54% {
+    opacity: 0.2;
+  }
+
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes collect-snapshot-fly {
+  0% {
+    border-radius: 0;
+    box-shadow: 0 0 0 rgba(15, 23, 42, 0);
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+
+  20% {
+    border-radius: 0;
+    box-shadow: 0 0 0 rgba(15, 23, 42, 0);
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+
+  38% {
+    border-radius: 18px;
+    box-shadow: 0 22px 58px rgba(15, 23, 42, 0.18);
+    opacity: 1;
+    transform: translate3d(0, -8px, 0) scale(0.94);
+  }
+
+  74% {
+    border-radius: 24px;
+    box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
+    opacity: 0.98;
+    transform: translate3d(var(--collect-mid-x), var(--collect-mid-y), 0) scale(0.24);
+  }
+
+  100% {
+    border-radius: 28px;
+    box-shadow: 0 5px 12px rgba(15, 23, 42, 0.08);
+    opacity: 0;
+    transform: translate3d(var(--collect-end-x), var(--collect-end-y), 0) scale(var(--collect-end-scale));
+  }
 }
 
 .browser-notice {

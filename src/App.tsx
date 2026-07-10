@@ -46,7 +46,7 @@ import {
 } from "lucide-react";
 import katex from "katex";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
+import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, CSSProperties, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 
 import "@blocknote/core/fonts/inter.css";
@@ -65,6 +65,7 @@ type WallpaperSource = "bing-daily" | "local";
 type RecentItem = {
   url: string;
   host: string;
+  title: string;
 };
 
 type HomeWallpaper = {
@@ -691,6 +692,30 @@ function App() {
     }
   }, [route.name]);
 
+  function rememberRecentPage(url: string, pageTitle = "") {
+    let parsedUrl: URL;
+
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      return;
+    }
+
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      return;
+    }
+
+    const host = parsedUrl.host;
+    const normalizedTitle = pageTitle.trim();
+    const title = normalizedTitle && normalizedTitle !== url ? normalizedTitle : host;
+
+    setRecentItems((items) => {
+      const existing = items.find((item) => item.url === url);
+      const withoutDuplicate = items.filter((item) => item.url !== url);
+      return [{ url, host, title: normalizedTitle ? title : existing?.title || title }, ...withoutDuplicate].slice(0, 3);
+    });
+  }
+
   function openUrl(rawInput: string) {
     const nextUrl = normalizeInputToUrl(rawInput);
 
@@ -700,11 +725,7 @@ function App() {
       return;
     }
 
-    const host = new URL(nextUrl).host;
-    setRecentItems((items) => {
-      const withoutDuplicate = items.filter((item) => item.url !== nextUrl);
-      return [{ url: nextUrl, host }, ...withoutDuplicate].slice(0, 3);
-    });
+    rememberRecentPage(nextUrl);
     setNotice("");
     setLastReadRoute({ name: "browser", url: nextUrl });
     setRoute({ name: "browser", url: nextUrl });
@@ -739,7 +760,10 @@ function App() {
           translationSettings={translationSettings}
           onHome={goHome}
           onOpenUrl={openUrl}
-          onCurrentUrlChange={(url) => setLastReadRoute({ name: "browser", url })}
+          onCurrentUrlChange={(url, title) => {
+            setLastReadRoute({ name: "browser", url });
+            rememberRecentPage(url, title);
+          }}
           onShowNotice={setNotice}
           notice={notice}
         />
@@ -1024,7 +1048,7 @@ function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpap
                 onClick={() => onOpenUrl(item.url)}
                 title={item.url}
               >
-                {item.host}
+                {item.title || item.host}
               </button>
             ))}
           </div>
@@ -4332,12 +4356,24 @@ type BrowserPageProps = {
   translationSettings: TranslationSettings;
   onHome: () => void;
   onOpenUrl: (input: string) => void;
-  onCurrentUrlChange: (url: string) => void;
+  onCurrentUrlChange: (url: string, title: string) => void;
   onShowNotice: (message: string) => void;
+};
+
+type CollectSnapshotEffect = {
+  dataUrl: string;
+  bounds: { x: number; y: number; width: number; height: number };
+  endX: number;
+  endY: number;
+  midX: number;
+  midY: number;
+  endScale: number;
+  active: boolean;
 };
 
 function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUrl, onCurrentUrlChange, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
+  const collectButtonRef = useRef<HTMLButtonElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressInput, setAddressInput] = useState(initialUrl);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -4351,10 +4387,25 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
+  const [collectSnapshotEffect, setCollectSnapshotEffect] = useState<CollectSnapshotEffect | null>(null);
   const translationBusyRef = useRef(false);
+  const collectEffectTimerRef = useRef<number | null>(null);
+  const collectEffectMountedRef = useRef(true);
 
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
   const currentThreads = artifactsSnapshot?.currentArticleArtifacts.aiThreads ?? [];
+
+  useEffect(() => {
+    collectEffectMountedRef.current = true;
+
+    return () => {
+      collectEffectMountedRef.current = false;
+
+      if (collectEffectTimerRef.current !== null) {
+        window.clearTimeout(collectEffectTimerRef.current);
+      }
+    };
+  }, []);
 
   async function refreshArtifacts(url = currentUrl, title = "") {
     const snapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot({
@@ -4386,7 +4437,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
         setCurrentUrl(state.url);
         setAddressInput(state.url);
         setArtifactsSnapshot(null);
-        onCurrentUrlChange(state.url);
+        onCurrentUrlChange(state.url, state.title || "");
         void refreshArtifacts(state.url);
       }
 
@@ -4406,10 +4457,14 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   }, [currentUrl]);
 
   useEffect(() => {
-    if (artifactsSnapshot?.currentArticleIndex?.status === "ready") {
-      setCollectState("collected");
+    if (artifactsSnapshot?.currentArticleIsIndexing) {
+      setCollectState("collecting");
+      return;
     }
-  }, [artifactsSnapshot?.currentArticleIndex?.status]);
+
+    const indexStatus = artifactsSnapshot?.currentArticleIndex?.status;
+    setCollectState(indexStatus === "ready" ? "collected" : indexStatus === "failed" ? "error" : "idle");
+  }, [artifactsSnapshot?.currentArticleIndex?.status, artifactsSnapshot?.currentArticleIsIndexing]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.selection?.onAction((payload) => {
@@ -4522,11 +4577,64 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
     onOpenUrl(normalized);
   }
 
+  async function playCollectSnapshotEffect() {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+
+    try {
+      const buttonRect = collectButtonRef.current?.getBoundingClientRect();
+
+      if (!buttonRect || !collectEffectMountedRef.current) {
+        return;
+      }
+
+      const snapshot = await window.knowledgeBrowser?.browser.captureSnapshot({
+        left: buttonRect.left,
+        top: buttonRect.top,
+        width: buttonRect.width,
+        height: buttonRect.height
+      });
+
+      if (!snapshot || !collectEffectMountedRef.current) {
+        return;
+      }
+
+      setCollectSnapshotEffect({
+        ...snapshot,
+        active: false
+      });
+
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+
+      if (!collectEffectMountedRef.current) {
+        return;
+      }
+
+      await window.knowledgeBrowser?.browser.playCollectFlash();
+      window.requestAnimationFrame(() => {
+        if (!collectEffectMountedRef.current) {
+          return;
+        }
+
+        setCollectSnapshotEffect((current) => current ? { ...current, active: true } : current);
+        collectEffectTimerRef.current = window.setTimeout(() => {
+          setCollectSnapshotEffect(null);
+          collectEffectTimerRef.current = null;
+        }, 1260);
+      });
+    } catch {
+      setCollectSnapshotEffect(null);
+    }
+  }
+
   async function collectCurrentArticle() {
     if (collectState === "collecting") {
       return;
     }
 
+    void playCollectSnapshotEffect();
     setCollectState("collecting");
     onShowNotice("Collecting and indexing article...");
 
@@ -4648,15 +4756,23 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
 
         <div className="browser-toolbar__cluster browser-toolbar__cluster--right">
           <button
+            ref={collectButtonRef}
             className="text-button text-button--collect"
             type="button"
             data-state={collectState}
+            data-capture-active={collectSnapshotEffect?.active ? "true" : "false"}
             disabled={collectState === "collecting" || collectState === "collected"}
             aria-label={collectState === "collecting" ? "Collecting article" : collectState === "collected" ? "Article collected" : "Collect article"}
             title={collectState === "collecting" ? "Collecting and indexing" : collectState === "collected" ? "Article already collected" : "Collect and index article"}
             onClick={collectCurrentArticle}
           >
-            {collectState === "collecting" ? <Sparkles size={17} strokeWidth={1.9} /> : <Library size={17} strokeWidth={1.9} />}
+            {collectState === "collecting" ? (
+              <span className="collecting-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+            ) : <Library size={17} strokeWidth={1.9} />}
             {collectState === "collecting" ? "Collecting" : collectState === "collected" ? "Collected" : "Collect"}
           </button>
           <button
@@ -4684,6 +4800,32 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
           </button>
         </div>
       </header>
+
+      {collectSnapshotEffect ? createPortal(
+        <div
+          className={collectSnapshotEffect.active ? "collect-snapshot-effect collect-snapshot-effect--active" : "collect-snapshot-effect"}
+          aria-hidden="true"
+        >
+          <div className="collect-snapshot-effect__flash" />
+          <div
+            className="collect-snapshot-effect__image"
+            style={{
+              left: collectSnapshotEffect.bounds.x,
+              top: collectSnapshotEffect.bounds.y,
+              width: collectSnapshotEffect.bounds.width,
+              height: collectSnapshotEffect.bounds.height,
+              "--collect-end-x": `${collectSnapshotEffect.endX}px`,
+              "--collect-end-y": `${collectSnapshotEffect.endY}px`,
+              "--collect-mid-x": `${collectSnapshotEffect.midX}px`,
+              "--collect-mid-y": `${collectSnapshotEffect.midY}px`,
+              "--collect-end-scale": collectSnapshotEffect.endScale
+            } as CSSProperties}
+          >
+            <img src={collectSnapshotEffect.dataUrl} alt="" draggable={false} />
+          </div>
+        </div>,
+        document.body
+      ) : null}
 
       <div className="browser-notice" role="status" aria-live="polite">
         {notice}

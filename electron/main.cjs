@@ -1511,6 +1511,7 @@ function createArtifactsSnapshot(store, articleId = "") {
     aiThreads: store.aiThreads.slice().sort((a, b) => b.updatedAt - a.updatedAt).map((item) => withArticle(store, item)),
     currentArticle: toRendererArticle(store, currentArticle),
     currentArticleIndex: currentArticle ? findArticleIndex(store, currentArticle.id) : null,
+    currentArticleIsIndexing: currentArticle ? articleIndexTasks.has(currentArticle.id) : false,
     knowledgeGraph: createKnowledgeGraphSnapshot(store),
     currentArticleArtifacts: currentArticle
       ? {
@@ -2160,6 +2161,7 @@ function sendBrowserState() {
 
   mainWindow.webContents.send("browser:state", {
     url: contents.getURL(),
+    title: contents.getTitle(),
     canGoBack: contents.canGoBack(),
     canGoForward: contents.canGoForward(),
     isLoading: contents.isLoading()
@@ -2202,6 +2204,9 @@ function createBrowserView() {
     sendBrowserState();
   });
   browserView.webContents.on("did-navigate-in-page", () => {
+    sendBrowserState();
+  });
+  browserView.webContents.on("page-title-updated", () => {
     sendBrowserState();
   });
   browserView.webContents.on("dom-ready", () => {
@@ -4921,6 +4926,153 @@ ipcMain.handle("browser:hide", () => {
   if (browserView) {
     browserView.setVisible(false);
   }
+});
+
+ipcMain.handle("browser:capture-snapshot", async (_event, target = {}) => {
+  if (!browserVisible || !browserView || browserView.webContents.isDestroyed()) {
+    return null;
+  }
+
+  const image = await browserView.webContents.capturePage();
+
+  if (image.isEmpty()) {
+    return null;
+  }
+
+  const bounds = browserView.getBounds();
+  const targetCenterX = Number(target.left) + Number(target.width) / 2;
+  const targetCenterY = Number(target.top) + Number(target.height) / 2;
+  const endX = targetCenterX - (bounds.x + bounds.width / 2);
+  const endY = targetCenterY - (bounds.y + bounds.height / 2);
+  const endScale = Math.max(0.035, Math.min(0.075, Math.min(
+    (Number(target.width) * 0.58) / bounds.width,
+    32 / bounds.height
+  )));
+  const motion = {
+    endX,
+    endY,
+    midX: endX * 0.58,
+    midY: endY * 0.42 - 34,
+    endScale
+  };
+  const pngBase64 = image.toPNG().toString("base64");
+  const setupScript = `(async () => {
+    document.getElementById("__starisle_collect_snapshot")?.remove();
+    const binary = atob(${JSON.stringify(pngBase64)});
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+    const canvas = document.createElement("canvas");
+    canvas.id = "__starisle_collect_snapshot";
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.dataset.endX = ${JSON.stringify(String(motion.endX))};
+    canvas.dataset.endY = ${JSON.stringify(String(motion.endY))};
+    canvas.dataset.midX = ${JSON.stringify(String(motion.midX))};
+    canvas.dataset.midY = ${JSON.stringify(String(motion.midY))};
+    canvas.dataset.endScale = ${JSON.stringify(String(motion.endScale))};
+    Object.assign(canvas.style, {
+      position: "fixed",
+      inset: "0",
+      zIndex: "2147483646",
+      width: "100vw",
+      height: "100vh",
+      background: "#ffffff",
+      pointerEvents: "none",
+      transformOrigin: "center",
+      willChange: "transform, opacity, border-radius, box-shadow"
+    });
+    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    bitmap.close();
+    (document.body || document.documentElement).appendChild(canvas);
+  })()`;
+  await browserView.webContents.executeJavaScript(setupScript);
+
+  return {
+    dataUrl: `data:image/png;base64,${pngBase64}`,
+    bounds,
+    ...motion
+  };
+});
+
+ipcMain.handle("browser:play-collect-flash", async () => {
+  if (!browserVisible || !browserView || browserView.webContents.isDestroyed()) {
+    return;
+  }
+
+  await browserView.webContents.executeJavaScript(`(() => {
+    const previous = document.getElementById("__starisle_collect_flash");
+    previous?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "__starisle_collect_flash";
+    Object.assign(overlay.style, {
+      position: "fixed",
+      inset: "0",
+      zIndex: "2147483647",
+      background: "rgba(255, 255, 255, 0.94)",
+      opacity: "0",
+      pointerEvents: "none"
+    });
+    (document.body || document.documentElement).appendChild(overlay);
+    const animation = overlay.animate([
+      { opacity: 0, offset: 0 },
+      { opacity: 0.76, offset: 0.16 },
+      { opacity: 0.2, offset: 0.54 },
+      { opacity: 0, offset: 1 }
+    ], {
+      duration: 560,
+      easing: "ease-out",
+      fill: "both"
+    });
+    animation.finished.finally(() => overlay.remove());
+
+    const snapshot = document.getElementById("__starisle_collect_snapshot");
+    if (snapshot) {
+      const px = (value) => (Number(value) || 0) + "px";
+      const snapshotAnimation = snapshot.animate([
+        {
+          borderRadius: "0px",
+          boxShadow: "0 0 0 rgba(15, 23, 42, 0)",
+          opacity: 1,
+          transform: "translate3d(0, 0, 0) scale(1)",
+          offset: 0
+        },
+        {
+          borderRadius: "0px",
+          boxShadow: "0 0 0 rgba(15, 23, 42, 0)",
+          opacity: 1,
+          transform: "translate3d(0, 0, 0) scale(1)",
+          offset: 0.2
+        },
+        {
+          borderRadius: "18px",
+          boxShadow: "0 22px 58px rgba(15, 23, 42, 0.18)",
+          opacity: 1,
+          transform: "translate3d(0, -8px, 0) scale(0.94)",
+          offset: 0.38
+        },
+        {
+          borderRadius: "24px",
+          boxShadow: "0 16px 40px rgba(15, 23, 42, 0.16)",
+          opacity: 0.98,
+          transform: "translate3d(" + px(snapshot.dataset.midX) + ", " + px(snapshot.dataset.midY) + ", 0) scale(0.24)",
+          offset: 0.74
+        },
+        {
+          borderRadius: "28px",
+          boxShadow: "0 5px 12px rgba(15, 23, 42, 0.08)",
+          opacity: 0,
+          transform: "translate3d(" + px(snapshot.dataset.endX) + ", " + px(snapshot.dataset.endY) + ", 0) scale(" + (Number(snapshot.dataset.endScale) || 0.04) + ")",
+          offset: 1
+        }
+      ], {
+        duration: 1180,
+        easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+        fill: "both"
+      });
+      snapshotAnimation.finished.finally(() => snapshot.remove());
+    }
+  })()`);
 });
 
 ipcMain.handle("browser:set-panel-open", (_event, open) => {

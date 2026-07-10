@@ -3,6 +3,7 @@
 declare global {
   type BrowserState = {
     url: string;
+    title: string;
     canGoBack: boolean;
     canGoForward: boolean;
     isLoading: boolean;
@@ -223,6 +224,7 @@ declare global {
     knowledgeGraph: KnowledgeGraph;
     currentArticle: Article | null;
     currentArticleIndex: ArticleIndex | null;
+    currentArticleIsIndexing: boolean;
     currentArticleArtifacts: {
       words: WordItem[];
       excerpts: ExcerptItem[];
@@ -343,6 +345,16 @@ declare global {
       browser: {
         open: (url: string) => Promise<void>;
         hide: () => Promise<void>;
+        captureSnapshot: (target: { left: number; top: number; width: number; height: number }) => Promise<{
+          dataUrl: string;
+          bounds: { x: number; y: number; width: number; height: number };
+          endX: number;
+          endY: number;
+          midX: number;
+          midY: number;
+          endScale: number;
+        } | null>;
+        playCollectFlash: () => Promise<void>;
         setPanelOpen: (open: boolean) => Promise<void>;
         setLayout: (layout: { sidebarWidth: number; toolbarHeight: number }) => Promise<void>;
         setBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => Promise<void>;
