@@ -1,11 +1,20 @@
 import {
+  BlockNoteSchema,
+  defaultBlockSpecs,
+  defaultInlineContentSpecs,
+  defaultStyleSpecs
+} from "@blocknote/core";
+import { BlockNoteView } from "@blocknote/mantine";
+import { createReactBlockSpec, createReactInlineContentSpec, useCreateBlockNote } from "@blocknote/react";
+import {
+  AlarmClock,
   ArrowLeft,
   ArrowRight,
   BookOpen,
   Bot,
   Check,
   Compass,
-  ExternalLink,
+  FileText,
   Globe2,
   Home,
   ImageOff,
@@ -13,6 +22,7 @@ import {
   Library,
   PanelRightClose,
   PanelRightOpen,
+  Plus,
   Quote,
   RefreshCw,
   Search,
@@ -26,8 +36,11 @@ import {
 } from "lucide-react";
 import katex from "katex";
 import { useEffect, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
+import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
+import { createPortal } from "react-dom";
 
+import "@blocknote/core/fonts/inter.css";
+import "@blocknote/mantine/style.css";
 import "katex/dist/katex.min.css";
 import { normalizeInputToUrl } from "./lib/url";
 
@@ -167,10 +180,6 @@ function clipText(value = "", maxLength = 220) {
   return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
 }
 
-function stripSummarySection(markdown = "") {
-  return markdown.replace(/##\s*一段话总结\s*\n+[\s\S]*?(?=\n##\s+|$)/, "").trim();
-}
-
 function MathFormula({ expression, displayMode = false }: { expression: string; displayMode?: boolean }) {
   const source = expression.trim();
   let html = "";
@@ -188,10 +197,26 @@ function MathFormula({ expression, displayMode = false }: { expression: string; 
   }
 
   if (displayMode) {
-    return <div className="markdown-math markdown-math--block" dangerouslySetInnerHTML={{ __html: html }} />;
+    return (
+      <div
+        className="markdown-math markdown-math--block"
+        contentEditable={false}
+        data-math-expression={source}
+        data-math-display="block"
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
   }
 
-  return <span className="markdown-math markdown-math--inline" dangerouslySetInnerHTML={{ __html: html }} />;
+  return (
+    <span
+      className="markdown-math markdown-math--inline"
+      contentEditable={false}
+      data-math-expression={source}
+      data-math-display="inline"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
 }
 
 function renderInlineMarkdown(text = "", keyPrefix = "inline") {
@@ -404,13 +429,13 @@ function MarkdownView({ markdown }: { markdown?: string }) {
       const headingText = heading[2];
 
       if (level === 1) {
-        blocks.push(<h3 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h3>);
+        blocks.push(<h3 data-markdown-level="1" key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h3>);
       } else if (level === 2) {
-        blocks.push(<h4 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h4>);
+        blocks.push(<h4 data-markdown-level="2" key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h4>);
       } else if (level === 3) {
-        blocks.push(<h5 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h5>);
+        blocks.push(<h5 data-markdown-level="3" key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h5>);
       } else {
-        blocks.push(<h6 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h6>);
+        blocks.push(<h6 data-markdown-level="4" key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h6>);
       }
       continue;
     }
@@ -448,6 +473,44 @@ function MarkdownView({ markdown }: { markdown?: string }) {
   flushMath();
 
   return <div className="markdown-view">{blocks}</div>;
+}
+
+function insertPlainText(event: ReactClipboardEvent<HTMLElement>, singleLine = false) {
+  event.preventDefault();
+  const clipboardText = event.clipboardData.getData("text/plain");
+  const text = singleLine ? clipboardText.replace(/\s+/g, " ").trim() : clipboardText.replace(/\r/g, "");
+  const selection = window.getSelection();
+
+  if (!selection?.rangeCount) {
+    return;
+  }
+
+  const range = selection.getRangeAt(0);
+  range.deleteContents();
+  const fragment = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let lastNode: Node | null = null;
+
+  lines.forEach((line, index) => {
+    const textNode = document.createTextNode(line);
+    fragment.appendChild(textNode);
+    lastNode = textNode;
+
+    if (index < lines.length - 1) {
+      const breakNode = document.createElement("br");
+      fragment.appendChild(breakNode);
+      lastNode = breakNode;
+    }
+  });
+
+  range.insertNode(fragment);
+
+  if (lastNode) {
+    range.setStartAfter(lastNode);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
 }
 
 function normalizeWallpaperSettings(value: Partial<WallpaperSettings> = {}): WallpaperSettings {
@@ -992,13 +1055,18 @@ type CollectionPageProps = {
   onOpenUrl: (input: string) => void;
 };
 
+type ArticleIndexEditPatch = {
+  contentNodes?: ArticleContentNode[];
+  entities?: ArticleEntity[];
+};
+
 function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
   const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState("");
   const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [indexGenerating, setIndexGenerating] = useState(false);
+  const [indexGeneratingArticleId, setIndexGeneratingArticleId] = useState("");
   const [detailError, setDetailError] = useState("");
   const [coverContextMenu, setCoverContextMenu] = useState<{ article: Article; x: number; y: number } | null>(null);
   const [coverDialogArticle, setCoverDialogArticle] = useState<Article | null>(null);
@@ -1053,21 +1121,44 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   }
 
   async function generateArticleOverview() {
-    if (!selectedArticleId) {
+    const articleId = selectedArticleId;
+
+    if (!articleId) {
       return;
     }
 
-    setIndexGenerating(true);
+    setIndexGeneratingArticleId(articleId);
     setDetailError("");
 
     try {
-      const detail = await window.knowledgeBrowser?.artifacts?.generateArticleIndex?.(selectedArticleId);
-      setArticleDetail(detail || null);
+      const detail = await window.knowledgeBrowser?.artifacts?.generateArticleIndex?.(articleId);
+      setArticleDetail((current) => current?.article.id === articleId ? detail || null : current);
       void refreshCollection();
     } catch {
       setDetailError("Could not generate article overview.");
     } finally {
-      setIndexGenerating(false);
+      setIndexGeneratingArticleId((current) => current === articleId ? "" : current);
+    }
+  }
+
+  async function saveArticleIndexEdits(patch: ArticleIndexEditPatch) {
+    const articleId = selectedArticleId;
+
+    if (!articleId) {
+      return;
+    }
+
+    try {
+      const detail = await window.knowledgeBrowser?.artifacts?.updateIndex?.(articleId, patch);
+
+      if (!detail) {
+        throw new Error("INDEX_UPDATE_UNAVAILABLE");
+      }
+
+      setArticleDetail((current) => current?.article.id === articleId ? detail : current);
+      setDetailError("");
+    } catch {
+      setDetailError("Could not save article changes.");
     }
   }
 
@@ -1356,7 +1447,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
           <ArticleDetailPanel
             detail={articleDetail}
             loading={detailLoading}
-            generating={indexGenerating}
+            generating={indexGeneratingArticleId === selectedArticleId}
             error={detailError}
             open={Boolean(selectedArticleId) && activeTab === "articles"}
             onClose={() => {
@@ -1365,6 +1456,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
               setDetailError("");
             }}
             onGenerate={generateArticleOverview}
+            onUpdateIndex={saveArticleIndexEdits}
             onOpenOriginal={(url) => onOpenUrl(url)}
           />
         </div>
@@ -1498,18 +1590,66 @@ type ArticleDetailPanelProps = {
   open: boolean;
   onClose: () => void;
   onGenerate: () => void;
+  onUpdateIndex: (patch: ArticleIndexEditPatch) => Promise<void>;
   onOpenOriginal: (url: string) => void;
 };
 
-function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onOpenOriginal }: ArticleDetailPanelProps) {
+function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenOriginal }: ArticleDetailPanelProps) {
   const article = detail?.article;
   const index = detail?.index;
   const sourceText = detail?.sourceText;
-  const counts = article?.counts;
   const isReady = index?.status === "ready";
-  const isPending = generating;
+  const isPending = generating && !isReady;
   const hasStalePendingIndex = !generating && index?.status === "pending";
-  const analysisMarkdown = stripSummarySection(index?.markdown || "") || index?.markdown || "";
+  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
+  const [rawSourceText, setRawSourceText] = useState<ArticleSourceText | null>(null);
+  const [sourceDialogLoading, setSourceDialogLoading] = useState(false);
+  const [sourceDialogError, setSourceDialogError] = useState("");
+
+  useEffect(() => {
+    setSourceDialogOpen(false);
+    setRawSourceText(null);
+    setSourceDialogError("");
+  }, [article?.id]);
+
+  useEffect(() => {
+    if (!sourceDialogOpen) {
+      return;
+    }
+
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSourceDialogOpen(false);
+      }
+    };
+
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [sourceDialogOpen]);
+
+  async function openSourceTextDialog() {
+    if (!article || sourceDialogLoading) {
+      return;
+    }
+
+    setSourceDialogOpen(true);
+    setSourceDialogLoading(true);
+    setSourceDialogError("");
+
+    try {
+      const record = await window.knowledgeBrowser?.artifacts?.getArticleSourceText?.(article.id);
+
+      if (!record) {
+        throw new Error("ARTICLE_SOURCE_TEXT_MISSING");
+      }
+
+      setRawSourceText(record);
+    } catch {
+      setSourceDialogError("Could not load source text.");
+    } finally {
+      setSourceDialogLoading(false);
+    }
+  }
 
   return (
     <aside className={open ? "article-detail article-detail--open" : "article-detail"} aria-hidden={!open} aria-label="Article detail">
@@ -1533,7 +1673,19 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
               </span>
               <span>{article?.siteName || (article ? getHostLabel(article.url) : "Article")}</span>
             </div>
-            <h2>{article?.title || "Article"}</h2>
+            <h2>
+              <button
+                className="article-detail__title-link"
+                type="button"
+                title="Open original article"
+                onClick={() => article && onOpenOriginal(article.url)}
+              >
+                {article?.title || "Article"}
+              </button>
+            </h2>
+            {isReady && index ? (
+              <EntityChips entities={index.entities} onChange={(entities) => onUpdateIndex({ entities })} />
+            ) : null}
           </div>
           <button className="icon-button article-detail__close" type="button" aria-label="Close article detail" title="Close" onClick={onClose}>
             <X size={18} strokeWidth={1.9} />
@@ -1546,30 +1698,25 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
           <>
             <div className="article-detail__url">{article.url}</div>
 
-            <div className="article-detail__meta-grid">
-              <DetailStat label="Last opened" value={formatTimestamp(article.lastOpenedAt) || "-"} />
-              <DetailStat label="Created" value={formatTimestamp(article.createdAt) || "-"} />
-              <DetailStat label="Excerpts" value={String(counts?.excerpts ?? 0)} />
-              <DetailStat label="Words" value={String(counts?.words ?? 0)} />
-              <DetailStat label="AI chats" value={String(counts?.aiThreads ?? 0)} />
-            </div>
-
-            <div className="article-detail__actions">
-              <button className="article-detail__primary" type="button" onClick={() => onOpenOriginal(article.url)}>
-                <ExternalLink size={15} strokeWidth={1.9} />
-                Open Original
-              </button>
-              {!isReady ? (
+            {!isReady ? (
+              <div className="article-detail__actions">
                 <button className="article-detail__secondary" type="button" disabled={isPending} onClick={onGenerate}>
                   <Sparkles size={15} strokeWidth={1.9} />
                   {isPending ? "Indexing..." : "Generate"}
                 </button>
-              ) : null}
-            </div>
+              </div>
+            ) : null}
 
             {sourceText ? (
               <div className="article-detail__source">
-                Source text: {sourceText.textLength.toLocaleString()} chars
+                <span className="article-detail__source-item">
+                  <AlarmClock size={14} strokeWidth={1.8} aria-hidden="true" />
+                  Created: {formatTimestamp(article.createdAt)}
+                </span>
+                <button className="article-detail__source-link" type="button" onClick={() => void openSourceTextDialog()}>
+                  <FileText size={14} strokeWidth={1.8} aria-hidden="true" />
+                  Source text: {sourceText.textLength.toLocaleString()} chars
+                </button>
               </div>
             ) : null}
 
@@ -1605,19 +1752,13 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
 
             {isReady ? (
               <div className="article-detail__content">
-                <section className="article-detail-section article-detail-section--open">
-                  <h3>Important Entities</h3>
-                  <EntityChips entities={index.entities} />
-                </section>
-
-                <section className="article-detail-section article-detail-section--open">
-                  <h3>Summary</h3>
-                  <p className="article-detail__summary">{renderInlineMarkdown(index.summary || "No summary returned.", "article-summary")}</p>
-                </section>
-
-                <section className="article-detail-section article-detail-section--open">
-                  <h3>Analysis</h3>
-                  <MarkdownView markdown={analysisMarkdown} />
+                <section className="article-detail-section article-detail-section--document">
+                  <ArticleBlockEditor
+                    key={`${article.id}-document`}
+                    markdown={normalizeArticleDocumentMarkdown(index.markdown || "")}
+                    nodes={index.contentNodes}
+                    onCommit={(contentNodes) => onUpdateIndex({ contentNodes })}
+                  />
                 </section>
 
                 <CollapsibleDetail title="Questions & Answers">
@@ -1642,35 +1783,375 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
           <div className="article-detail__empty">Select an article.</div>
         )}
       </div>
+      {sourceDialogOpen && article ? (
+        <ArticleSourceTextDialog
+          article={article}
+          sourceText={rawSourceText}
+          loading={sourceDialogLoading}
+          error={sourceDialogError}
+          onClose={() => setSourceDialogOpen(false)}
+        />
+      ) : null}
     </aside>
   );
 }
 
-function DetailStat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="detail-stat">
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
+type ArticleSourceTextDialogProps = {
+  article: Article;
+  sourceText: ArticleSourceText | null;
+  loading: boolean;
+  error: string;
+  onClose: () => void;
+};
+
+function ArticleSourceTextDialog({ article, sourceText, loading, error, onClose }: ArticleSourceTextDialogProps) {
+  return createPortal(
+    <div
+      className="source-text-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) {
+          onClose();
+        }
+      }}
+    >
+      <section className="source-text-dialog" role="dialog" aria-modal="true" aria-labelledby="source-text-dialog-title">
+        <header className="source-text-dialog__header">
+          <div>
+            <h2 id="source-text-dialog-title">Source text</h2>
+            <p>{article.title || article.url}</p>
+          </div>
+          <button className="icon-button" type="button" aria-label="Close source text" title="Close" onClick={onClose}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+        <div className="source-text-dialog__body">
+          {loading ? <div className="source-text-dialog__status">Loading source text...</div> : null}
+          {!loading && error ? <div className="source-text-dialog__status source-text-dialog__status--error">{error}</div> : null}
+          {!loading && !error && sourceText ? <pre>{sourceText.readableText}</pre> : null}
+        </div>
+      </section>
+    </div>,
+    document.body
   );
 }
 
-function EntityChips({ entities }: { entities: ArticleEntity[] }) {
-  if (!entities.length) {
-    return <div className="article-detail__muted">No important entities returned.</div>;
+function renderArticleMath(latex: string, displayMode: boolean) {
+  try {
+    return katex.renderToString(latex, {
+      displayMode,
+      throwOnError: false,
+      strict: "ignore",
+      output: "html"
+    });
+  } catch {
+    return latex.replace(/[&<>"']/g, (character) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      "\"": "&quot;",
+      "'": "&#39;"
+    })[character] || character);
+  }
+}
+
+function normalizeArticleDocumentMarkdown(markdown: string) {
+  return String(markdown || "")
+    .replace(/^##\s*(?:一段话总结|Summary)\s*\n+/i, "")
+    .trim();
+}
+
+function splitTextWithInlineMath(node: Record<string, unknown>) {
+  const text = typeof node.text === "string" ? node.text : "";
+  const result: Record<string, unknown>[] = [];
+  const pattern = /(^|[^\\])\$([^$\n]+?)\$/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null = null;
+
+  while ((match = pattern.exec(text))) {
+    const prefixLength = match[1].length;
+    const mathStart = match.index + prefixLength;
+    const textBefore = text.slice(cursor, mathStart);
+
+    if (textBefore) {
+      result.push({ ...node, text: textBefore });
+    }
+
+    result.push({
+      type: "inlineMath",
+      props: { latex: match[2].trim() }
+    });
+    cursor = pattern.lastIndex;
   }
 
-  const visibleEntities = entities.slice(0, 8);
-  const hiddenCount = Math.max(0, entities.length - visibleEntities.length);
+  if (cursor === 0) {
+    return [node];
+  }
+
+  if (cursor < text.length) {
+    result.push({ ...node, text: text.slice(cursor) });
+  }
+
+  return result;
+}
+
+function addMathNodesToBlock(block: Record<string, any>, displayMath: Map<string, string>): Record<string, any> {
+  const hasInlineContent = Array.isArray(block.content);
+  const content = hasInlineContent ? block.content : [];
+  const placeholderText = content.length === 1 && content[0]?.type === "text" ? String(content[0].text || "").trim() : "";
+
+  if (displayMath.has(placeholderText)) {
+    return {
+      id: block.id,
+      type: "mathBlock",
+      props: { latex: displayMath.get(placeholderText) || "" },
+      children: []
+    };
+  }
+
+  return {
+    ...block,
+    ...(hasInlineContent ? {
+      content: content.flatMap((item: Record<string, unknown>) => item?.type === "text" ? splitTextWithInlineMath(item) : [item])
+    } : {}),
+    children: Array.isArray(block.children)
+      ? block.children.map((child: Record<string, any>) => addMathNodesToBlock(child, displayMath))
+      : []
+  };
+}
+
+function parseArticleMarkdownToBlocks(
+  editor: { tryParseMarkdownToBlocks: (markdown: string) => Record<string, any>[] },
+  markdown: string
+) {
+  const displayMath = new Map<string, string>();
+  const preparedMarkdown = String(markdown || "").replace(/\$\$([\s\S]+?)\$\$/g, (_match, latex: string) => {
+    const placeholder = `STARISLE_DISPLAY_MATH_${displayMath.size}`;
+    displayMath.set(placeholder, latex.trim());
+    return `\n\n${placeholder}\n\n`;
+  });
+
+  return editor
+    .tryParseMarkdownToBlocks(preparedMarkdown)
+    .map((block) => addMathNodesToBlock(block, displayMath));
+}
+
+const InlineMathContent = createReactInlineContentSpec(
+  {
+    type: "inlineMath",
+    propSchema: {
+      latex: { default: "" }
+    },
+    content: "none"
+  },
+  {
+    render: ({ inlineContent }) => (
+      <span
+        className="article-math article-math--inline"
+        dangerouslySetInnerHTML={{ __html: renderArticleMath(inlineContent.props.latex, false) }}
+      />
+    )
+  }
+);
+
+const MathBlock = createReactBlockSpec(
+  {
+    type: "mathBlock",
+    propSchema: {
+      latex: { default: "" }
+    },
+    content: "none"
+  },
+  {
+    render: ({ block }) => (
+      <div
+        className="article-math article-math--block"
+        dangerouslySetInnerHTML={{ __html: renderArticleMath(block.props.latex, true) }}
+      />
+    )
+  }
+);
+
+const articleEditorSchema = BlockNoteSchema.create({
+  blockSpecs: {
+    ...defaultBlockSpecs,
+    mathBlock: MathBlock()
+  },
+  inlineContentSpecs: {
+    ...defaultInlineContentSpecs,
+    inlineMath: InlineMathContent
+  },
+  styleSpecs: defaultStyleSpecs
+});
+
+type ArticleBlockEditorProps = {
+  markdown: string;
+  nodes?: ArticleContentNode[];
+  onCommit: (nodes: ArticleContentNode[]) => void | Promise<void>;
+};
+
+function ArticleBlockEditor({ markdown, nodes, onCommit }: ArticleBlockEditorProps) {
+  const editor = useCreateBlockNote({ schema: articleEditorSchema });
+  const hydratedRef = useRef(false);
+  const lastSavedNodesRef = useRef("");
+  const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    hydratedRef.current = false;
+    const storedNodes = Array.isArray(nodes) && nodes.length > 0 ? nodes : null;
+    const blocks = storedNodes || parseArticleMarkdownToBlocks(editor, markdown);
+
+    if (blocks.length > 0) {
+      editor.replaceBlocks(editor.document, blocks as typeof editor.document);
+    }
+    lastSavedNodesRef.current = storedNodes ? JSON.stringify(storedNodes) : "";
+    const hydrationTimer = window.setTimeout(() => {
+      hydratedRef.current = true;
+
+      if (!storedNodes) {
+        commitNow();
+      }
+    });
+
+    return () => {
+      window.clearTimeout(hydrationTimer);
+
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+
+      commitNow();
+    };
+  }, [editor]);
+
+  function commitNow() {
+    if (!hydratedRef.current) {
+      return;
+    }
+
+    const contentNodes = JSON.parse(JSON.stringify(editor.document)) as ArticleContentNode[];
+    const serializedNodes = JSON.stringify(contentNodes);
+
+    if (serializedNodes === lastSavedNodesRef.current) {
+      return;
+    }
+
+    lastSavedNodesRef.current = serializedNodes;
+    void onCommit(contentNodes);
+  }
+
+  function scheduleSave() {
+    if (!hydratedRef.current) {
+      return;
+    }
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+
+    saveTimerRef.current = window.setTimeout(() => {
+      commitNow();
+    }, 650);
+  }
 
   return (
-    <div className="entity-chips">
-      {visibleEntities.map((entity) => (
+    <BlockNoteView
+      className="notion-markdown-editor"
+      editor={editor}
+      theme="light"
+      onChange={scheduleSave}
+      onBlur={commitNow}
+    />
+  );
+}
+
+function EntityChips({ entities, onChange }: { entities: ArticleEntity[]; onChange: (entities: ArticleEntity[]) => void | Promise<void> }) {
+  const [draftEntities, setDraftEntities] = useState(entities);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setDraftEntities(entities);
+  }, [entities]);
+
+  function commitEntities(nextEntities: ArticleEntity[]) {
+    setDraftEntities(nextEntities);
+    void onChange(nextEntities);
+  }
+
+  function addEntity() {
+    if (draftEntities.length >= 24) {
+      return;
+    }
+
+    const id = `entity_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const newEntity: ArticleEntity = { id, name: "", type: "other", description: "" };
+    const nextEntities = [...draftEntities, newEntity];
+    setDraftEntities(nextEntities);
+
+    window.setTimeout(() => {
+      containerRef.current?.querySelector<HTMLElement>(`[data-entity-editor="${id}"]`)?.focus();
+    });
+  }
+
+  return (
+    <div ref={containerRef} className="entity-chips">
+      {draftEntities.map((entity) => (
         <span className="entity-chip" key={entity.id || entity.name} title={entity.description || entity.type}>
-          {entity.name}
+          <span
+            className="entity-chip__name"
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-label="Entity name"
+            data-empty={entity.name.trim() ? "false" : "true"}
+            data-entity-editor={entity.id}
+            data-placeholder="Entity"
+            spellCheck={false}
+            onInput={(event) => {
+              event.currentTarget.dataset.empty = event.currentTarget.innerText.trim() ? "false" : "true";
+            }}
+            onPaste={(event) => insertPlainText(event, true)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+              }
+
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.currentTarget.innerText = entity.name;
+                event.currentTarget.blur();
+              }
+            }}
+            onBlur={(event) => {
+              const name = event.currentTarget.innerText.replace(/\s+/g, " ").trim();
+              const nextEntities = name
+                ? draftEntities.map((item) => item.id === entity.id ? { ...item, name } : item)
+                : draftEntities.filter((item) => item.id !== entity.id);
+
+              if (name !== entity.name || !name) {
+                commitEntities(nextEntities);
+              }
+            }}
+          >
+            {entity.name}
+          </span>
+          <button
+            className="entity-chip__remove"
+            type="button"
+            aria-label={`Remove ${entity.name || "entity"}`}
+            title="Remove"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => commitEntities(draftEntities.filter((item) => item.id !== entity.id))}
+          >
+            <X size={12} strokeWidth={2.2} />
+          </button>
         </span>
       ))}
-      {hiddenCount > 0 ? <span className="entity-chip entity-chip--muted">+{hiddenCount}</span> : null}
+      <button className="entity-chip entity-chip--add" type="button" disabled={draftEntities.length >= 24} onClick={addEntity}>
+        <Plus size={12} strokeWidth={2.2} />
+        Add
+      </button>
     </div>
   );
 }

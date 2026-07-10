@@ -20,6 +20,11 @@
   "type": "module",
   "private": true,
   "dependencies": {
+    "@blocknote/core": "^0.51.4",
+    "@blocknote/mantine": "^0.51.4",
+    "@blocknote/react": "^0.51.4",
+    "@mantine/core": "^9.4.1",
+    "@mantine/hooks": "^9.4.1",
     "katex": "^0.17.0",
     "lucide-react": "^1.23.0",
     "react": "^19.2.7",

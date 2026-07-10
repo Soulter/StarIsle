@@ -1401,8 +1401,8 @@ function updateArticleIndexRecord(store, articleId, patch) {
         articleKind: "general",
         sourceTextId: "",
         entities: [],
-        summary: "",
         markdown: "",
+        contentNodes: [],
         qaMarkdown: "",
         createdAt: now,
         updatedAt: now,
@@ -3156,18 +3156,6 @@ function inferArticleKind({ title, url, readableText }) {
   return researchSignals.some((pattern) => pattern.test(sample)) ? "research" : "general";
 }
 
-function extractOneParagraphSummary(markdown) {
-  const text = String(markdown || "").trim();
-  const match = text.match(/##\s*一段话总结\s*\n+([\s\S]*?)(?=\n##\s+|$)/);
-  const summary = normalizeReadableLine((match?.[1] || "").replace(/^[-*]\s+/gm, ""));
-
-  if (summary) {
-    return summary.slice(0, 1200);
-  }
-
-  return normalizeReadableLine(text.split(/\n{2,}/)[0] || "").slice(0, 1200);
-}
-
 async function extractImportantEntitiesWithOpenAI({ article, sourceText }) {
   const readableText = prepareArticleTextForAI(sourceText.readableText);
   const output = await callOpenAIChat([
@@ -3229,7 +3217,10 @@ async function generateArticleMarkdownWithOpenAI({ article, sourceText, entities
         "然后根据文章类型生成 Markdown。",
         "",
         "通用要求：",
-        "- 必须先输出“## 一段话总结”。",
+        "- 生成一份从头到尾连续的 Markdown 文档，不要区分 Summary 和 Analysis。",
+        "- 无论文章属于哪种类型，正文开头都必须先输出一段话总结；这是必需内容，不能省略。",
+        "- 一段话总结必须只有一个自然段，不使用列表，具体概括文章的核心问题、主要观点或方法，以及最重要的结论。",
+        "- 一段话总结前不要添加 Summary、Analysis 或“一段话总结”标题；总结结束后空一行，再进入后续 Markdown 章节。",
         "- 内容要具体，不要空泛。",
         "- 不要把目录改写成总结。",
         "- 不要编造文章没有的信息。",
@@ -3251,8 +3242,6 @@ async function generateArticleMarkdownWithOpenAI({ article, sourceText, entities
         readableText,
         "",
         "如果是 research 型文章，请使用这个框架：",
-        "",
-        "## 一段话总结",
         "",
         "## 研究背景与动机",
         "",
@@ -3281,8 +3270,6 @@ async function generateArticleMarkdownWithOpenAI({ article, sourceText, entities
         "## 相关工作与启发",
         "",
         "如果是 general 型文章，请使用这个框架：",
-        "",
-        "## 一段话总结",
         "",
         "## 核心观点",
         "",
@@ -3376,8 +3363,8 @@ async function generateArticleIndex(articleId) {
       }),
       sourceTextId: sourceText.id,
       entities: [],
-      summary: "",
       markdown: "",
+      contentNodes: [],
       qaMarkdown: "",
       error: ""
     });
@@ -3415,8 +3402,8 @@ async function generateArticleIndex(articleId) {
       }),
       sourceTextId: sourceText.id,
       entities,
-      summary: extractOneParagraphSummary(markdown),
       markdown: markdown.trim(),
+      contentNodes: [],
       qaMarkdown: qaMarkdown.trim(),
       error: ""
     });
@@ -3444,6 +3431,67 @@ async function generateArticleIndex(articleId) {
 
     return createArticleDetail(store, articleId);
   }
+}
+
+function sanitizeArticleContentNodes(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const serialized = JSON.stringify(value);
+
+  if (serialized.length > 2_000_000) {
+    throw new Error("ARTICLE_CONTENT_TOO_LARGE");
+  }
+
+  return JSON.parse(serialized).slice(0, 1200);
+}
+
+async function updateArticleIndexContent(articleId, patch = {}) {
+  const store = await readArtifactsStore();
+  const article = findArticle(store, articleId);
+  const index = findArticleIndex(store, articleId);
+
+  if (!article || !index) {
+    throw new Error("ARTICLE_INDEX_MISSING");
+  }
+
+  const hasContentNodes = Object.prototype.hasOwnProperty.call(patch, "contentNodes");
+  const hasEntities = Object.prototype.hasOwnProperty.call(patch, "entities");
+
+  if (hasContentNodes) {
+    index.contentNodes = sanitizeArticleContentNodes(patch.contentNodes);
+
+    if (index.contentNodes.length > 0) {
+      index.markdown = "";
+    }
+  }
+
+  if (hasEntities) {
+    const seen = new Set();
+    index.entities = (Array.isArray(patch.entities) ? patch.entities : [])
+      .map((entity) => ({
+        id: truncatePayloadText(entity?.id, 160) || createId("entity"),
+        name: truncatePayloadText(entity?.name, 120),
+        type: normalizeEntityType(entity?.type),
+        description: truncatePayloadText(entity?.description, 360)
+      }))
+      .filter((entity) => {
+        const key = entity.name.trim().toLowerCase();
+
+        if (!key || seen.has(key)) {
+          return false;
+        }
+
+        seen.add(key);
+        return true;
+      })
+      .slice(0, 24);
+  }
+
+  index.updatedAt = Date.now();
+  await writeArtifactsStore(store);
+  return createArticleDetail(store, articleId);
 }
 
 async function collectCurrentArticleAndGenerateIndex(payload = {}) {
@@ -4089,6 +4137,11 @@ ipcMain.handle("artifacts:article-detail", async (_event, articleId) => {
   return createArticleDetail(store, truncatePayloadText(articleId, 160));
 });
 
+ipcMain.handle("artifacts:article-source-text", async (_event, articleId) => {
+  const store = await readArtifactsStore();
+  return findArticleSourceText(store, truncatePayloadText(articleId, 160));
+});
+
 ipcMain.handle("artifacts:generate-article-index", async (_event, articleId) => {
   return generateArticleIndex(truncatePayloadText(articleId, 160));
 });
@@ -4103,6 +4156,10 @@ ipcMain.handle("artifacts:cover-candidates", async (_event, articleId) => {
 
 ipcMain.handle("artifacts:set-cover", async (_event, payload = {}) => {
   return setArticleCover(payload);
+});
+
+ipcMain.handle("artifacts:update-index", async (_event, articleId, patch = {}) => {
+  return updateArticleIndexContent(truncatePayloadText(articleId, 160), patch);
 });
 
 app.whenReady().then(() => {

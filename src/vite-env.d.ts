@@ -149,13 +149,15 @@ declare global {
     articleKind: "research" | "general";
     sourceTextId?: string;
     entities: ArticleEntity[];
-    summary: string;
     markdown: string;
+    contentNodes?: ArticleContentNode[];
     qaMarkdown: string;
     error?: string;
     createdAt: number;
     updatedAt: number;
   };
+
+  type ArticleContentNode = Record<string, unknown>;
 
   type ArticleDetail = {
     article: Article;
@@ -271,6 +273,7 @@ declare global {
           articleId?: string;
         }) => Promise<ArtifactsSnapshot>;
         getArticleDetail?: (articleId: string) => Promise<ArticleDetail | null>;
+        getArticleSourceText?: (articleId: string) => Promise<ArticleSourceText | null>;
         generateArticleIndex?: (articleId: string) => Promise<ArticleDetail | null>;
         collectAndIndexCurrent?: (payload: { url: string }) => Promise<ArticleDetail | null>;
         getCoverCandidates?: (articleId: string) => Promise<ArticleCoverCandidate[]>;
@@ -280,6 +283,10 @@ declare global {
           fileName: string;
           mime: string;
         }) => Promise<Article>;
+        updateIndex?: (articleId: string, patch: {
+          contentNodes?: ArticleContentNode[];
+          entities?: ArticleEntity[];
+        }) => Promise<ArticleDetail | null>;
         onChanged: (listener: (payload: { articleId?: string }) => void) => () => void;
       };
     };
