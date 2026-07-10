@@ -124,6 +124,8 @@ Local store:
   - `words`
   - `excerpts`
   - `aiThreads`
+  - `articleSourceTexts`
+  - `articleIndexes`
 - Saved word records include:
   - `word`
   - dictionary `phonetic`
@@ -173,8 +175,22 @@ Collection surface:
 
 - Tabs are `Articles`, `Excerpts`, `Words`, `AI Chats`.
 - `Articles` shows local article image thumbnail, title, favicon/site, counts, and last-opened time.
+- Clicking an article opens a right-side `Article Detail` area instead of directly reopening the URL.
+- The detail area lives below the `Collection` header and `Articles / Excerpts / Words / AI Chats` tabs; those controls keep their normal styling.
+- When Article Detail is open, the Articles list becomes compact: no cover thumbnail and no right-side last-opened/count block.
+- `Open Original` in the detail area reopens the article URL in `Read`.
+- Article Detail is a single vertical flow, not tabs.
+- Article Detail Markdown renders headings, lists, blockquotes, code blocks, inline bold/italic/code, and KaTeX formulas. Inline math supports `$...$` and `\(...\)`; display math supports `$$...$$` and `\[...\]`.
+- The browser toolbar shows only the full URL in the address field. `Collect` explicitly saves the current article and immediately starts indexing; indexed articles count as collected even without excerpts, words, or AI chats.
+- A successfully indexed current article shows a disabled `Collected` button. Duplicate collect requests return the existing ready index; failed indexes remain retryable.
+- `Generate` extracts readable source text, saves one latest `articleSourceText`, then generates:
+  - important entities
+  - markdown overview
+  - related Q&A markdown
+- `articleIndexes` stores `pending`, `ready`, or `failed` status plus entities, summary, markdown, Q&A, and error.
+- No chunks, embeddings, knowledge graph, related articles, re-index UI, or collection relationship graph in this version.
 - `Excerpts`, `Words`, and `AI Chats` are global lists enriched with their source article.
-- Clicking a collection row reopens the source URL in `Read`.
+- Clicking non-article collection rows still reopens the source URL in `Read`.
 
 Open questions:
 

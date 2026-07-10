@@ -4,6 +4,7 @@ import {
   BookOpen,
   Bot,
   Compass,
+  ExternalLink,
   Globe2,
   Home,
   ImageOff,
@@ -15,13 +16,17 @@ import {
   Search,
   Settings as SettingsIcon,
   ShieldPlus,
+  Sparkles,
   StopCircle,
   Upload,
-  Wallpaper
+  Wallpaper,
+  X
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
+import katex from "katex";
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode, RefObject } from "react";
 
+import "katex/dist/katex.min.css";
 import { normalizeInputToUrl } from "./lib/url";
 
 type ReadRoute = { name: "home" } | { name: "browser"; url: string };
@@ -158,6 +163,289 @@ function formatTimestamp(value?: number) {
 
 function clipText(value = "", maxLength = 220) {
   return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
+}
+
+function stripSummarySection(markdown = "") {
+  return markdown.replace(/##\s*一段话总结\s*\n+[\s\S]*?(?=\n##\s+|$)/, "").trim();
+}
+
+function MathFormula({ expression, displayMode = false }: { expression: string; displayMode?: boolean }) {
+  const source = expression.trim();
+  let html = "";
+
+  try {
+    html = katex.renderToString(source, {
+      displayMode,
+      output: "htmlAndMathml",
+      strict: "ignore",
+      throwOnError: false,
+      trust: false
+    });
+  } catch {
+    return <code className="markdown-math-fallback">{source}</code>;
+  }
+
+  if (displayMode) {
+    return <div className="markdown-math markdown-math--block" dangerouslySetInnerHTML={{ __html: html }} />;
+  }
+
+  return <span className="markdown-math markdown-math--inline" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+function renderInlineMarkdown(text = "", keyPrefix = "inline") {
+  const nodes: ReactNode[] = [];
+  const pattern = /(\[[^\]]+?\]\([^)]+?\)|\*\*[^*]+?\*\*|__[^_]+?__|`[^`]+?`|\\\(.+?\\\)|\$[^$\n]+?\$|\*[^*\n]+?\*)/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > cursor) {
+      nodes.push(text.slice(cursor, match.index));
+    }
+
+    const token = match[0];
+    const key = `${keyPrefix}-${nodes.length}`;
+
+    if (token.startsWith("[")) {
+      const linkMatch = token.match(/^\[([^\]]+?)\]\(([^)]+?)\)$/);
+      const href = linkMatch?.[2] || "";
+      const safeHref = /^(https?:|mailto:|#)/i.test(href) ? href : "#";
+      nodes.push(
+        <a href={safeHref} key={key} rel="noreferrer" target="_blank">
+          {renderInlineMarkdown(linkMatch?.[1] || token, `${key}-link`)}
+        </a>
+      );
+    } else if (token.startsWith("**")) {
+      nodes.push(<strong key={key}>{renderInlineMarkdown(token.slice(2, -2), `${key}-strong`)}</strong>);
+    } else if (token.startsWith("__")) {
+      nodes.push(<strong key={key}>{renderInlineMarkdown(token.slice(2, -2), `${key}-strong`)}</strong>);
+    } else if (token.startsWith("`")) {
+      nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith("\\(")) {
+      nodes.push(<MathFormula expression={token.slice(2, -2)} key={key} />);
+    } else if (token.startsWith("$")) {
+      nodes.push(<MathFormula expression={token.slice(1, -1)} key={key} />);
+    } else if (token.startsWith("*")) {
+      nodes.push(<em key={key}>{renderInlineMarkdown(token.slice(1, -1), `${key}-em`)}</em>);
+    }
+
+    cursor = match.index + token.length;
+  }
+
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+
+  return nodes;
+}
+
+function MarkdownView({ markdown }: { markdown?: string }) {
+  const lines = String(markdown || "").replace(/\r/g, "").split("\n");
+  const blocks: ReactNode[] = [];
+  let paragraph: string[] = [];
+  let list: string[] = [];
+  let orderedList: string[] = [];
+  let quote: string[] = [];
+  let code: string[] = [];
+  let math: string[] = [];
+  let inCode = false;
+  let mathClosingDelimiter = "";
+
+  function flushParagraph() {
+    if (!paragraph.length) {
+      return;
+    }
+
+    const content = paragraph.join(" ");
+    blocks.push(<p key={`p-${blocks.length}`}>{renderInlineMarkdown(content, `p-${blocks.length}`)}</p>);
+    paragraph = [];
+  }
+
+  function flushList() {
+    if (list.length) {
+      blocks.push(
+        <ul key={`ul-${blocks.length}`}>
+          {list.map((item, index) => <li key={`${item}-${index}`}>{renderInlineMarkdown(item, `ul-${blocks.length}-${index}`)}</li>)}
+        </ul>
+      );
+      list = [];
+    }
+
+    if (orderedList.length) {
+      blocks.push(
+        <ol key={`ol-${blocks.length}`}>
+          {orderedList.map((item, index) => <li key={`${item}-${index}`}>{renderInlineMarkdown(item, `ol-${blocks.length}-${index}`)}</li>)}
+        </ol>
+      );
+      orderedList = [];
+    }
+  }
+
+  function flushQuote() {
+    if (!quote.length) {
+      return;
+    }
+
+    const content = quote.join(" ");
+    blocks.push(<blockquote key={`q-${blocks.length}`}>{renderInlineMarkdown(content, `q-${blocks.length}`)}</blockquote>);
+    quote = [];
+  }
+
+  function flushCode() {
+    if (!code.length) {
+      return;
+    }
+
+    blocks.push(
+      <pre key={`code-${blocks.length}`}>
+        <code>{code.join("\n")}</code>
+      </pre>
+    );
+    code = [];
+  }
+
+  function flushMath() {
+    const expression = math.join("\n").trim();
+
+    if (expression) {
+      blocks.push(<MathFormula displayMode expression={expression} key={`math-${blocks.length}`} />);
+    }
+
+    math = [];
+  }
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+
+    if (line.startsWith("```")) {
+      if (inCode) {
+        flushCode();
+      } else {
+        flushParagraph();
+        flushList();
+        flushQuote();
+      }
+
+      inCode = !inCode;
+      continue;
+    }
+
+    if (inCode) {
+      code.push(rawLine);
+      continue;
+    }
+
+    if (mathClosingDelimiter) {
+      const closingIndex = line.indexOf(mathClosingDelimiter);
+
+      if (closingIndex === -1) {
+        math.push(rawLine);
+        continue;
+      }
+
+      math.push(line.slice(0, closingIndex));
+      flushMath();
+      const remainder = line.slice(closingIndex + mathClosingDelimiter.length).trim();
+      mathClosingDelimiter = "";
+
+      if (remainder) {
+        paragraph.push(remainder);
+      }
+
+      continue;
+    }
+
+    const trimmedLine = line.trim();
+    const mathOpener = trimmedLine.startsWith("$$") ? "$$" : trimmedLine.startsWith("\\[") ? "\\[" : "";
+
+    if (mathOpener) {
+      flushParagraph();
+      flushList();
+      flushQuote();
+      const closingDelimiter = mathOpener === "$$" ? "$$" : "\\]";
+      const remainder = trimmedLine.slice(mathOpener.length);
+      const closingIndex = remainder.indexOf(closingDelimiter);
+
+      if (closingIndex === -1) {
+        mathClosingDelimiter = closingDelimiter;
+        math.push(remainder);
+      } else {
+        math.push(remainder.slice(0, closingIndex));
+        flushMath();
+        const trailingText = remainder.slice(closingIndex + closingDelimiter.length).trim();
+
+        if (trailingText) {
+          paragraph.push(trailingText);
+        }
+      }
+
+      continue;
+    }
+
+    if (!line.trim()) {
+      flushParagraph();
+      flushList();
+      flushQuote();
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    const bullet = line.match(/^\s*[-*]\s+(.+)$/);
+    const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    const quoted = line.match(/^>\s?(.+)$/);
+
+    if (heading) {
+      flushParagraph();
+      flushList();
+      flushQuote();
+      const level = Math.min(heading[1].length, 4);
+      const headingText = heading[2];
+
+      if (level === 1) {
+        blocks.push(<h3 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h3>);
+      } else if (level === 2) {
+        blocks.push(<h4 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h4>);
+      } else if (level === 3) {
+        blocks.push(<h5 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h5>);
+      } else {
+        blocks.push(<h6 key={`h-${blocks.length}`}>{renderInlineMarkdown(headingText, `h-${blocks.length}`)}</h6>);
+      }
+      continue;
+    }
+
+    if (bullet) {
+      flushParagraph();
+      flushQuote();
+      orderedList = [];
+      list.push(bullet[1]);
+      continue;
+    }
+
+    if (ordered) {
+      flushParagraph();
+      flushQuote();
+      list = [];
+      orderedList.push(ordered[1]);
+      continue;
+    }
+
+    if (quoted) {
+      flushParagraph();
+      flushList();
+      quote.push(quoted[1]);
+      continue;
+    }
+
+    paragraph.push(line.trim());
+  }
+
+  flushParagraph();
+  flushList();
+  flushQuote();
+  flushCode();
+  flushMath();
+
+  return <div className="markdown-view">{blocks}</div>;
 }
 
 function normalizeWallpaperSettings(value: Partial<WallpaperSettings> = {}): WallpaperSettings {
@@ -657,7 +945,7 @@ function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpap
 }
 
 type OmniboxProps = {
-  inputRef: React.RefObject<HTMLInputElement | null>;
+  inputRef: RefObject<HTMLInputElement | null>;
   value: string;
   placeholder: string;
   onChange: (value: string) => void;
@@ -705,6 +993,11 @@ type CollectionPageProps = {
 function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
   const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
+  const [selectedArticleId, setSelectedArticleId] = useState("");
+  const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [indexGenerating, setIndexGenerating] = useState(false);
+  const [detailError, setDetailError] = useState("");
 
   async function refreshCollection() {
     const nextSnapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot();
@@ -714,15 +1007,73 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     }
   }
 
+  async function loadArticleDetail(articleId: string) {
+    if (!articleId) {
+      setArticleDetail(null);
+      return;
+    }
+
+    setDetailLoading(true);
+    setDetailError("");
+
+    try {
+      const detail = await window.knowledgeBrowser?.artifacts?.getArticleDetail?.(articleId);
+      setArticleDetail(detail || null);
+    } catch {
+      setDetailError("Could not load article detail.");
+    } finally {
+      setDetailLoading(false);
+    }
+  }
+
+  function openArticleDetail(article: Article) {
+    setActiveTab("articles");
+    setSelectedArticleId(article.id);
+    void loadArticleDetail(article.id);
+  }
+
+  function selectCollectionTab(tab: CollectionTab) {
+    setActiveTab(tab);
+
+    if (tab !== "articles") {
+      setSelectedArticleId("");
+      setArticleDetail(null);
+      setDetailError("");
+    }
+  }
+
+  async function generateArticleOverview() {
+    if (!selectedArticleId) {
+      return;
+    }
+
+    setIndexGenerating(true);
+    setDetailError("");
+
+    try {
+      const detail = await window.knowledgeBrowser?.artifacts?.generateArticleIndex?.(selectedArticleId);
+      setArticleDetail(detail || null);
+      void refreshCollection();
+    } catch {
+      setDetailError("Could not generate article overview.");
+    } finally {
+      setIndexGenerating(false);
+    }
+  }
+
   useEffect(() => {
     void refreshCollection();
   }, []);
 
   useEffect(() => {
-    return window.knowledgeBrowser?.artifacts?.onChanged(() => {
+    return window.knowledgeBrowser?.artifacts?.onChanged((payload) => {
       void refreshCollection();
+
+      if (payload.articleId && payload.articleId === selectedArticleId) {
+        void loadArticleDetail(selectedArticleId);
+      }
     });
-  }, []);
+  }, [selectedArticleId]);
 
   const articles = snapshot?.articles ?? [];
   const excerpts = snapshot?.excerpts ?? [];
@@ -735,25 +1086,31 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
         <header className="collection-header">
           <h1>Collection</h1>
           <div className="collection-tabs" role="tablist" aria-label="Collection sections">
-            <button className={activeTab === "articles" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("articles")}>
+            <button className={activeTab === "articles" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("articles")}>
               Articles
             </button>
-            <button className={activeTab === "excerpts" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("excerpts")}>
+            <button className={activeTab === "excerpts" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("excerpts")}>
               Excerpts
             </button>
-            <button className={activeTab === "words" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("words")}>
+            <button className={activeTab === "words" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("words")}>
               Words
             </button>
-            <button className={activeTab === "aiChats" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => setActiveTab("aiChats")}>
+            <button className={activeTab === "aiChats" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("aiChats")}>
               AI Chats
             </button>
           </div>
         </header>
 
-        <div className="collection-list">
+        <div className="collection-content" data-detail-open={Boolean(selectedArticleId) && activeTab === "articles"}>
+          <div className="collection-list">
           {activeTab === "articles" ? (
             articles.length > 0 ? articles.map((article) => (
-              <button className="artifact-row artifact-row--article artifact-row--button" key={article.id} type="button" onClick={() => onOpenUrl(article.url)}>
+              <button
+                className={selectedArticleId === article.id ? "artifact-row artifact-row--article artifact-row--button artifact-row--selected" : "artifact-row artifact-row--article artifact-row--button"}
+                key={article.id}
+                type="button"
+                onClick={() => openArticleDetail(article)}
+              >
                 <div className="artifact-thumb" data-has-image={article.imageLocalUrl ? "true" : "false"} aria-hidden="true">
                   {article.imageLocalUrl ? (
                     <img
@@ -851,9 +1208,276 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
               <EmptyCollectionState title="No AI chats yet." body="Select text while reading and ask AI." />
             )
           ) : null}
+
+          </div>
+
+          <ArticleDetailPanel
+            detail={articleDetail}
+            loading={detailLoading}
+            generating={indexGenerating}
+            error={detailError}
+            open={Boolean(selectedArticleId) && activeTab === "articles"}
+            onClose={() => {
+              setSelectedArticleId("");
+              setArticleDetail(null);
+              setDetailError("");
+            }}
+            onGenerate={generateArticleOverview}
+            onOpenOriginal={(url) => onOpenUrl(url)}
+          />
         </div>
       </div>
     </section>
+  );
+}
+
+type ArticleDetailPanelProps = {
+  detail: ArticleDetail | null;
+  loading: boolean;
+  generating: boolean;
+  error: string;
+  open: boolean;
+  onClose: () => void;
+  onGenerate: () => void;
+  onOpenOriginal: (url: string) => void;
+};
+
+function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onOpenOriginal }: ArticleDetailPanelProps) {
+  const article = detail?.article;
+  const index = detail?.index;
+  const sourceText = detail?.sourceText;
+  const counts = article?.counts;
+  const isReady = index?.status === "ready";
+  const isPending = generating;
+  const hasStalePendingIndex = !generating && index?.status === "pending";
+  const analysisMarkdown = stripSummarySection(index?.markdown || "") || index?.markdown || "";
+
+  return (
+    <aside className={open ? "article-detail article-detail--open" : "article-detail"} aria-hidden={!open} aria-label="Article detail">
+      <div className="article-detail__inner">
+        <header className="article-detail__header">
+          <div className="article-detail__title-wrap">
+            <div className="artifact-site article-detail__site">
+              <span className="artifact-favicon-frame" data-has-favicon={article?.faviconLocalUrl ? "true" : "false"} aria-hidden="true">
+                {article?.faviconLocalUrl ? (
+                  <img
+                    className="artifact-favicon"
+                    src={article.faviconLocalUrl}
+                    alt=""
+                    onError={(event) => {
+                      event.currentTarget.hidden = true;
+                      event.currentTarget.closest<HTMLElement>(".artifact-favicon-frame")?.setAttribute("data-has-favicon", "false");
+                    }}
+                  />
+                ) : null}
+                <Globe2 className="artifact-favicon-fallback" size={13} strokeWidth={1.9} />
+              </span>
+              <span>{article?.siteName || (article ? getHostLabel(article.url) : "Article")}</span>
+            </div>
+            <h2>{article?.title || "Article"}</h2>
+          </div>
+          <button className="icon-button article-detail__close" type="button" aria-label="Close article detail" title="Close" onClick={onClose}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+
+        {loading ? (
+          <div className="article-detail__empty">Loading article detail...</div>
+        ) : article ? (
+          <>
+            <div className="article-detail__url">{article.url}</div>
+
+            <div className="article-detail__meta-grid">
+              <DetailStat label="Last opened" value={formatTimestamp(article.lastOpenedAt) || "-"} />
+              <DetailStat label="Created" value={formatTimestamp(article.createdAt) || "-"} />
+              <DetailStat label="Excerpts" value={String(counts?.excerpts ?? 0)} />
+              <DetailStat label="Words" value={String(counts?.words ?? 0)} />
+              <DetailStat label="AI chats" value={String(counts?.aiThreads ?? 0)} />
+            </div>
+
+            <div className="article-detail__actions">
+              <button className="article-detail__primary" type="button" onClick={() => onOpenOriginal(article.url)}>
+                <ExternalLink size={15} strokeWidth={1.9} />
+                Open Original
+              </button>
+              {!isReady ? (
+                <button className="article-detail__secondary" type="button" disabled={isPending} onClick={onGenerate}>
+                  <Sparkles size={15} strokeWidth={1.9} />
+                  {isPending ? "Indexing..." : "Generate"}
+                </button>
+              ) : null}
+            </div>
+
+            {sourceText ? (
+              <div className="article-detail__source">
+                Source text: {sourceText.textLength.toLocaleString()} chars
+              </div>
+            ) : null}
+
+            {error ? <div className="article-detail__status article-detail__status--error">{error}</div> : null}
+
+            {isPending ? (
+              <div className="article-detail__status">
+                <strong>Indexing article...</strong>
+                <span>Extracting source text and generating a useful overview.</span>
+              </div>
+            ) : null}
+
+            {hasStalePendingIndex ? (
+              <div className="article-detail__status">
+                <strong>Previous indexing did not finish.</strong>
+                <span>You can generate again.</span>
+              </div>
+            ) : null}
+
+            {!isReady && !isPending ? (
+              <div className="article-detail__empty article-detail__empty--overview">
+                <strong>No article overview yet.</strong>
+                <span>Generate an overview to turn this article into a reusable knowledge object.</span>
+              </div>
+            ) : null}
+
+            {index?.status === "failed" && index.error ? (
+              <div className="article-detail__status article-detail__status--error">
+                <strong>Generation failed.</strong>
+                <span>{index.error.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key in Settings first." : index.error}</span>
+              </div>
+            ) : null}
+
+            {isReady ? (
+              <div className="article-detail__content">
+                <section className="article-detail-section article-detail-section--open">
+                  <h3>Important Entities</h3>
+                  <EntityChips entities={index.entities} />
+                </section>
+
+                <section className="article-detail-section article-detail-section--open">
+                  <h3>Summary</h3>
+                  <p className="article-detail__summary">{renderInlineMarkdown(index.summary || "No summary returned.", "article-summary")}</p>
+                </section>
+
+                <section className="article-detail-section article-detail-section--open">
+                  <h3>Analysis</h3>
+                  <MarkdownView markdown={analysisMarkdown} />
+                </section>
+
+                <CollapsibleDetail title="Questions & Answers">
+                  <MarkdownView markdown={index.qaMarkdown} />
+                </CollapsibleDetail>
+
+                <CollapsibleDetail title={`Saved Excerpts (${detail.artifacts.excerpts.length})`}>
+                  <SavedExcerpts excerpts={detail.artifacts.excerpts} />
+                </CollapsibleDetail>
+
+                <CollapsibleDetail title={`Saved Words (${detail.artifacts.words.length})`}>
+                  <SavedWords words={detail.artifacts.words} />
+                </CollapsibleDetail>
+
+                <CollapsibleDetail title={`AI Chats (${detail.artifacts.aiThreads.length})`}>
+                  <SavedAIChats threads={detail.artifacts.aiThreads} />
+                </CollapsibleDetail>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className="article-detail__empty">Select an article.</div>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function DetailStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="detail-stat">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function EntityChips({ entities }: { entities: ArticleEntity[] }) {
+  if (!entities.length) {
+    return <div className="article-detail__muted">No important entities returned.</div>;
+  }
+
+  const visibleEntities = entities.slice(0, 8);
+  const hiddenCount = Math.max(0, entities.length - visibleEntities.length);
+
+  return (
+    <div className="entity-chips">
+      {visibleEntities.map((entity) => (
+        <span className="entity-chip" key={entity.id || entity.name} title={entity.description || entity.type}>
+          {entity.name}
+        </span>
+      ))}
+      {hiddenCount > 0 ? <span className="entity-chip entity-chip--muted">+{hiddenCount}</span> : null}
+    </div>
+  );
+}
+
+function CollapsibleDetail({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="article-detail-section">
+      <summary>{title}</summary>
+      <div className="article-detail-section__body">
+        {children}
+      </div>
+    </details>
+  );
+}
+
+function SavedExcerpts({ excerpts }: { excerpts: ExcerptItem[] }) {
+  if (!excerpts.length) {
+    return <div className="article-detail__muted">No excerpts saved.</div>;
+  }
+
+  return (
+    <div className="detail-artifact-list">
+      {excerpts.slice(0, 8).map((item) => (
+        <article className="detail-artifact" key={item.id}>
+          <p>{clipText(item.selectedText, 260)}</p>
+          {item.note ? <span>{item.note}</span> : null}
+          <time>{formatTimestamp(item.createdAt)}</time>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function SavedWords({ words }: { words: WordItem[] }) {
+  if (!words.length) {
+    return <div className="article-detail__muted">No words saved.</div>;
+  }
+
+  return (
+    <div className="detail-artifact-list">
+      {words.slice(0, 12).map((item) => (
+        <article className="detail-artifact detail-artifact--word" key={item.id}>
+          <strong>{item.word}{item.phonetic ? ` /${item.phonetic}/` : ""}</strong>
+          <p>{clipText(item.translation || item.definition || item.sourceSentence || "", 220)}</p>
+          <time>{formatTimestamp(item.createdAt)}</time>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function SavedAIChats({ threads }: { threads: AIThread[] }) {
+  if (!threads.length) {
+    return <div className="article-detail__muted">No AI chats saved.</div>;
+  }
+
+  return (
+    <div className="detail-artifact-list">
+      {threads.slice(0, 8).map((thread) => (
+        <article className="detail-artifact" key={thread.id}>
+          <strong>{thread.title || thread.messages.find((message) => message.role === "user")?.content || "Question"}</strong>
+          <p>{clipText(thread.messages.find((message) => message.role === "assistant")?.content || thread.selectedText || "", 260)}</p>
+          <time>{formatTimestamp(thread.updatedAt)}</time>
+        </article>
+      ))}
+    </div>
   );
 }
 
@@ -1266,17 +1890,11 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   const [translationModel, setTranslationModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
   const [translationAutoEnabled, setTranslationAutoEnabled] = useState(translationSettings.enabled);
   const [translationStatus, setTranslationStatus] = useState("");
+  const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
   const translationBusyRef = useRef(false);
 
-  const host = useMemo(() => {
-    try {
-      return new URL(currentUrl).host;
-    } catch {
-      return "Reading";
-    }
-  }, [currentUrl]);
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
   const currentThreads = artifactsSnapshot?.currentArticleArtifacts.aiThreads ?? [];
 
@@ -1294,6 +1912,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   useEffect(() => {
     setCurrentUrl(initialUrl);
     setAddressInput(initialUrl);
+    setArtifactsSnapshot(null);
     setIsLoading(true);
     window.knowledgeBrowser?.browser.open(initialUrl).catch(() => {
       onShowNotice("Could not open this page.");
@@ -1307,6 +1926,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
       if (state.url) {
         setCurrentUrl(state.url);
         setAddressInput(state.url);
+        setArtifactsSnapshot(null);
         onCurrentUrlChange(state.url);
         void refreshArtifacts(state.url);
       }
@@ -1323,7 +1943,14 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
 
   useEffect(() => {
     setActiveThread(null);
+    setCollectState("idle");
   }, [currentUrl]);
+
+  useEffect(() => {
+    if (artifactsSnapshot?.currentArticleIndex?.status === "ready") {
+      setCollectState("collected");
+    }
+  }, [artifactsSnapshot?.currentArticleIndex?.status]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.selection?.onAction((payload) => {
@@ -1435,6 +2062,40 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
     onOpenUrl(normalized);
   }
 
+  async function collectCurrentArticle() {
+    if (collectState === "collecting") {
+      return;
+    }
+
+    setCollectState("collecting");
+    onShowNotice("Collecting and indexing article...");
+
+    try {
+      const detail = await window.knowledgeBrowser?.artifacts?.collectAndIndexCurrent?.({ url: currentUrl });
+
+      if (!detail) {
+        throw new Error("COLLECT_UNAVAILABLE");
+      }
+
+      void refreshArtifacts(currentUrl, detail.article.title);
+
+      if (detail.index?.status === "ready") {
+        setCollectState("collected");
+        onShowNotice("Article collected and indexed.");
+      } else {
+        setCollectState("error");
+        onShowNotice(detail.index?.error?.includes("OPENAI_KEY_MISSING")
+          ? "Article collected. Add an OpenAI key in Settings to finish indexing."
+          : "Article collected, but indexing did not finish.");
+      }
+    } catch {
+      setCollectState("error");
+      onShowNotice("Could not collect this article.");
+    }
+
+    window.setTimeout(() => onShowNotice(""), 2600);
+  }
+
   async function translateVisibleArea(options: { silent?: boolean } = {}) {
     if (translationBusyRef.current) {
       return;
@@ -1516,7 +2177,6 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
         </nav>
 
         <form className="address-form" onSubmit={submitAddress}>
-          <span className="address-form__host">{host}</span>
           <input
             ref={addressInputRef}
             className="address-form__input"
@@ -1527,6 +2187,18 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
         </form>
 
         <div className="browser-toolbar__cluster browser-toolbar__cluster--right">
+          <button
+            className="text-button text-button--collect"
+            type="button"
+            data-state={collectState}
+            disabled={collectState === "collecting" || collectState === "collected"}
+            aria-label={collectState === "collecting" ? "Collecting article" : collectState === "collected" ? "Article collected" : "Collect article"}
+            title={collectState === "collecting" ? "Collecting and indexing" : collectState === "collected" ? "Article already collected" : "Collect and index article"}
+            onClick={collectCurrentArticle}
+          >
+            {collectState === "collecting" ? <Sparkles size={17} strokeWidth={1.9} /> : <Library size={17} strokeWidth={1.9} />}
+            {collectState === "collecting" ? "Collecting" : collectState === "collected" ? "Collected" : "Collect"}
+          </button>
           <button
             className="text-button"
             type="button"

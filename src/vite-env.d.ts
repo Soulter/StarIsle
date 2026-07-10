@@ -108,12 +108,72 @@ declare global {
     updatedAt: number;
   };
 
+  type ArticleEntity = {
+    id: string;
+    name: string;
+    type:
+      | "concept"
+      | "method"
+      | "system"
+      | "paper"
+      | "person"
+      | "organization"
+      | "dataset"
+      | "model"
+      | "tool"
+      | "other";
+    description?: string;
+  };
+
+  type ArticleSourceText = {
+    id: string;
+    articleId: string;
+    url: string;
+    title?: string;
+    siteName?: string;
+    readableText: string;
+    textLength: number;
+    textHash: string;
+    extractionMethod: "readability" | "dom" | "manual" | "unknown";
+    extractionQuality: "high" | "medium" | "low";
+    extractionNote?: string;
+    createdAt: number;
+    updatedAt: number;
+  };
+
+  type ArticleIndex = {
+    id: string;
+    articleId: string;
+    status: "pending" | "ready" | "failed";
+    articleKind: "research" | "general";
+    sourceTextId?: string;
+    entities: ArticleEntity[];
+    summary: string;
+    markdown: string;
+    qaMarkdown: string;
+    error?: string;
+    createdAt: number;
+    updatedAt: number;
+  };
+
+  type ArticleDetail = {
+    article: Article;
+    sourceText: ArticleSourceText | null;
+    index: ArticleIndex | null;
+    artifacts: {
+      words: WordItem[];
+      excerpts: ExcerptItem[];
+      aiThreads: AIThread[];
+    };
+  };
+
   type ArtifactsSnapshot = {
     articles: Article[];
     words: WordItem[];
     excerpts: ExcerptItem[];
     aiThreads: AIThread[];
     currentArticle: Article | null;
+    currentArticleIndex: ArticleIndex | null;
     currentArticleArtifacts: {
       words: WordItem[];
       excerpts: ExcerptItem[];
@@ -198,6 +258,9 @@ declare global {
           imageUrl?: string;
           articleId?: string;
         }) => Promise<ArtifactsSnapshot>;
+        getArticleDetail?: (articleId: string) => Promise<ArticleDetail | null>;
+        generateArticleIndex?: (articleId: string) => Promise<ArticleDetail | null>;
+        collectAndIndexCurrent?: (payload: { url: string }) => Promise<ArticleDetail | null>;
         onChanged: (listener: (payload: { articleId?: string }) => void) => () => void;
       };
     };

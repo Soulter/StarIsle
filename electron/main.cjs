@@ -13,6 +13,7 @@ const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const ARTICLE_IMAGE_PROTOCOL = "kb-image";
 const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
+const MAX_ARTICLE_AI_TEXT_LENGTH = 52000;
 const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
 
 protocol.registerSchemesAsPrivileged([
@@ -302,7 +303,9 @@ function createEmptyArtifactsStore() {
     articles: [],
     words: [],
     excerpts: [],
-    aiThreads: []
+    aiThreads: [],
+    articleSourceTexts: [],
+    articleIndexes: []
   };
 }
 
@@ -320,7 +323,9 @@ async function readArtifactsStore() {
       articles: Array.isArray(parsed.articles) ? parsed.articles : [],
       words: Array.isArray(parsed.words) ? parsed.words : [],
       excerpts: Array.isArray(parsed.excerpts) ? parsed.excerpts : [],
-      aiThreads: Array.isArray(parsed.aiThreads) ? parsed.aiThreads : []
+      aiThreads: Array.isArray(parsed.aiThreads) ? parsed.aiThreads : [],
+      articleSourceTexts: Array.isArray(parsed.articleSourceTexts) ? parsed.articleSourceTexts : [],
+      articleIndexes: Array.isArray(parsed.articleIndexes) ? parsed.articleIndexes : []
     };
   } catch {
     artifactsCache = createEmptyArtifactsStore();
@@ -390,7 +395,8 @@ function toRendererArticle(store, article) {
 function articleHasArtifacts(store, articleId) {
   return store.words.some((item) => item.articleId === articleId) ||
     store.excerpts.some((item) => item.articleId === articleId) ||
-    store.aiThreads.some((item) => item.articleId === articleId);
+    store.aiThreads.some((item) => item.articleId === articleId) ||
+    store.articleIndexes.some((item) => item.articleId === articleId);
 }
 
 function isHttpUrl(value) {
@@ -404,6 +410,10 @@ function isHttpUrl(value) {
 
 function hashText(value) {
   return crypto.createHash("sha1").update(String(value || "")).digest("hex").slice(0, 16);
+}
+
+function hashSourceText(value) {
+  return crypto.createHash("sha256").update(String(value || "")).digest("hex");
 }
 
 function extensionFromImageType(contentType, imageUrl) {
@@ -909,6 +919,7 @@ function createArtifactsSnapshot(store, articleId = "") {
     excerpts: store.excerpts.slice().sort((a, b) => b.createdAt - a.createdAt).map((item) => withArticle(store, item)),
     aiThreads: store.aiThreads.slice().sort((a, b) => b.updatedAt - a.updatedAt).map((item) => withArticle(store, item)),
     currentArticle: toRendererArticle(store, currentArticle),
+    currentArticleIndex: currentArticle ? findArticleIndex(store, currentArticle.id) : null,
     currentArticleArtifacts: currentArticle
       ? {
           words: store.words.filter((item) => item.articleId === currentArticle.id).sort((a, b) => b.createdAt - a.createdAt),
@@ -921,6 +932,374 @@ function createArtifactsSnapshot(store, articleId = "") {
           aiThreads: []
         }
   };
+}
+
+function findArticleSourceText(store, articleId) {
+  return store.articleSourceTexts.find((item) => item.articleId === articleId) || null;
+}
+
+function findArticleIndex(store, articleId) {
+  return store.articleIndexes.find((item) => item.articleId === articleId) || null;
+}
+
+function saveArticleSourceTextRecord(store, article, extracted) {
+  const now = Date.now();
+  const existing = findArticleSourceText(store, article.id);
+  const record = {
+    id: existing?.id || createId("source"),
+    articleId: article.id,
+    url: extracted.url || article.url,
+    title: extracted.title || article.title,
+    siteName: extracted.siteName || article.siteName || getSiteName(article.url),
+    readableText: extracted.readableText,
+    textLength: extracted.textLength,
+    textHash: extracted.textHash || hashSourceText(extracted.readableText),
+    extractionMethod: extracted.extractionMethod || "unknown",
+    extractionQuality: extracted.extractionQuality || "low",
+    extractionNote: extracted.extractionNote || "",
+    createdAt: existing?.createdAt || now,
+    updatedAt: now
+  };
+
+  if (existing) {
+    Object.assign(existing, record);
+    return existing;
+  }
+
+  store.articleSourceTexts.unshift(record);
+  return record;
+}
+
+function saveArticleIndexRecord(store, nextIndex) {
+  const existingIndex = store.articleIndexes.findIndex((item) => item.articleId === nextIndex.articleId);
+
+  if (existingIndex >= 0) {
+    store.articleIndexes[existingIndex] = {
+      ...store.articleIndexes[existingIndex],
+      ...nextIndex,
+      id: store.articleIndexes[existingIndex].id,
+      updatedAt: Date.now()
+    };
+    return store.articleIndexes[existingIndex];
+  }
+
+  store.articleIndexes.unshift(nextIndex);
+  return nextIndex;
+}
+
+function updateArticleIndexRecord(store, articleId, patch) {
+  const existing = findArticleIndex(store, articleId);
+  const now = Date.now();
+  const nextIndex = existing
+    ? {
+        ...existing,
+        ...patch,
+        updatedAt: now
+      }
+    : {
+        id: createId("index"),
+        articleId,
+        status: "pending",
+        articleKind: "general",
+        sourceTextId: "",
+        entities: [],
+        summary: "",
+        markdown: "",
+        qaMarkdown: "",
+        createdAt: now,
+        updatedAt: now,
+        ...patch
+      };
+
+  return saveArticleIndexRecord(store, nextIndex);
+}
+
+function createArticleDetail(store, articleId) {
+  const article = findArticle(store, articleId);
+
+  if (!article) {
+    return null;
+  }
+
+  const sourceText = findArticleSourceText(store, articleId);
+
+  return {
+    article: toRendererArticle(store, article),
+    sourceText: sourceText
+      ? {
+          ...sourceText,
+          readableText: ""
+        }
+      : null,
+    index: findArticleIndex(store, articleId),
+    artifacts: {
+      words: store.words.filter((item) => item.articleId === articleId).sort((a, b) => b.createdAt - a.createdAt),
+      excerpts: store.excerpts.filter((item) => item.articleId === articleId).sort((a, b) => b.createdAt - a.createdAt),
+      aiThreads: store.aiThreads.filter((item) => item.articleId === articleId).sort((a, b) => b.updatedAt - a.updatedAt)
+    }
+  };
+}
+
+function normalizeReadableLine(value) {
+  return String(value || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function uniqueReadableLines(lines) {
+  const result = [];
+  let previous = "";
+
+  for (const line of lines.map(normalizeReadableLine).filter(Boolean)) {
+    if (line === previous) {
+      continue;
+    }
+
+    previous = line;
+    result.push(line);
+  }
+
+  return result;
+}
+
+function decodeHtmlEntities(value) {
+  const namedEntities = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: "\"",
+    apos: "'",
+    nbsp: " "
+  };
+
+  return String(value || "").replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (_match, entity) => {
+    const lower = String(entity).toLowerCase();
+
+    if (lower[0] === "#") {
+      const radix = lower[1] === "x" ? 16 : 10;
+      const codePoint = Number.parseInt(lower.slice(radix === 16 ? 2 : 1), radix);
+      return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : "";
+    }
+
+    return namedEntities[lower] || "";
+  });
+}
+
+function stripHtmlTags(value) {
+  return decodeHtmlEntities(String(value || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim());
+}
+
+function extractTitleFromHtml(html, fallbackTitle = "") {
+  const titleMatch = String(html || "").match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return stripHtmlTags(titleMatch?.[1] || fallbackTitle);
+}
+
+function extractReadableTextFromHtml(html, article) {
+  const withoutNoise = String(html || "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<(nav|header|footer|aside|form|button)\b[\s\S]*?<\/\1>/gi, " ");
+  const articleMatch = withoutNoise.match(/<article\b[\s\S]*?<\/article>/i);
+  const mainMatch = withoutNoise.match(/<main\b[\s\S]*?<\/main>/i);
+  const bodyMatch = withoutNoise.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const scope = articleMatch?.[0] || mainMatch?.[0] || bodyMatch?.[1] || withoutNoise;
+  const lineMatches = scope.match(/<(h[1-6]|p|li|blockquote|pre|figcaption|td|th)\b[^>]*>[\s\S]*?<\/\1>/gi) || [];
+  const lines = lineMatches.map((segment) => {
+    const tag = segment.match(/^<([a-z0-9]+)/i)?.[1]?.toLowerCase() || "";
+    const text = stripHtmlTags(segment);
+
+    if (!text) {
+      return "";
+    }
+
+    if (/^h[1-6]$/.test(tag)) {
+      return `${"#".repeat(Number(tag[1]))} ${text}`;
+    }
+
+    if (tag === "li") {
+      return `- ${text}`;
+    }
+
+    if (tag === "blockquote") {
+      return `> ${text}`;
+    }
+
+    return text;
+  });
+  let readableText = uniqueReadableLines(lines).join("\n\n");
+
+  if (!readableText) {
+    readableText = stripHtmlTags(scope);
+  }
+
+  const title = extractTitleFromHtml(withoutNoise, article.title);
+
+  return buildExtractedReadableText({
+    url: article.url,
+    title,
+    siteName: article.siteName || getSiteName(article.url),
+    readableText,
+    extractionMethod: "dom",
+    extractionNote: articleMatch ? "Extracted from fetched article HTML." : "Extracted from fetched HTML with conservative fallback."
+  });
+}
+
+function buildExtractedReadableText(payload) {
+  const readableText = normalizeReadableLine(payload.readableText);
+  const textLength = readableText.length;
+  const extractionQuality = textLength > 1200 ? "high" : textLength > 420 ? "medium" : "low";
+
+  return {
+    title: payload.title || "",
+    siteName: payload.siteName || "",
+    url: payload.url || "",
+    readableText,
+    textLength,
+    textHash: hashSourceText(readableText),
+    extractionMethod: payload.extractionMethod || "unknown",
+    extractionQuality,
+    extractionNote: payload.extractionNote || ""
+  };
+}
+
+function collectBrowserReadableText() {
+  function normalizeText(text) {
+    return String(text || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function metaContent(selectors) {
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      const content = element?.getAttribute("content");
+
+      if (content) {
+        return normalizeText(content);
+      }
+    }
+
+    return "";
+  }
+
+  function isVisible(element) {
+    const style = window.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+
+    return style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      rect.width > 0 &&
+      rect.height > 0;
+  }
+
+  function rootScore(element) {
+    const textLength = normalizeText(element.innerText || element.textContent || "").length;
+    const noisy = element.querySelectorAll("nav, header, footer, aside, form, button, [role='navigation']").length;
+    const articleBonus = element.tagName.toLowerCase() === "article" ? 1200 : 0;
+    const mainBonus = element.tagName.toLowerCase() === "main" || element.getAttribute("role") === "main" ? 700 : 0;
+
+    return textLength + articleBonus + mainBonus - noisy * 180;
+  }
+
+  const candidates = Array.from(document.querySelectorAll("article, main, [role='main'], body"))
+    .filter((element) => element instanceof HTMLElement)
+    .sort((a, b) => rootScore(b) - rootScore(a));
+  const root = candidates[0] || document.body;
+  const elements = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, figcaption, td, th"))
+    .filter((element) => element instanceof HTMLElement && isVisible(element));
+  const lines = [];
+
+  for (const element of elements) {
+    if (element.closest("nav, header, footer, aside, form, button, [role='navigation'], [aria-hidden='true']")) {
+      continue;
+    }
+
+    const tag = element.tagName.toLowerCase();
+    const text = normalizeText(element.innerText || element.textContent || "");
+
+    if (!text || text.length < 2) {
+      continue;
+    }
+
+    if (/^h[1-6]$/.test(tag)) {
+      lines.push(`${"#".repeat(Number(tag[1]))} ${text}`);
+    } else if (tag === "li") {
+      lines.push(`- ${text}`);
+    } else if (tag === "blockquote") {
+      lines.push(`> ${text}`);
+    } else {
+      lines.push(text);
+    }
+  }
+
+  let readableText = lines
+    .map(normalizeText)
+    .filter(Boolean)
+    .filter((line, index, allLines) => index === 0 || line !== allLines[index - 1])
+    .join("\n\n");
+
+  if (!readableText) {
+    readableText = normalizeText(root.innerText || root.textContent || "");
+  }
+
+  return {
+    url: window.location.href,
+    title: normalizeText(document.title),
+    siteName: metaContent([
+      'meta[property="og:site_name"]',
+      'meta[name="application-name"]'
+    ]),
+    readableText,
+    extractionMethod: "dom",
+    extractionNote: "Extracted from the currently open webview DOM."
+  };
+}
+
+async function fetchArticleHtml(url) {
+  const headers = {
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+  };
+  const response = browserView?.webContents?.session?.fetch
+    ? await browserView.webContents.session.fetch(url, { headers })
+    : await fetch(url, { headers });
+
+  if (!response.ok) {
+    throw new Error(`ARTICLE_FETCH_FAILED:${response.status}`);
+  }
+
+  return response.text();
+}
+
+async function extractArticleReadableText(article) {
+  if (!article?.url) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
+    const extracted = await browserView.webContents.executeJavaScript(
+      `(${collectBrowserReadableText.toString()})()`,
+      true
+    );
+
+    return buildExtractedReadableText({
+      ...extracted,
+      title: extracted.title || article.title,
+      siteName: extracted.siteName || article.siteName || getSiteName(article.url)
+    });
+  }
+
+  const html = await fetchArticleHtml(article.url);
+  return extractReadableTextFromHtml(html, article);
 }
 
 function sanitizeArticlePayload(payload = {}) {
@@ -2255,6 +2634,451 @@ async function translateBlocksWithOpenAI({ blocks, targetLanguage, model }) {
   return JSON.parse(outputText);
 }
 
+async function callOpenAIChat(messages) {
+  const apiKey = await getOpenAIKey();
+
+  if (!apiKey) {
+    throw new Error("OPENAI_KEY_MISSING");
+  }
+
+  const apiBase = await getOpenAIBase();
+  const model = await getOpenAIModel();
+  const response = await fetch(`${apiBase}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      messages
+    })
+  });
+
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`OPENAI_REQUEST_FAILED:${response.status}:${detail.slice(0, 500)}`);
+  }
+
+  const data = await response.json();
+  const outputText = collectChatCompletionText(data).trim();
+
+  if (!outputText) {
+    throw new Error("OPENAI_EMPTY_RESPONSE");
+  }
+
+  return outputText;
+}
+
+function prepareArticleTextForAI(readableText) {
+  const text = String(readableText || "").trim();
+
+  if (text.length <= MAX_ARTICLE_AI_TEXT_LENGTH) {
+    return text;
+  }
+
+  return `${text.slice(0, MAX_ARTICLE_AI_TEXT_LENGTH)}\n\n[正文过长，已截断用于本次生成。]`;
+}
+
+function normalizeEntityType(value) {
+  return [
+    "concept",
+    "method",
+    "system",
+    "paper",
+    "person",
+    "organization",
+    "dataset",
+    "model",
+    "tool",
+    "other"
+  ].includes(value) ? value : "other";
+}
+
+function parseArticleEntities(outputText) {
+  const text = String(outputText || "").trim();
+  const jsonText = text.startsWith("[")
+    ? text
+    : (text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] || text.match(/\[[\s\S]*\]/)?.[0] || "[]");
+
+  let parsed = [];
+
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    parsed = [];
+  }
+
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+
+  const seen = new Set();
+
+  return parsed
+    .map((entity) => ({
+      id: createId("entity"),
+      name: truncatePayloadText(entity?.name, 120),
+      type: normalizeEntityType(entity?.type),
+      description: truncatePayloadText(entity?.description, 360)
+    }))
+    .filter((entity) => {
+      const key = entity.name.toLowerCase();
+
+      if (!entity.name || seen.has(key)) {
+        return false;
+      }
+
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 24);
+}
+
+function inferArticleKind({ title, url, readableText }) {
+  const sample = `${title || ""}\n${url || ""}\n${String(readableText || "").slice(0, 9000)}`.toLowerCase();
+  const researchSignals = [
+    /\barxiv\b/,
+    /\bopenreview\b/,
+    /\bbenchmark\b/,
+    /\bevaluation\b/,
+    /\bablation\b/,
+    /\bexperiment(s|al)?\b/,
+    /\bmethod\b/,
+    /\barchitecture\b/,
+    /\bdataset\b/,
+    /\bpaper\b/,
+    /\bresearch\b/,
+    /\bempirical\b/,
+    /\bwe propose\b/,
+    /\bwe evaluate\b/,
+    /\bresults show\b/
+  ];
+
+  return researchSignals.some((pattern) => pattern.test(sample)) ? "research" : "general";
+}
+
+function extractOneParagraphSummary(markdown) {
+  const text = String(markdown || "").trim();
+  const match = text.match(/##\s*一段话总结\s*\n+([\s\S]*?)(?=\n##\s+|$)/);
+  const summary = normalizeReadableLine((match?.[1] || "").replace(/^[-*]\s+/gm, ""));
+
+  if (summary) {
+    return summary.slice(0, 1200);
+  }
+
+  return normalizeReadableLine(text.split(/\n{2,}/)[0] || "").slice(0, 1200);
+}
+
+async function extractImportantEntitiesWithOpenAI({ article, sourceText }) {
+  const readableText = prepareArticleTextForAI(sourceText.readableText);
+  const output = await callOpenAIChat([
+    {
+      role: "system",
+      content: "你是 StarIsle 的文章 indexing 助手。你只输出 JSON，不输出 Markdown 或解释。"
+    },
+    {
+      role: "user",
+      content: [
+        "请从下面文章中提取最重要的 entities。Entity 可以是重要概念、方法、系统、项目、论文、人物、机构、数据集、模型、工具或技术术语。",
+        "",
+        "要求：",
+        "- 只提取真正重要的 entities。",
+        "- 不要提取普通词。",
+        "- 不要提取泛泛的词，例如 article、system、important、amount。",
+        "- 每个 entity 给出简短 description。",
+        "- 输出 JSON 数组，不要输出 Markdown。",
+        "",
+        "文章标题：",
+        article.title || sourceText.title || "",
+        "",
+        "文章正文：",
+        readableText,
+        "",
+        "输出格式：",
+        "[",
+        "  {",
+        "    \"name\": \"...\",",
+        "    \"type\": \"concept | method | system | paper | person | organization | dataset | model | tool | other\",",
+        "    \"description\": \"...\"",
+        "  }",
+        "]"
+      ].join("\n")
+    }
+  ]);
+
+  return parseArticleEntities(output);
+}
+
+async function generateArticleMarkdownWithOpenAI({ article, sourceText, entities }) {
+  const readableText = prepareArticleTextForAI(sourceText.readableText);
+  const entityText = entities.map((entity) =>
+    `${entity.name} (${entity.type})${entity.description ? `: ${entity.description}` : ""}`
+  ).join("\n");
+
+  return callOpenAIChat([
+    {
+      role: "system",
+      content: "你是 StarIsle 的文章阅读助手。你的任务不是写普通摘要，而是把文章变成用户之后可以回看的知识卡片。直接输出 Markdown。"
+    },
+    {
+      role: "user",
+      content: [
+        "请先判断文章类型：",
+        "- research：研究型文章。包括论文、技术研究博客、方法提出类文章、实验分析类文章、benchmark/evaluation 类文章。注意 research 不一定是 paper。",
+        "- general：一般文章，包括观点文章、新闻、教程、随笔、产品文章、经验分享等。",
+        "",
+        "然后根据文章类型生成 Markdown。",
+        "",
+        "通用要求：",
+        "- 必须先输出“## 一段话总结”。",
+        "- 内容要具体，不要空泛。",
+        "- 不要把目录改写成总结。",
+        "- 不要编造文章没有的信息。",
+        "- 如果文章没有实验，不要硬编实验。",
+        "- 如果信息不足，请明确说明。",
+        "- 数学公式使用标准 LaTeX：行内公式用 $...$，独立公式用 $$...$$，不要用代码块包裹公式。",
+        "- 直接输出 Markdown，不要输出 JSON。",
+        "",
+        "文章标题：",
+        article.title || sourceText.title || "",
+        "",
+        "文章 URL：",
+        article.url || sourceText.url || "",
+        "",
+        "重要 entities：",
+        entityText || "无",
+        "",
+        "文章正文：",
+        readableText,
+        "",
+        "如果是 research 型文章，请使用这个框架：",
+        "",
+        "## 一段话总结",
+        "",
+        "## 研究背景与动机",
+        "",
+        "## 方法详解",
+        "",
+        "需要尽量覆盖：",
+        "- 整体框架",
+        "- 关键设计",
+        "- 关键模块 / 机制",
+        "- 方法为什么可能有效",
+        "",
+        "## 实验与结果",
+        "",
+        "需要尽量覆盖：",
+        "- 数据集 / benchmark / 任务",
+        "- 关键数据",
+        "- 消融实验",
+        "- 关键发现",
+        "",
+        "如果文章没有实验，明确说明。",
+        "",
+        "## 亮点与洞察",
+        "",
+        "## 局限与展望",
+        "",
+        "## 相关工作与启发",
+        "",
+        "如果是 general 型文章，请使用这个框架：",
+        "",
+        "## 一段话总结",
+        "",
+        "## 核心观点",
+        "",
+        "## 重要细节",
+        "",
+        "## 读完能带走什么",
+        "",
+        "## 可能的盲点",
+        "",
+        "## 延伸思考"
+      ].join("\n")
+    }
+  ]);
+}
+
+async function generateArticleQAMarkdownWithOpenAI({ article, sourceText, entities }) {
+  const readableText = prepareArticleTextForAI(sourceText.readableText);
+  const entityText = entities.map((entity) =>
+    `${entity.name} (${entity.type})${entity.description ? `: ${entity.description}` : ""}`
+  ).join("\n");
+
+  return callOpenAIChat([
+    {
+      role: "system",
+      content: "你是 StarIsle 的文章阅读助手。直接输出 Markdown。"
+    },
+    {
+      role: "user",
+      content: [
+        "请基于下面文章生成 3-6 个相关问题与回答，用来帮助用户进一步理解文章。",
+        "",
+        "要求：",
+        "- 问题要具体。",
+        "- 不要问“这篇文章讲了什么？”这种泛泛问题。",
+        "- 回答必须基于原文。",
+        "- 可以包含批判性问题。",
+        "- 可以包含后续阅读或研究启发。",
+        "- 数学公式使用标准 LaTeX：行内公式用 $...$，独立公式用 $$...$$，不要用代码块包裹公式。",
+        "- 直接输出 Markdown。",
+        "",
+        "文章标题：",
+        article.title || sourceText.title || "",
+        "",
+        "文章 URL：",
+        article.url || sourceText.url || "",
+        "",
+        "重要 entities：",
+        entityText || "无",
+        "",
+        "文章正文：",
+        readableText,
+        "",
+        "输出格式：",
+        "",
+        "## 相关问题与回答",
+        "",
+        "### Q1: ...",
+        "",
+        "A: ...",
+        "",
+        "### Q2: ...",
+        "",
+        "A: ..."
+      ].join("\n")
+    }
+  ]);
+}
+
+async function generateArticleIndex(articleId) {
+  let store = await readArtifactsStore();
+  const article = findArticle(store, articleId);
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  let sourceText = null;
+
+  try {
+    const extracted = await extractArticleReadableText(article);
+
+    store = await readArtifactsStore();
+    const currentArticle = findArticle(store, articleId) || article;
+    sourceText = saveArticleSourceTextRecord(store, currentArticle, extracted);
+    updateArticleIndexRecord(store, articleId, {
+      status: "pending",
+      articleKind: inferArticleKind({
+        title: currentArticle.title,
+        url: currentArticle.url,
+        readableText: sourceText.readableText
+      }),
+      sourceTextId: sourceText.id,
+      entities: [],
+      summary: "",
+      markdown: "",
+      qaMarkdown: "",
+      error: ""
+    });
+    await writeArtifactsStore(store);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("artifacts:changed", { articleId });
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "ARTICLE_EXTRACTION_FAILED";
+    updateArticleIndexRecord(store, articleId, {
+      status: "failed",
+      error: message
+    });
+    await writeArtifactsStore(store);
+    return createArticleDetail(store, articleId);
+  }
+
+  try {
+    if (!sourceText.readableText || sourceText.textLength < 80) {
+      throw new Error("ARTICLE_TEXT_TOO_SHORT");
+    }
+
+    const entities = await extractImportantEntitiesWithOpenAI({ article, sourceText });
+    const markdown = await generateArticleMarkdownWithOpenAI({ article, sourceText, entities });
+    const qaMarkdown = await generateArticleQAMarkdownWithOpenAI({ article, sourceText, entities });
+
+    store = await readArtifactsStore();
+    updateArticleIndexRecord(store, articleId, {
+      status: "ready",
+      articleKind: inferArticleKind({
+        title: article.title,
+        url: article.url,
+        readableText: sourceText.readableText
+      }),
+      sourceTextId: sourceText.id,
+      entities,
+      summary: extractOneParagraphSummary(markdown),
+      markdown: markdown.trim(),
+      qaMarkdown: qaMarkdown.trim(),
+      error: ""
+    });
+    await writeArtifactsStore(store);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("artifacts:changed", { articleId });
+    }
+
+    return createArticleDetail(store, articleId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "ARTICLE_INDEX_FAILED";
+
+    store = await readArtifactsStore();
+    updateArticleIndexRecord(store, articleId, {
+      status: "failed",
+      sourceTextId: sourceText?.id || "",
+      error: message
+    });
+    await writeArtifactsStore(store);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("artifacts:changed", { articleId });
+    }
+
+    return createArticleDetail(store, articleId);
+  }
+}
+
+async function collectCurrentArticleAndGenerateIndex(payload = {}) {
+  const articlePayload = sanitizeArticlePayload(payload);
+  const browserUrl = browserView && !browserView.webContents.isDestroyed()
+    ? browserView.webContents.getURL()
+    : "";
+  const url = articlePayload.url || browserUrl;
+
+  if (!isHttpUrl(url)) {
+    throw new Error("ARTICLE_URL_INVALID");
+  }
+
+  const article = await createOrUpdateArticleForArtifact(url, articlePayload);
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { articleId: article.id });
+  }
+
+  const store = await readArtifactsStore();
+  const existingIndex = findArticleIndex(store, article.id);
+
+  if (existingIndex?.status === "ready") {
+    return createArticleDetail(store, article.id);
+  }
+
+  return generateArticleIndex(article.id);
+}
+
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1320,
@@ -2860,6 +3684,19 @@ ipcMain.handle("wordbook:save", async (event, payload = {}) => {
 
 ipcMain.handle("artifacts:snapshot", async (_event, payload = {}) => {
   return getArtifactsSnapshotForPayload(payload);
+});
+
+ipcMain.handle("artifacts:article-detail", async (_event, articleId) => {
+  const store = await readArtifactsStore();
+  return createArticleDetail(store, truncatePayloadText(articleId, 160));
+});
+
+ipcMain.handle("artifacts:generate-article-index", async (_event, articleId) => {
+  return generateArticleIndex(truncatePayloadText(articleId, 160));
+});
+
+ipcMain.handle("artifacts:collect-and-index-current", async (_event, payload = {}) => {
+  return collectCurrentArticleAndGenerateIndex(payload);
 });
 
 app.whenReady().then(() => {
