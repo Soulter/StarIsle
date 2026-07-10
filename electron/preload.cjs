@@ -59,6 +59,8 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     getArticleDetail: (articleId) => ipcRenderer.invoke("artifacts:article-detail", articleId),
     generateArticleIndex: (articleId) => ipcRenderer.invoke("artifacts:generate-article-index", articleId),
     collectAndIndexCurrent: (payload) => ipcRenderer.invoke("artifacts:collect-and-index-current", payload),
+    getCoverCandidates: (articleId) => ipcRenderer.invoke("artifacts:cover-candidates", articleId),
+    setCover: (payload) => ipcRenderer.invoke("artifacts:set-cover", payload),
     onChanged: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
       ipcRenderer.on("artifacts:changed", wrapped);

@@ -3,11 +3,13 @@ import {
   ArrowRight,
   BookOpen,
   Bot,
+  Check,
   Compass,
   ExternalLink,
   Globe2,
   Home,
   ImageOff,
+  Images,
   Library,
   PanelRightClose,
   PanelRightOpen,
@@ -24,7 +26,7 @@ import {
 } from "lucide-react";
 import katex from "katex";
 import { useEffect, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode, RefObject } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 
 import "katex/dist/katex.min.css";
 import { normalizeInputToUrl } from "./lib/url";
@@ -998,6 +1000,14 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [indexGenerating, setIndexGenerating] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [coverContextMenu, setCoverContextMenu] = useState<{ article: Article; x: number; y: number } | null>(null);
+  const [coverDialogArticle, setCoverDialogArticle] = useState<Article | null>(null);
+  const [coverCandidates, setCoverCandidates] = useState<ArticleCoverCandidate[]>([]);
+  const [selectedCoverId, setSelectedCoverId] = useState("");
+  const [coverLoading, setCoverLoading] = useState(false);
+  const [coverSaving, setCoverSaving] = useState(false);
+  const [coverError, setCoverError] = useState("");
+  const coverRequestIdRef = useRef(0);
 
   async function refreshCollection() {
     const nextSnapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot();
@@ -1061,6 +1071,102 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     }
   }
 
+  function showCoverContextMenu(event: ReactMouseEvent<HTMLElement>, article: Article) {
+    event.preventDefault();
+    event.stopPropagation();
+    setCoverContextMenu({
+      article,
+      x: Math.min(event.clientX, window.innerWidth - 176),
+      y: Math.min(event.clientY, window.innerHeight - 58)
+    });
+  }
+
+  async function openCoverDialog(article: Article) {
+    const requestId = coverRequestIdRef.current + 1;
+    coverRequestIdRef.current = requestId;
+    setCoverContextMenu(null);
+    setCoverDialogArticle(article);
+    setCoverCandidates([]);
+    setSelectedCoverId("");
+    setCoverError("");
+    setCoverLoading(true);
+
+    try {
+      const candidates = await window.knowledgeBrowser?.artifacts?.getCoverCandidates?.(article.id);
+
+      if (!candidates) {
+        throw new Error("COVER_PICKER_UNAVAILABLE");
+      }
+
+      if (requestId !== coverRequestIdRef.current) {
+        return;
+      }
+
+      const nextCandidates = candidates;
+      setCoverCandidates(nextCandidates);
+      setSelectedCoverId(nextCandidates.find((candidate) => candidate.url === article.imageUrl)?.id || "");
+    } catch {
+      if (requestId === coverRequestIdRef.current) {
+        setCoverError("Could not load images from this page.");
+      }
+    } finally {
+      if (requestId === coverRequestIdRef.current) {
+        setCoverLoading(false);
+      }
+    }
+  }
+
+  function closeCoverDialog() {
+    if (coverSaving) {
+      return;
+    }
+
+    coverRequestIdRef.current += 1;
+    setCoverDialogArticle(null);
+    setCoverCandidates([]);
+    setSelectedCoverId("");
+    setCoverError("");
+  }
+
+  async function applySelectedCover() {
+    const article = coverDialogArticle;
+    const candidate = coverCandidates.find((item) => item.id === selectedCoverId);
+
+    if (!article || !candidate || coverSaving) {
+      return;
+    }
+
+    setCoverSaving(true);
+    setCoverError("");
+
+    try {
+      const updatedArticle = await window.knowledgeBrowser?.artifacts?.setCover?.({
+        articleId: article.id,
+        imageUrl: candidate.url,
+        fileName: candidate.fileName,
+        mime: candidate.mime
+      });
+
+      if (!updatedArticle) {
+        throw new Error("COVER_UPDATE_UNAVAILABLE");
+      }
+
+      await refreshCollection();
+
+      if (selectedArticleId === article.id) {
+        void loadArticleDetail(article.id);
+      }
+
+      setCoverDialogArticle(null);
+      setCoverCandidates([]);
+      setSelectedCoverId("");
+    } catch {
+      setCoverError("Could not update this cover.");
+    } finally {
+      setCoverSaving(false);
+    }
+  }
+
   useEffect(() => {
     void refreshCollection();
   }, []);
@@ -1074,6 +1180,36 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
       }
     });
   }, [selectedArticleId]);
+
+  useEffect(() => {
+    if (!coverContextMenu) {
+      return;
+    }
+
+    const closeMenu = () => setCoverContextMenu(null);
+    window.addEventListener("pointerdown", closeMenu);
+    window.addEventListener("blur", closeMenu);
+
+    return () => {
+      window.removeEventListener("pointerdown", closeMenu);
+      window.removeEventListener("blur", closeMenu);
+    };
+  }, [coverContextMenu]);
+
+  useEffect(() => {
+    if (!coverDialogArticle) {
+      return;
+    }
+
+    const handleDialogKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeCoverDialog();
+      }
+    };
+
+    window.addEventListener("keydown", handleDialogKeyDown);
+    return () => window.removeEventListener("keydown", handleDialogKeyDown);
+  }, [coverDialogArticle, coverSaving]);
 
   const articles = snapshot?.articles ?? [];
   const excerpts = snapshot?.excerpts ?? [];
@@ -1111,7 +1247,13 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
                 type="button"
                 onClick={() => openArticleDetail(article)}
               >
-                <div className="artifact-thumb" data-has-image={article.imageLocalUrl ? "true" : "false"} aria-hidden="true">
+                <div
+                  className="artifact-thumb"
+                  data-has-image={article.imageLocalUrl ? "true" : "false"}
+                  aria-hidden="true"
+                  title="Right-click to change cover"
+                  onContextMenu={(event) => showCoverContextMenu(event, article)}
+                >
                   {article.imageLocalUrl ? (
                     <img
                       src={article.imageLocalUrl}
@@ -1227,7 +1369,124 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
           />
         </div>
       </div>
+
+      {coverContextMenu ? (
+        <div
+          className="cover-context-menu"
+          role="menu"
+          style={{ left: coverContextMenu.x, top: coverContextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <button type="button" role="menuitem" onClick={() => void openCoverDialog(coverContextMenu.article)}>
+            <Images size={15} strokeWidth={1.9} />
+            Change cover
+          </button>
+        </div>
+      ) : null}
+
+      {coverDialogArticle ? (
+        <ArticleCoverDialog
+          article={coverDialogArticle}
+          candidates={coverCandidates}
+          selectedId={selectedCoverId}
+          loading={coverLoading}
+          saving={coverSaving}
+          error={coverError}
+          onSelect={setSelectedCoverId}
+          onClose={closeCoverDialog}
+          onApply={() => void applySelectedCover()}
+        />
+      ) : null}
     </section>
+  );
+}
+
+type ArticleCoverDialogProps = {
+  article: Article;
+  candidates: ArticleCoverCandidate[];
+  selectedId: string;
+  loading: boolean;
+  saving: boolean;
+  error: string;
+  onSelect: (candidateId: string) => void;
+  onClose: () => void;
+  onApply: () => void;
+};
+
+function ArticleCoverDialog({ article, candidates, selectedId, loading, saving, error, onSelect, onClose, onApply }: ArticleCoverDialogProps) {
+  return (
+    <div
+      className="cover-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) {
+          onClose();
+        }
+      }}
+    >
+      <section className="cover-dialog" role="dialog" aria-modal="true" aria-labelledby="cover-dialog-title">
+        <header className="cover-dialog__header">
+          <div>
+            <h2 id="cover-dialog-title">Choose cover</h2>
+            <p>{article.title || article.url}</p>
+          </div>
+          <button className="icon-button cover-dialog__close" type="button" aria-label="Close" title="Close" disabled={saving} onClick={onClose}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+
+        <div className="cover-dialog__body">
+          {loading ? (
+            <div className="cover-dialog__status">
+              <Images size={20} strokeWidth={1.7} />
+              <strong>Finding images on this page...</strong>
+              <span>Images are being cached locally for preview.</span>
+            </div>
+          ) : error && candidates.length === 0 ? (
+            <div className="cover-dialog__status cover-dialog__status--error">
+              <strong>{error}</strong>
+            </div>
+          ) : candidates.length > 0 ? (
+            <div className="cover-candidate-grid" aria-label="Page images">
+              {candidates.map((candidate) => (
+                <button
+                  className="cover-candidate"
+                  data-selected={candidate.id === selectedId ? "true" : "false"}
+                  key={candidate.id}
+                  type="button"
+                  title={candidate.alt || candidate.url}
+                  aria-label={candidate.alt ? `Use ${candidate.alt} as cover` : "Use this image as cover"}
+                  aria-pressed={candidate.id === selectedId}
+                  onClick={() => onSelect(candidate.id)}
+                >
+                  <img src={candidate.localUrl} alt="" />
+                  <span className="cover-candidate__check" aria-hidden="true">
+                    <Check size={15} strokeWidth={2.3} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="cover-dialog__status">
+              <strong>No usable images found.</strong>
+              <span>This page may block image downloads or contain only embedded data images.</span>
+            </div>
+          )}
+        </div>
+
+        <footer className="cover-dialog__footer">
+          <span className={error && candidates.length > 0 ? "cover-dialog__footer-error" : ""}>
+            {error && candidates.length > 0 ? error : !loading && candidates.length > 0 ? `${candidates.length} images` : ""}
+          </span>
+          <div>
+            <button className="cover-dialog__secondary" type="button" disabled={saving} onClick={onClose}>Cancel</button>
+            <button className="cover-dialog__primary" type="button" disabled={!selectedId || loading || saving} onClick={onApply}>
+              {saving ? "Saving..." : "Use cover"}
+            </button>
+          </div>
+        </footer>
+      </section>
+    </div>
   );
 }
 

@@ -39,6 +39,7 @@ declare global {
     imageLocalUrl?: string;
     imageMime?: string;
     imageCapturedAt?: number;
+    imageIsManual?: boolean;
     createdAt: number;
     lastOpenedAt: number;
     collectionIds: string[];
@@ -167,6 +168,17 @@ declare global {
     };
   };
 
+  type ArticleCoverCandidate = {
+    id: string;
+    url: string;
+    localUrl: string;
+    fileName: string;
+    mime: string;
+    width: number;
+    height: number;
+    alt: string;
+  };
+
   type ArtifactsSnapshot = {
     articles: Article[];
     words: WordItem[];
@@ -261,6 +273,13 @@ declare global {
         getArticleDetail?: (articleId: string) => Promise<ArticleDetail | null>;
         generateArticleIndex?: (articleId: string) => Promise<ArticleDetail | null>;
         collectAndIndexCurrent?: (payload: { url: string }) => Promise<ArticleDetail | null>;
+        getCoverCandidates?: (articleId: string) => Promise<ArticleCoverCandidate[]>;
+        setCover?: (payload: {
+          articleId: string;
+          imageUrl: string;
+          fileName: string;
+          mime: string;
+        }) => Promise<Article>;
         onChanged: (listener: (payload: { articleId?: string }) => void) => () => void;
       };
     };

@@ -183,6 +183,7 @@ Collection surface:
 - Article Detail Markdown renders headings, lists, blockquotes, code blocks, inline bold/italic/code, and KaTeX formulas. Inline math supports `$...$` and `\(...\)`; display math supports `$$...$$` and `\[...\]`.
 - The browser toolbar shows only the full URL in the address field. `Collect` explicitly saves the current article and immediately starts indexing; indexed articles count as collected even without excerpts, words, or AI chats.
 - A successfully indexed current article shows a disabled `Collected` button. Duplicate collect requests return the existing ready index; failed indexes remain retryable.
+- Right-clicking an article cover in Collection opens `Change cover`. The picker gathers page image candidates from the current DOM or fetched HTML, caches usable images locally, and lets the user choose a persistent manual cover. Later metadata refreshes do not overwrite a manual cover.
 - `Generate` extracts readable source text, saves one latest `articleSourceText`, then generates:
   - important entities
   - markdown overview

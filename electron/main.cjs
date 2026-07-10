@@ -14,6 +14,8 @@ const ARTICLE_IMAGE_PROTOCOL = "kb-image";
 const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
 const MAX_ARTICLE_AI_TEXT_LENGTH = 52000;
+const MAX_ARTICLE_COVER_CANDIDATES = 72;
+const ARTICLE_COVER_DOWNLOAD_CONCURRENCY = 12;
 const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
 
 protocol.registerSchemesAsPrivileged([
@@ -467,23 +469,26 @@ async function articleFaviconFileExists(article) {
   return pathExists(path.join(getArticleFaviconsDir(), fileName));
 }
 
-async function fetchImageWithBrowserSession(imageUrl, sourceUrl) {
+async function fetchImageWithBrowserSession(imageUrl, sourceUrl, signal) {
   const headers = {
     Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
   };
+  const options = {
+    headers,
+    referrer: sourceUrl || undefined,
+    signal
+  };
 
   if (browserView?.webContents?.session?.fetch) {
-    return browserView.webContents.session.fetch(imageUrl, {
-      headers,
-      referrer: sourceUrl || undefined
-    });
+    return browserView.webContents.session.fetch(imageUrl, options);
   }
 
   return fetch(imageUrl, {
     headers: {
       ...headers,
       Referer: sourceUrl || ""
-    }
+    },
+    signal
   });
 }
 
@@ -759,6 +764,398 @@ function collectBrowserArticleMetadata() {
   };
 }
 
+function collectBrowserImageCandidates() {
+  const candidates = new Map();
+
+  function resolveUrl(value) {
+    try {
+      const url = new URL(String(value || "").trim(), document.baseURI);
+
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        return url.href;
+      }
+    } catch {
+      return "";
+    }
+
+    return "";
+  }
+
+  function addCandidate(value, metadata = {}) {
+    const url = resolveUrl(value);
+
+    if (!url) {
+      return;
+    }
+
+    const width = Number(metadata.width) || 0;
+    const height = Number(metadata.height) || 0;
+    const score = Number(metadata.score) || 0;
+    const existing = candidates.get(url);
+
+    if (!existing || score > existing.score) {
+      candidates.set(url, {
+        url,
+        width: Math.max(width, existing?.width || 0),
+        height: Math.max(height, existing?.height || 0),
+        alt: String(metadata.alt || existing?.alt || "").trim(),
+        score
+      });
+    }
+  }
+
+  function largestSrcsetUrl(value) {
+    return String(value || "")
+      .split(",")
+      .map((item) => {
+        const parts = item.trim().split(/\s+/);
+        const descriptor = parts[1] || "1x";
+        return {
+          url: parts[0] || "",
+          score: Number.parseFloat(descriptor) || 1
+        };
+      })
+      .sort((a, b) => b.score - a.score)[0]?.url || "";
+  }
+
+  const metaSelectors = [
+    'meta[property="og:image:secure_url"]',
+    'meta[property="og:image"]',
+    'meta[name="og:image"]',
+    'meta[name="twitter:image"]',
+    'meta[property="twitter:image"]',
+    'link[rel="image_src"]'
+  ];
+
+  metaSelectors.forEach((selector, index) => {
+    const element = document.querySelector(selector);
+    addCandidate(element?.getAttribute("content") || element?.getAttribute("href"), {
+      score: 2000000 - index
+    });
+  });
+
+  Array.from(document.querySelectorAll("img")).forEach((image, index) => {
+    if (!(image instanceof HTMLImageElement)) {
+      return;
+    }
+
+    const rect = image.getBoundingClientRect();
+    const width = image.naturalWidth || image.width || rect.width || 0;
+    const height = image.naturalHeight || image.height || rect.height || 0;
+    const readableBonus = image.closest("article, main, [role='main']") ? 1000000 : 0;
+    const score = readableBonus + width * height - index;
+    const metadata = { width, height, alt: image.alt, score };
+
+    addCandidate(image.currentSrc, metadata);
+    addCandidate(image.getAttribute("src"), metadata);
+    addCandidate(largestSrcsetUrl(image.getAttribute("srcset")), metadata);
+
+    for (const attribute of ["data-src", "data-original", "data-lazy-src", "data-url"]) {
+      addCandidate(image.getAttribute(attribute), metadata);
+    }
+
+    addCandidate(largestSrcsetUrl(image.getAttribute("data-srcset")), metadata);
+  });
+
+  Array.from(document.querySelectorAll("picture source, source[srcset]")).forEach((source, index) => {
+    const image = source.parentElement?.querySelector("img");
+    addCandidate(largestSrcsetUrl(source.getAttribute("srcset")), {
+      width: image?.naturalWidth || image?.width || 0,
+      height: image?.naturalHeight || image?.height || 0,
+      alt: image?.alt || "",
+      score: 500000 - index
+    });
+  });
+
+  Array.from(document.querySelectorAll("video[poster]")).forEach((video, index) => {
+    addCandidate(video.getAttribute("poster"), { score: 400000 - index });
+  });
+
+  Array.from(document.querySelectorAll("[style*='background'], [style*='url(']")).forEach((element, index) => {
+    const style = element.getAttribute("style") || "";
+    const urlPattern = /url\((['"]?)(.*?)\1\)/gi;
+    let match;
+
+    while ((match = urlPattern.exec(style)) !== null) {
+      addCandidate(match[2], { score: 100000 - index });
+    }
+  });
+
+  return Array.from(candidates.values())
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 120);
+}
+
+function getHtmlAttribute(tag, name) {
+  const match = String(tag || "").match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  return decodeHtmlEntities(match?.[1] || match?.[2] || match?.[3] || "");
+}
+
+function getLargestSrcsetUrl(value) {
+  return String(value || "")
+    .split(",")
+    .map((item) => {
+      const parts = item.trim().split(/\s+/);
+      return {
+        url: parts[0] || "",
+        score: Number.parseFloat(parts[1] || "1") || 1
+      };
+    })
+    .sort((a, b) => b.score - a.score)[0]?.url || "";
+}
+
+function extractArticleImageCandidatesFromHtml(html, articleUrl) {
+  const candidates = new Map();
+
+  function addCandidate(value, metadata = {}) {
+    try {
+      const url = new URL(decodeHtmlEntities(value), articleUrl);
+
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        return;
+      }
+
+      const score = Number(metadata.score) || 0;
+      const existing = candidates.get(url.href);
+
+      if (!existing || score > existing.score) {
+        candidates.set(url.href, {
+          url: url.href,
+          width: Number(metadata.width) || existing?.width || 0,
+          height: Number(metadata.height) || existing?.height || 0,
+          alt: String(metadata.alt || existing?.alt || "").trim(),
+          score
+        });
+      }
+    } catch {
+      // Ignore malformed candidate URLs.
+    }
+  }
+
+  const metaTags = String(html || "").match(/<(?:meta|link)\b[^>]*>/gi) || [];
+  metaTags.forEach((tag, index) => {
+    const key = `${getHtmlAttribute(tag, "property")} ${getHtmlAttribute(tag, "name")} ${getHtmlAttribute(tag, "rel")}`.toLowerCase();
+
+    if (key.includes("og:image") || key.includes("twitter:image") || key.includes("image_src")) {
+      addCandidate(getHtmlAttribute(tag, "content") || getHtmlAttribute(tag, "href"), {
+        score: 2000000 - index
+      });
+    }
+  });
+
+  const imageTags = String(html || "").match(/<(?:img|source|video)\b[^>]*>/gi) || [];
+  imageTags.forEach((tag, index) => {
+    const width = Number.parseFloat(getHtmlAttribute(tag, "width")) || 0;
+    const height = Number.parseFloat(getHtmlAttribute(tag, "height")) || 0;
+    const metadata = {
+      width,
+      height,
+      alt: getHtmlAttribute(tag, "alt"),
+      score: width * height - index
+    };
+
+    for (const attribute of ["src", "data-src", "data-original", "data-lazy-src", "data-url"]) {
+      addCandidate(getHtmlAttribute(tag, attribute), metadata);
+    }
+
+    addCandidate(getHtmlAttribute(tag, "poster"), metadata);
+    addCandidate(getLargestSrcsetUrl(getHtmlAttribute(tag, "srcset")), metadata);
+    addCandidate(getLargestSrcsetUrl(getHtmlAttribute(tag, "data-srcset")), metadata);
+  });
+
+  return Array.from(candidates.values()).sort((a, b) => b.score - a.score).slice(0, 120);
+}
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+  const results = new Array(items.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await mapper(items[index], index);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+  return results.filter(Boolean);
+}
+
+async function cacheArticleCoverCandidate(article, candidate) {
+  if (!article?.id || !isHttpUrl(candidate?.url)) {
+    return null;
+  }
+
+  const candidateHash = hashText(candidate.url);
+  const existingNames = ["jpg", "png", "webp", "gif", "avif", "svg", "ico"]
+    .map((extension) => `cover-option-${article.id}-${candidateHash}.${extension}`);
+
+  for (const fileName of existingNames) {
+    if (await pathExists(path.join(getArticleImagesDir(), fileName))) {
+      return {
+        id: candidateHash,
+        url: candidate.url,
+        localUrl: `${ARTICLE_IMAGE_PROTOCOL}://article/${encodeURIComponent(fileName)}`,
+        fileName,
+        mime: "",
+        width: Number(candidate.width) || 0,
+        height: Number(candidate.height) || 0,
+        alt: candidate.alt || ""
+      };
+    }
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const response = await fetchImageWithBrowserSession(candidate.url, article.url, controller.signal);
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const contentLength = Number(response.headers.get("content-length"));
+
+    if (Number.isFinite(contentLength) && contentLength > MAX_ARTICLE_IMAGE_BYTES) {
+      return null;
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+
+    if (contentType && !/^image\//i.test(contentType) && !/^application\/octet-stream/i.test(contentType)) {
+      return null;
+    }
+
+    const extension = extensionFromImageType(contentType, candidate.url);
+
+    if (!extension) {
+      return null;
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+
+    if (arrayBuffer.byteLength > MAX_ARTICLE_IMAGE_BYTES) {
+      return null;
+    }
+
+    const fileName = `cover-option-${article.id}-${candidateHash}.${extension}`;
+    const imagePath = path.join(getArticleImagesDir(), fileName);
+    await fs.mkdir(getArticleImagesDir(), { recursive: true });
+    await fs.writeFile(imagePath, Buffer.from(arrayBuffer));
+
+    return {
+      id: candidateHash,
+      url: candidate.url,
+      localUrl: `${ARTICLE_IMAGE_PROTOCOL}://article/${encodeURIComponent(fileName)}`,
+      fileName,
+      mime: contentType.split(";")[0].trim().toLowerCase(),
+      width: Number(candidate.width) || 0,
+      height: Number(candidate.height) || 0,
+      alt: candidate.alt || ""
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getArticleCoverCandidates(articleId) {
+  const store = await readArtifactsStore();
+  const article = findArticle(store, articleId);
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  let rawCandidates = [];
+
+  if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
+    try {
+      rawCandidates = await browserView.webContents.executeJavaScript(
+        `(${collectBrowserImageCandidates.toString()})()`,
+        true
+      );
+    } catch {
+      const html = await fetchArticleHtml(article.url);
+      rawCandidates = extractArticleImageCandidatesFromHtml(html, article.url);
+    }
+  } else {
+    const html = await fetchArticleHtml(article.url);
+    rawCandidates = extractArticleImageCandidatesFromHtml(html, article.url);
+  }
+
+  const orderedCandidates = [];
+  const seen = new Set();
+
+  for (const candidate of [
+    ...(article.imageUrl ? [{ url: article.imageUrl, score: Number.MAX_SAFE_INTEGER }] : []),
+    ...rawCandidates
+  ]) {
+    if (!candidate?.url || seen.has(candidate.url)) {
+      continue;
+    }
+
+    seen.add(candidate.url);
+    orderedCandidates.push(candidate);
+
+    if (orderedCandidates.length >= MAX_ARTICLE_COVER_CANDIDATES) {
+      break;
+    }
+  }
+
+  return mapWithConcurrency(
+    orderedCandidates,
+    ARTICLE_COVER_DOWNLOAD_CONCURRENCY,
+    (candidate) => cacheArticleCoverCandidate(article, candidate)
+  );
+}
+
+async function setArticleCover(payload = {}) {
+  const articleId = truncatePayloadText(payload.articleId, 160);
+  const imageUrl = truncatePayloadText(payload.imageUrl, 2000);
+  const fileName = truncatePayloadText(payload.fileName, 320);
+  const mime = truncatePayloadText(payload.mime, 120);
+
+  if (!articleId || !isHttpUrl(imageUrl) || !fileName || fileName !== path.basename(fileName)) {
+    throw new Error("ARTICLE_COVER_INVALID");
+  }
+
+  if (!fileName.startsWith(`cover-option-${articleId}-`)) {
+    throw new Error("ARTICLE_COVER_INVALID");
+  }
+
+  const imagePath = path.resolve(path.join(getArticleImagesDir(), fileName));
+  const imagesDir = path.resolve(getArticleImagesDir());
+
+  if (!imagePath.startsWith(`${imagesDir}${path.sep}`) || !(await pathExists(imagePath))) {
+    throw new Error("ARTICLE_COVER_FILE_MISSING");
+  }
+
+  const store = await readArtifactsStore();
+  const article = findArticle(store, articleId);
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  article.imageUrl = imageUrl;
+  article.imageFileName = fileName;
+  article.imagePath = imagePath;
+  article.imageMime = mime;
+  article.imageCapturedAt = Date.now();
+  article.imageIsManual = true;
+  await writeArtifactsStore(store);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { articleId });
+  }
+
+  return toRendererArticle(store, article);
+}
+
 async function collectArticleMetadataForBrowser(extraMetadata = {}) {
   if (!browserView || browserView.webContents.isDestroyed()) {
     return extraMetadata;
@@ -794,7 +1191,7 @@ async function ensureArticle(url, metadata = {}) {
   let article = store.articles.find((item) => item.normalizedUrl === normalizedUrl);
 
   if (article) {
-    const nextImageUrl = metadata.imageUrl || article.imageUrl || "";
+    const nextImageUrl = article.imageIsManual ? article.imageUrl || "" : metadata.imageUrl || article.imageUrl || "";
     const nextFavicon = metadata.favicon || article.favicon || "";
 
     article.url = url || article.url;
@@ -807,7 +1204,7 @@ async function ensureArticle(url, metadata = {}) {
       article.faviconCapturedAt = 0;
     }
     article.favicon = nextFavicon;
-    if (metadata.imageUrl && metadata.imageUrl !== article.imageUrl) {
+    if (!article.imageIsManual && metadata.imageUrl && metadata.imageUrl !== article.imageUrl) {
       article.imageFileName = "";
       article.imagePath = "";
       article.imageMime = "";
@@ -832,6 +1229,7 @@ async function ensureArticle(url, metadata = {}) {
       imagePath: "",
       imageMime: "",
       imageCapturedAt: 0,
+      imageIsManual: false,
       createdAt: now,
       lastOpenedAt: now,
       collectionIds: []
@@ -3697,6 +4095,14 @@ ipcMain.handle("artifacts:generate-article-index", async (_event, articleId) => 
 
 ipcMain.handle("artifacts:collect-and-index-current", async (_event, payload = {}) => {
   return collectCurrentArticleAndGenerateIndex(payload);
+});
+
+ipcMain.handle("artifacts:cover-candidates", async (_event, articleId) => {
+  return getArticleCoverCandidates(truncatePayloadText(articleId, 160));
+});
+
+ipcMain.handle("artifacts:set-cover", async (_event, payload = {}) => {
+  return setArticleCover(payload);
 });
 
 app.whenReady().then(() => {
