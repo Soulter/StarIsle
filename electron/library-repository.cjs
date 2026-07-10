@@ -1,0 +1,725 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+
+const ENTITY_TYPES = new Set([
+  "concept",
+  "method",
+  "system",
+  "paper",
+  "person",
+  "organization",
+  "dataset",
+  "model",
+  "tool",
+  "other"
+]);
+
+function createId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function safeId(value, prefix) {
+  const normalized = String(value || "").trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 160);
+  return normalized || createId(prefix);
+}
+
+function normalizeEntityType(value) {
+  return ENTITY_TYPES.has(value) ? value : "other";
+}
+
+function uniqueStrings(values) {
+  const seen = new Set();
+
+  return (Array.isArray(values) ? values : [])
+    .map((value) => String(value || "").trim())
+    .filter((value) => {
+      const key = value.toLocaleLowerCase("en-US");
+
+      if (!value || seen.has(key)) {
+        return false;
+      }
+
+      seen.add(key);
+      return true;
+    });
+}
+
+function parseYamlScalar(value) {
+  const text = String(value || "").trim();
+
+  if (text === "true") return true;
+  if (text === "false") return false;
+  if (text === "null" || text === "~") return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(text)) return Number(text);
+
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    try {
+      return text.startsWith('"') ? JSON.parse(text) : text.slice(1, -1).replace(/''/g, "'");
+    } catch {
+      return text.slice(1, -1);
+    }
+  }
+
+  return text;
+}
+
+function parseFrontmatter(markdown) {
+  const text = String(markdown || "").replace(/^\uFEFF/, "");
+
+  if (!text.startsWith("---\n")) {
+    return { attributes: {}, body: text.trim() };
+  }
+
+  const closingIndex = text.indexOf("\n---", 4);
+
+  if (closingIndex < 0) {
+    return { attributes: {}, body: text.trim() };
+  }
+
+  const attributes = {};
+  const lines = text.slice(4, closingIndex).split("\n");
+  let listKey = "";
+
+  for (const line of lines) {
+    const listMatch = line.match(/^\s+-\s+(.*)$/);
+
+    if (listMatch && listKey) {
+      attributes[listKey].push(parseYamlScalar(listMatch[1]));
+      continue;
+    }
+
+    const fieldMatch = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
+
+    if (!fieldMatch) {
+      listKey = "";
+      continue;
+    }
+
+    const [, key, rawValue] = fieldMatch;
+
+    if (!rawValue) {
+      attributes[key] = [];
+      listKey = key;
+    } else {
+      attributes[key] = parseYamlScalar(rawValue);
+      listKey = "";
+    }
+  }
+
+  return {
+    attributes,
+    body: text.slice(closingIndex + 4).replace(/^\s+/, "").trim()
+  };
+}
+
+function yamlString(value) {
+  return JSON.stringify(String(value || ""));
+}
+
+function serializeEntityMarkdown(entity) {
+  if (entity.redirectTo) {
+    return [
+      "---",
+      `id: ${yamlString(entity.id)}`,
+      "type: redirect",
+      `redirect_to: ${yamlString(entity.redirectTo)}`,
+      "---",
+      ""
+    ].join("\n");
+  }
+
+  const aliases = uniqueStrings(entity.aliases).filter((alias) => alias !== entity.title);
+  const lines = [
+    "---",
+    `id: ${yamlString(entity.id)}`,
+    `type: ${yamlString(normalizeEntityType(entity.type))}`,
+    `title: ${yamlString(entity.title)}`,
+    "aliases:",
+    ...aliases.map((alias) => `  - ${yamlString(alias)}`),
+    `created_at: ${yamlString(entity.createdAt)}`,
+    `updated_at: ${yamlString(entity.updatedAt)}`,
+    `locked: ${entity.locked === true ? "true" : "false"}`,
+    "---",
+    "",
+    String(entity.body || "").trim(),
+    ""
+  ];
+
+  return lines.join("\n");
+}
+
+function firstParagraph(markdown) {
+  return String(markdown || "")
+    .split(/\n\s*\n/)
+    .map((part) => part.replace(/^#{1,6}\s+/, "").trim())
+    .find((part) => part && !part.startsWith("---") && !part.startsWith("```")) || "";
+}
+
+function replaceFirstParagraph(markdown, nextParagraph) {
+  const body = String(markdown || "").trim();
+  const replacement = String(nextParagraph || "").trim();
+
+  if (!body) {
+    return replacement;
+  }
+
+  const parts = body.split(/\n\s*\n/);
+  const paragraphIndex = parts.findIndex((part) => part.trim() && !part.trim().startsWith("#") && !part.trim().startsWith("```"));
+
+  if (paragraphIndex < 0) {
+    return replacement ? `${replacement}\n\n${body}` : body;
+  }
+
+  parts[paragraphIndex] = replacement;
+  return parts.join("\n\n").trim();
+}
+
+async function readText(filePath, fallback = "") {
+  try {
+    return await fs.readFile(filePath, "utf8");
+  } catch {
+    return fallback;
+  }
+}
+
+async function readJson(filePath, fallback) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+async function atomicWriteFile(filePath, content) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(temporaryPath, content);
+  await fs.rename(temporaryPath, filePath);
+}
+
+async function atomicWriteJson(filePath, value) {
+  await atomicWriteFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function hashText(value) {
+  return crypto.createHash("sha256").update(String(value || "")).digest("hex");
+}
+
+function createEmptyStore() {
+  return {
+    version: 2,
+    articles: [],
+    words: [],
+    excerpts: [],
+    aiThreads: [],
+    articleSourceTexts: [],
+    articleIndexes: []
+  };
+}
+
+function normalizeTimestamp(value, fallback = Date.now()) {
+  if (Number.isFinite(value)) {
+    return Number(value);
+  }
+
+  const parsed = Date.parse(String(value || ""));
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function toIsoTimestamp(value, fallback = Date.now()) {
+  return new Date(normalizeTimestamp(value, fallback)).toISOString();
+}
+
+function entityFromMarkdown(fileName, markdown) {
+  const { attributes, body } = parseFrontmatter(markdown);
+  const id = safeId(attributes.id || path.basename(fileName, ".md"), "entity");
+
+  if (attributes.type === "redirect") {
+    return {
+      id,
+      type: "redirect",
+      redirectTo: safeId(attributes.redirect_to, "entity"),
+      title: "",
+      aliases: [],
+      body: "",
+      description: "",
+      locked: false
+    };
+  }
+
+  return {
+    id,
+    type: normalizeEntityType(attributes.type),
+    title: String(attributes.title || id),
+    aliases: uniqueStrings(attributes.aliases),
+    body,
+    description: firstParagraph(body),
+    createdAt: String(attributes.created_at || new Date().toISOString()),
+    updatedAt: String(attributes.updated_at || attributes.created_at || new Date().toISOString()),
+    locked: attributes.locked === true
+  };
+}
+
+function createLibraryRepository(getRootPath) {
+  function getRoot() {
+    return getRootPath();
+  }
+
+  function getArticlesDir() {
+    return path.join(getRoot(), "articles");
+  }
+
+  function getEntitiesDir() {
+    return path.join(getRoot(), "entities");
+  }
+
+  function getMediaDir() {
+    return path.join(getRoot(), "media");
+  }
+
+  function getTrajectoriesDir() {
+    return path.join(getRoot(), "trajectories");
+  }
+
+  function getArticleDir(articleId) {
+    return path.join(getArticlesDir(), safeId(articleId, "article"));
+  }
+
+  function getEntityPath(entityId) {
+    return path.join(getEntitiesDir(), `${safeId(entityId, "entity")}.md`);
+  }
+
+  async function ensureLibrary() {
+    await Promise.all([
+      fs.mkdir(getArticlesDir(), { recursive: true }),
+      fs.mkdir(getEntitiesDir(), { recursive: true }),
+      fs.mkdir(getMediaDir(), { recursive: true }),
+      fs.mkdir(getTrajectoriesDir(), { recursive: true })
+    ]);
+    await Promise.all([
+      fs.writeFile(path.join(getRoot(), "wordbook.json"), "{\n  \"version\": 1,\n  \"entries\": []\n}\n", { flag: "wx" }).catch((error) => {
+        if (error?.code !== "EEXIST") throw error;
+      }),
+      fs.writeFile(path.join(getRoot(), "relations.json"), "{\n  \"version\": 1,\n  \"relations\": []\n}\n", { flag: "wx" }).catch((error) => {
+        if (error?.code !== "EEXIST") throw error;
+      }),
+      fs.writeFile(path.join(getRoot(), "indexing-log.jsonl"), "", { flag: "wx" }).catch((error) => {
+        if (error?.code !== "EEXIST") throw error;
+      })
+    ]);
+  }
+
+  async function readEntities() {
+    await ensureLibrary();
+    let fileNames = [];
+
+    try {
+      fileNames = await fs.readdir(getEntitiesDir());
+    } catch {
+      return new Map();
+    }
+
+    const entities = new Map();
+
+    await Promise.all(fileNames.filter((fileName) => fileName.endsWith(".md")).map(async (fileName) => {
+      const markdown = await readText(path.join(getEntitiesDir(), fileName));
+      const entity = entityFromMarkdown(fileName, markdown);
+      entities.set(entity.id, entity);
+    }));
+
+    return entities;
+  }
+
+  function resolveEntity(entities, entityId) {
+    let entity = entities.get(entityId);
+    const seen = new Set();
+
+    while (entity?.redirectTo && !seen.has(entity.id)) {
+      seen.add(entity.id);
+      entity = entities.get(entity.redirectTo);
+    }
+
+    return entity || null;
+  }
+
+  async function upsertEntity(input) {
+    await ensureLibrary();
+    const entityId = safeId(input.id, "entity");
+    const filePath = getEntityPath(entityId);
+    const existingText = await readText(filePath);
+    const existing = existingText ? entityFromMarkdown(path.basename(filePath), existingText) : null;
+
+    if (existing?.locked) {
+      return existing;
+    }
+
+    const now = new Date().toISOString();
+    const candidate = {
+      id: entityId,
+      type: normalizeEntityType(input.type || existing?.type),
+      title: String(input.title || existing?.title || entityId).trim(),
+      aliases: uniqueStrings([...(existing?.aliases || []), ...(input.aliases || [])]),
+      createdAt: existing?.createdAt || input.createdAt || now,
+      updatedAt: existing?.updatedAt || now,
+      locked: input.locked === true || existing?.locked === true,
+      body: String(Object.prototype.hasOwnProperty.call(input, "body")
+        ? input.body || ""
+        : existing?.body || input.description || "").trim()
+    };
+    const unchanged = existing &&
+      existing.type === candidate.type &&
+      existing.title === candidate.title &&
+      JSON.stringify(existing.aliases) === JSON.stringify(candidate.aliases) &&
+      existing.body === candidate.body &&
+      existing.locked === candidate.locked;
+
+    if (unchanged) {
+      return existing;
+    }
+
+    const entity = {
+      ...candidate,
+      updatedAt: now
+    };
+    const nextText = serializeEntityMarkdown(entity);
+
+    if (nextText !== existingText) {
+      await atomicWriteFile(filePath, nextText);
+    }
+
+    return {
+      ...entity,
+      description: firstParagraph(entity.body)
+    };
+  }
+
+  async function writeEntityRedirect(fromId, toId) {
+    const existingText = await readText(getEntityPath(fromId));
+    const existing = existingText ? entityFromMarkdown(path.basename(getEntityPath(fromId)), existingText) : null;
+
+    if (existing?.locked) {
+      throw new Error("ENTITY_LOCKED");
+    }
+
+    const redirect = {
+      id: safeId(fromId, "entity"),
+      redirectTo: safeId(toId, "entity")
+    };
+    await atomicWriteFile(getEntityPath(redirect.id), serializeEntityMarkdown(redirect));
+    return redirect;
+  }
+
+  async function readStore() {
+    await ensureLibrary();
+    const store = createEmptyStore();
+    const entities = await readEntities();
+    let articleIds = [];
+
+    try {
+      articleIds = await fs.readdir(getArticlesDir());
+    } catch {
+      return store;
+    }
+
+    for (const rawArticleId of articleIds) {
+      const articleId = safeId(rawArticleId, "article");
+      const articleDir = getArticleDir(articleId);
+      const meta = await readJson(path.join(articleDir, "meta.json"), null);
+
+      if (!meta || meta.id !== articleId) {
+        continue;
+      }
+
+      const artifacts = await readJson(path.join(articleDir, "artifacts.json"), {});
+      const sourceText = await readText(path.join(articleDir, "source.txt"));
+      const noteMarkdown = await readText(path.join(articleDir, "note.md"));
+      const createdAt = normalizeTimestamp(meta.createdAt);
+      const updatedAt = normalizeTimestamp(meta.updatedAt, createdAt);
+      const article = {
+        ...meta,
+        id: articleId,
+        createdAt,
+        lastOpenedAt: normalizeTimestamp(meta.lastOpenedAt, updatedAt),
+        collectionIds: Array.isArray(meta.collectionIds) ? meta.collectionIds : []
+      };
+
+      delete article.source;
+      delete article.index;
+      delete article.indexStatus;
+      store.articles.push(article);
+
+      if (sourceText || meta.source) {
+        store.articleSourceTexts.push({
+          id: meta.source?.id || `source_${articleId}`,
+          articleId,
+          url: meta.source?.url || article.url,
+          title: meta.source?.title || article.title,
+          siteName: meta.source?.siteName || article.siteName,
+          readableText: sourceText,
+          textLength: sourceText.length,
+          textHash: meta.source?.textHash || hashText(sourceText),
+          extractionMethod: meta.source?.extractionMethod || "unknown",
+          extractionQuality: meta.source?.extractionQuality || "low",
+          extractionNote: meta.source?.extractionNote || "",
+          createdAt: normalizeTimestamp(meta.source?.createdAt, createdAt),
+          updatedAt: normalizeTimestamp(meta.source?.updatedAt, updatedAt)
+        });
+      }
+
+      const mentions = Array.isArray(artifacts.entityMentions) ? artifacts.entityMentions : [];
+      const indexStatus = ["pending", "ready", "failed"].includes(meta.indexStatus)
+        ? meta.indexStatus
+        : (noteMarkdown.trim() ? "ready" : "pending");
+
+      if (meta.indexStatus || noteMarkdown.trim() || mentions.length > 0) {
+        const indexEntities = mentions.map((mention) => {
+          const canonical = resolveEntity(entities, mention.entityId);
+
+          return {
+            id: canonical?.id || safeId(mention.entityId, "entity"),
+            name: canonical?.title || String(mention.name || mention.entityId || "Entity"),
+            type: canonical?.type || normalizeEntityType(mention.type),
+            description: canonical?.description || String(mention.description || mention.role || ""),
+            entityMarkdown: canonical?.body || "",
+            aliases: canonical?.aliases || [],
+            entityCreatedAt: canonical?.createdAt || "",
+            entityUpdatedAt: canonical?.updatedAt || "",
+            entityLocked: canonical?.locked === true,
+            role: String(mention.role || ""),
+            importance: Number.isFinite(mention.importance) ? mention.importance : 0.5
+          };
+        });
+
+        store.articleIndexes.push({
+          id: meta.index?.id || `index_${articleId}`,
+          articleId,
+          status: indexStatus,
+          articleKind: meta.index?.articleKind || "general",
+          sourceTextId: meta.source?.id || `source_${articleId}`,
+          entities: indexEntities,
+          markdown: noteMarkdown.trim(),
+          error: meta.index?.error || "",
+          createdAt: normalizeTimestamp(meta.index?.createdAt, createdAt),
+          updatedAt: normalizeTimestamp(meta.index?.updatedAt, updatedAt)
+        });
+      }
+
+      store.excerpts.push(...(Array.isArray(artifacts.excerpts) ? artifacts.excerpts : []).map((item) => ({ ...item, articleId })));
+      store.words.push(...(Array.isArray(artifacts.wordOccurrences) ? artifacts.wordOccurrences : []).map((item) => ({ ...item, articleId })));
+      store.aiThreads.push(...(Array.isArray(artifacts.aiThreads) ? artifacts.aiThreads : []).map((item) => ({ ...item, articleId })));
+    }
+
+    return store;
+  }
+
+  async function writeStore(store) {
+    await ensureLibrary();
+    const currentEntities = await readEntities();
+
+    for (const article of store.articles) {
+      const articleId = safeId(article.id, "article");
+      const articleDir = getArticleDir(articleId);
+      const source = store.articleSourceTexts.find((item) => item.articleId === articleId) || null;
+      const index = store.articleIndexes.find((item) => item.articleId === articleId) || null;
+      const excerpts = store.excerpts.filter((item) => item.articleId === articleId);
+      const words = store.words.filter((item) => item.articleId === articleId);
+      const aiThreads = store.aiThreads.filter((item) => item.articleId === articleId);
+      const entityMentions = [];
+
+      for (const entityRecord of Array.isArray(index?.entities) ? index.entities : []) {
+        const entityId = safeId(entityRecord.id, "entity");
+        const current = resolveEntity(currentEntities, entityId);
+        const hasEntityMarkdown = Object.prototype.hasOwnProperty.call(entityRecord, "entityMarkdown");
+        const nextBody = hasEntityMarkdown
+          ? String(entityRecord.entityMarkdown || "")
+          : current && entityRecord.description && entityRecord.description !== current.description
+            ? replaceFirstParagraph(current.body, entityRecord.description)
+            : (current?.body || entityRecord.description);
+        const canonical = await upsertEntity({
+          id: current?.id || entityId,
+          title: entityRecord.name || current?.title,
+          type: entityRecord.type || current?.type,
+          aliases: entityRecord.aliases || current?.aliases,
+          body: nextBody,
+          description: entityRecord.description
+        });
+        currentEntities.set(canonical.id, canonical);
+        entityMentions.push({
+          entityId: canonical.id,
+          role: String(entityRecord.role || entityRecord.description || "").trim(),
+          importance: Number.isFinite(entityRecord.importance) ? entityRecord.importance : 0.5
+        });
+      }
+
+      const sourceMeta = source ? {
+        id: source.id,
+        url: source.url,
+        title: source.title,
+        siteName: source.siteName,
+        textHash: source.textHash || hashText(source.readableText),
+        extractionMethod: source.extractionMethod,
+        extractionQuality: source.extractionQuality,
+        extractionNote: source.extractionNote,
+        createdAt: toIsoTimestamp(source.createdAt),
+        updatedAt: toIsoTimestamp(source.updatedAt)
+      } : null;
+      const meta = {
+        ...article,
+        id: articleId,
+        createdAt: toIsoTimestamp(article.createdAt),
+        updatedAt: toIsoTimestamp(index?.updatedAt || source?.updatedAt || article.lastOpenedAt || article.createdAt),
+        lastOpenedAt: toIsoTimestamp(article.lastOpenedAt || article.createdAt),
+        indexStatus: index?.status || "collected",
+        source: sourceMeta,
+        index: index ? {
+          id: index.id,
+          articleKind: index.articleKind || "general",
+          error: index.error || "",
+          createdAt: toIsoTimestamp(index.createdAt),
+          updatedAt: toIsoTimestamp(index.updatedAt)
+        } : null
+      };
+
+      await fs.mkdir(articleDir, { recursive: true });
+      await Promise.all([
+        atomicWriteJson(path.join(articleDir, "meta.json"), meta),
+        atomicWriteFile(path.join(articleDir, "source.txt"), source?.readableText || ""),
+        atomicWriteFile(path.join(articleDir, "note.md"), index?.markdown ? `${String(index.markdown).trim()}\n` : ""),
+        atomicWriteJson(path.join(articleDir, "artifacts.json"), {
+          entityMentions,
+          excerpts,
+          wordOccurrences: words,
+          aiThreads
+        })
+      ]);
+    }
+
+    const wordEntries = new Map();
+
+    for (const occurrence of store.words) {
+      const key = String(occurrence.word || "").trim().toLocaleLowerCase("en-US");
+
+      if (key && !wordEntries.has(key)) {
+        wordEntries.set(key, {
+          word: occurrence.word,
+          phonetic: occurrence.phonetic || "",
+          translation: occurrence.translation || "",
+          definition: occurrence.definition || ""
+        });
+      }
+    }
+
+    await atomicWriteJson(path.join(getRoot(), "wordbook.json"), {
+      version: 1,
+      entries: Array.from(wordEntries.values())
+    });
+  }
+
+  async function removeArticle(articleId) {
+    await fs.rm(getArticleDir(articleId), { recursive: true, force: true });
+  }
+
+  async function writeArticleNote(articleId, markdown) {
+    const articleDir = getArticleDir(articleId);
+    await fs.mkdir(articleDir, { recursive: true });
+    await atomicWriteFile(path.join(articleDir, "note.md"), markdown ? `${String(markdown).trim()}\n` : "");
+  }
+
+  async function appendIndexingLog(record) {
+    await ensureLibrary();
+    const filePath = path.join(getRoot(), "indexing-log.jsonl");
+    await fs.appendFile(filePath, `${JSON.stringify(record)}\n`, "utf8");
+  }
+
+  async function writeTrajectory(trajectory) {
+    await ensureLibrary();
+    const trajectoryId = safeId(trajectory?.trajectory_id || trajectory?.session_id, "trajectory");
+    const nextTrajectory = {
+      ...trajectory,
+      trajectory_id: trajectoryId
+    };
+    await atomicWriteJson(path.join(getTrajectoriesDir(), `${trajectoryId}.json`), nextTrajectory);
+    return nextTrajectory;
+  }
+
+  async function readTrajectory(trajectoryId) {
+    const safeTrajectoryId = safeId(trajectoryId, "trajectory");
+    return readJson(path.join(getTrajectoriesDir(), `${safeTrajectoryId}.json`), null);
+  }
+
+  async function listTrajectories(limit = 100) {
+    await ensureLibrary();
+    const fileNames = await fs.readdir(getTrajectoriesDir()).catch(() => []);
+    const trajectories = await Promise.all(fileNames
+      .filter((fileName) => fileName.endsWith(".json"))
+      .map((fileName) => readJson(path.join(getTrajectoriesDir(), fileName), null)));
+
+    return trajectories
+      .filter(Boolean)
+      .map((trajectory) => {
+        const steps = Array.isArray(trajectory.steps) ? trajectory.steps : [];
+        const toolCallCount = steps.reduce((total, step) => total + (Array.isArray(step.tool_calls) ? step.tool_calls.length : 0), 0);
+
+        return {
+          id: trajectory.trajectory_id || trajectory.session_id,
+          schemaVersion: trajectory.schema_version || "",
+          articleId: trajectory.extra?.article_id || "",
+          title: trajectory.extra?.article_title || "Untitled article",
+          status: trajectory.extra?.status || "unknown",
+          startedAt: trajectory.extra?.started_at || steps[0]?.timestamp || "",
+          finishedAt: trajectory.extra?.finished_at || "",
+          model: trajectory.agent?.model_name || "",
+          stepCount: steps.length,
+          toolCallCount,
+          promptTokens: trajectory.final_metrics?.total_prompt_tokens || 0,
+          completionTokens: trajectory.final_metrics?.total_completion_tokens || 0
+        };
+      })
+      .sort((left, right) => Date.parse(right.startedAt || "") - Date.parse(left.startedAt || ""))
+      .slice(0, Math.min(500, Math.max(1, Number(limit) || 100)));
+  }
+
+  function resolveLibraryPath(relativePath) {
+    const root = path.resolve(getRoot());
+    const resolved = path.resolve(root, String(relativePath || ""));
+
+    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
+      throw new Error("LIBRARY_PATH_INVALID");
+    }
+
+    return resolved;
+  }
+
+  return {
+    getRoot,
+    getArticlesDir,
+    getEntitiesDir,
+    getMediaDir,
+    getTrajectoriesDir,
+    getArticleDir,
+    ensureLibrary,
+    readEntities,
+    resolveEntity,
+    readStore,
+    writeStore,
+    upsertEntity,
+    writeEntityRedirect,
+    writeArticleNote,
+    removeArticle,
+    appendIndexingLog,
+    writeTrajectory,
+    readTrajectory,
+    listTrajectories,
+    resolveLibraryPath,
+    parseFrontmatter,
+    firstParagraph
+  };
+}
+
+module.exports = {
+  createLibraryRepository,
+  parseFrontmatter,
+  serializeEntityMarkdown,
+  firstParagraph
+};

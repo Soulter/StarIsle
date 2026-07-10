@@ -6,6 +6,11 @@ import {
 } from "@blocknote/core";
 import { BlockNoteView } from "@blocknote/mantine";
 import { createReactBlockSpec, createReactInlineContentSpec, useCreateBlockNote } from "@blocknote/react";
+import { SigmaContainer, useCamera, useRegisterEvents, useSetSettings, useSigma } from "@react-sigma/core";
+import { forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY } from "d3-force";
+import type { Simulation, SimulationLinkDatum, SimulationNodeDatum } from "d3-force";
+import Graph from "graphology";
+import type { Settings as SigmaSettings } from "sigma/settings";
 import {
   AlarmClock,
   ArrowLeft,
@@ -15,11 +20,14 @@ import {
   Check,
   Compass,
   FileText,
+  FolderOpen,
   Globe2,
   Home,
   ImageOff,
   Images,
   Library,
+  Maximize2,
+  Minus,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
@@ -37,18 +45,19 @@ import {
   X
 } from "lucide-react";
 import katex from "katex";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 
 import "@blocknote/core/fonts/inter.css";
 import "@blocknote/mantine/style.css";
+import "@react-sigma/core/lib/style.css";
 import "katex/dist/katex.min.css";
 import { normalizeInputToUrl } from "./lib/url";
 
 type ReadRoute = { name: "home" } | { name: "browser"; url: string };
 type AppRoute = ReadRoute | { name: "collection" } | { name: "explore" } | { name: "settings" };
-type CollectionTab = "articles" | "excerpts" | "words" | "aiChats";
+type CollectionTab = "articles" | "graph" | "excerpts" | "words";
 type PanelTab = "assistant" | "excerpts" | "history";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 type WallpaperSource = "bing-daily" | "local";
@@ -70,7 +79,6 @@ type TargetLanguageOption = {
   label: string;
 };
 
-const wallpaperMode: WallpaperMode = "bing-daily";
 const defaultOpenAIBase = "https://api.openai.com/v1";
 const defaultOpenAIModel = "gpt-5.4-mini";
 const defaultTargetLanguage = "Simplified Chinese";
@@ -631,6 +639,9 @@ function App() {
   const [notice, setNotice] = useState("");
   const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
   const [translationSettings, setTranslationSettings] = useState(getInitialTranslationSettings);
+  const activeWallpaperMode: WallpaperMode = wallpaperSettings.enabled
+    ? wallpaperSettings.source === "local" ? "custom" : "bing-daily"
+    : "plain";
 
   function applyWallpaperSettings(nextSettings: WallpaperSettings) {
     const normalized = normalizeWallpaperSettings(nextSettings);
@@ -705,7 +716,7 @@ function App() {
   }
 
   return (
-    <main className={`app app--${wallpaperMode} app--${route.name}`}>
+    <main className={`app app--${activeWallpaperMode} app--${route.name}`}>
       <AppSidebar
         activeRoute={route.name === "collection" ? "collection" : route.name === "explore" ? "explore" : route.name === "settings" ? "settings" : "read"}
         onGoRead={() => setRoute(lastReadRoute)}
@@ -1058,7 +1069,7 @@ type CollectionPageProps = {
 };
 
 type ArticleIndexEditPatch = {
-  contentNodes?: ArticleContentNode[];
+  markdown?: string;
   entities?: ArticleEntity[];
 };
 
@@ -1082,6 +1093,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const [deleteDialogArticle, setDeleteDialogArticle] = useState<Article | null>(null);
   const [articleDeleting, setArticleDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [entityPanelId, setEntityPanelId] = useState("");
   const coverRequestIdRef = useRef(0);
   const browserPaneRef = useRef<HTMLDivElement>(null);
   const previewWasOpenRef = useRef(false);
@@ -1137,6 +1149,22 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     void loadArticleDetail(article.id);
   }
 
+  function openGraphArticle(articleId: string) {
+    const article = snapshot?.articles.find((item) => item.id === articleId);
+
+    if (article) {
+      openArticleDetail(article);
+    }
+  }
+
+  function openArticleDetailById(articleId: string) {
+    const article = snapshot?.articles.find((item) => item.id === articleId);
+
+    if (article) {
+      openArticleDetail(article);
+    }
+  }
+
   function openArticleSourcePreview(url: string) {
     if (sourcePreviewOpen && sourcePreviewUrl === url) {
       syncCollectionBrowserBounds();
@@ -1154,6 +1182,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
 
   function closeArticleDetail() {
     closeArticleSourcePreview();
+    setEntityPanelId("");
     setSelectedArticleId("");
     setArticleDetail(null);
     setDetailError("");
@@ -1161,6 +1190,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
 
   function selectCollectionTab(tab: CollectionTab) {
     setActiveTab(tab);
+    setEntityPanelId("");
 
     if (tab !== "articles") {
       closeArticleSourcePreview();
@@ -1168,6 +1198,11 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
       setArticleDetail(null);
       setDetailError("");
     }
+  }
+
+  function openEntityPanel(entityId: string) {
+    closeArticleSourcePreview();
+    setEntityPanelId(entityId);
   }
 
   async function generateArticleOverview() {
@@ -1207,6 +1242,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
 
       setArticleDetail((current) => current?.article.id === articleId ? detail : current);
       setDetailError("");
+      void refreshCollection();
     } catch {
       setDetailError("Could not save article changes.");
     }
@@ -1431,6 +1467,10 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
       if (payload.articleId && payload.articleId === selectedArticleId) {
         void loadArticleDetail(selectedArticleId);
       }
+
+      if (payload.entityId && selectedArticleId) {
+        void loadArticleDetail(selectedArticleId);
+      }
     });
   }, [selectedArticleId]);
 
@@ -1479,10 +1519,53 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     return () => window.removeEventListener("keydown", handleDialogKeyDown);
   }, [deleteDialogArticle, articleDeleting]);
 
+  useEffect(() => {
+    if (!entityPanelId) {
+      return;
+    }
+
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setEntityPanelId("");
+    };
+
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [entityPanelId]);
+
   const articles = snapshot?.articles ?? [];
   const excerpts = snapshot?.excerpts ?? [];
   const words = snapshot?.words ?? [];
-  const aiThreads = snapshot?.aiThreads ?? [];
+  const entityPanelGraphNode = entityPanelId
+    ? snapshot?.knowledgeGraph.nodes.find((node) => node.kind === "entity" && node.entityId === entityPanelId) || null
+    : null;
+  const entityPanelFallback = entityPanelId
+    ? articleDetail?.index?.entities.find((entity) => entity.id === entityPanelId) || null
+    : null;
+  const entityPanelEntity = entityPanelGraphNode
+    ? entityPanelModelFromGraphNode(entityPanelGraphNode)
+    : entityPanelFallback
+      ? entityPanelModelFromArticleEntity(entityPanelFallback)
+      : null;
+  const entityPanelConnections = entityPanelGraphNode
+    ? (snapshot?.knowledgeGraph.edges || []).flatMap((edge) => {
+        const connectedId = edge.source === entityPanelGraphNode.id
+          ? edge.target
+          : edge.target === entityPanelGraphNode.id
+            ? edge.source
+            : "";
+        const node = connectedId ? snapshot?.knowledgeGraph.nodes.find((candidate) => candidate.id === connectedId) : null;
+
+        if (!node || node.kind !== "article" || !node.articleId) {
+          return [];
+        }
+
+        return [{
+          id: node.articleId,
+          label: node.label,
+          meta: node.siteName || articles.find((article) => article.id === node.articleId)?.siteName || ""
+        }];
+      })
+    : [];
 
   return (
     <section className="collection-page" aria-label="Collection" data-source-preview={sourcePreviewOpen ? "true" : "false"}>
@@ -1493,14 +1576,14 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
             <button className={activeTab === "articles" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("articles")}>
               Articles
             </button>
+            <button className={activeTab === "graph" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("graph")}>
+              Graph
+            </button>
             <button className={activeTab === "excerpts" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("excerpts")}>
               Excerpts
             </button>
             <button className={activeTab === "words" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("words")}>
               Words
-            </button>
-            <button className={activeTab === "aiChats" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("aiChats")}>
-              AI Chats
             </button>
           </div>
         </header>
@@ -1511,7 +1594,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
           data-source-preview={sourcePreviewOpen ? "true" : "false"}
         >
           <div className="collection-list">
-          <div className="collection-list__content">
+          <div className={activeTab === "graph" ? "collection-list__content collection-list__content--graph" : "collection-list__content"}>
           {activeTab === "articles" ? (
             articles.length > 0 ? articles.map((article) => (
               <button
@@ -1570,6 +1653,14 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
             )
           ) : null}
 
+          {activeTab === "graph" ? (
+            <KnowledgeGraphView
+              data={snapshot?.knowledgeGraph || { nodes: [], edges: [] }}
+              articles={articles}
+              onOpenArticle={openGraphArticle}
+            />
+          ) : null}
+
           {activeTab === "excerpts" ? (
             excerpts.length > 0 ? excerpts.map((item) => (
               <button className="artifact-row artifact-row--excerpt artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
@@ -1608,22 +1699,6 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
             )
           ) : null}
 
-          {activeTab === "aiChats" ? (
-            aiThreads.length > 0 ? aiThreads.map((item) => (
-              <button className="artifact-row artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
-                <div className="artifact-row__main">
-                  <div className="artifact-title">Question: {item.title || item.messages.find((message) => message.role === "user")?.content}</div>
-                  <div className="artifact-quote">Based on: {clipText(item.selectedText || "", 260)}</div>
-                  <div className="artifact-meta">Source: {item.article?.title || item.sourceTitle || item.sourceUrl}</div>
-                </div>
-                <div className="artifact-row__side">
-                  <span>{formatTimestamp(item.updatedAt)}</span>
-                </div>
-              </button>
-            )) : (
-              <EmptyCollectionState title="No AI chats yet." body="Select text while reading and ask AI." />
-            )
-          ) : null}
           </div>
           {sourcePreviewOpen ? (
             <button
@@ -1648,12 +1723,23 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
             onGenerate={generateArticleOverview}
             onUpdateIndex={saveArticleIndexEdits}
             onOpenSourcePreview={openArticleSourcePreview}
+            onOpenArticle={openArticleDetailById}
+            onOpenEntityPanel={openEntityPanel}
           />
           <div
             ref={browserPaneRef}
             className="collection-browser-pane"
             aria-hidden={!sourcePreviewOpen}
           />
+          {entityPanelEntity ? (
+            <EntityDetailPanel
+              className="collection-entity-panel"
+              entity={entityPanelEntity}
+              connections={entityPanelConnections}
+              onClose={() => setEntityPanelId("")}
+              onOpenArticle={openArticleDetailById}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -1812,9 +1898,6 @@ function ArticleDeleteDialog({ article, deleting, error, onClose, onConfirm }: A
     >
       <section className="article-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="article-delete-dialog-title" aria-describedby="article-delete-dialog-description">
         <header>
-          <div className="article-delete-dialog__icon" aria-hidden="true">
-            <Trash2 size={17} strokeWidth={1.9} />
-          </div>
           <div>
             <h2 id="article-delete-dialog-title">Delete article?</h2>
             <p>{article.title || article.url}</p>
@@ -1846,9 +1929,11 @@ type ArticleDetailPanelProps = {
   onGenerate: () => void;
   onUpdateIndex: (patch: ArticleIndexEditPatch) => Promise<void>;
   onOpenSourcePreview: (url: string) => void;
+  onOpenArticle: (articleId: string) => void;
+  onOpenEntityPanel: (entityId: string) => void;
 };
 
-function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview }: ArticleDetailPanelProps) {
+function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview, onOpenArticle, onOpenEntityPanel }: ArticleDetailPanelProps) {
   const article = detail?.article;
   const index = detail?.index;
   const sourceText = detail?.sourceText;
@@ -1938,7 +2023,12 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
               </button>
             </h2>
             {isReady && index ? (
-              <EntityChips entities={index.entities} onChange={(entities) => onUpdateIndex({ entities })} />
+              <EntityChips
+                entities={index.entities}
+                onChange={(entities) => onUpdateIndex({ entities })}
+                onOpenEntityPanel={onOpenEntityPanel}
+                onOpenArticle={onOpenArticle}
+              />
             ) : null}
           </div>
           <button className="icon-button article-detail__close" type="button" aria-label="Close article detail" title="Close" onClick={onClose}>
@@ -2010,14 +2100,24 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
                   <ArticleBlockEditor
                     key={`${article.id}-document`}
                     markdown={normalizeArticleDocumentMarkdown(index.markdown || "")}
-                    nodes={index.contentNodes}
-                    onCommit={(contentNodes) => onUpdateIndex({ contentNodes })}
+                    onCommit={(markdown) => onUpdateIndex({ markdown })}
+                    onOpenArticle={onOpenArticle}
                   />
                 </section>
 
-                <CollapsibleDetail title="Questions & Answers">
-                  <MarkdownView markdown={index.qaMarkdown} />
-                </CollapsibleDetail>
+                {detail.referencedBy.length > 0 ? (
+                  <section className="article-backlinks" aria-labelledby={`article-backlinks-${article.id}`}>
+                    <h3 id={`article-backlinks-${article.id}`}>Referenced by</h3>
+                    <div>
+                      {detail.referencedBy.map((reference) => (
+                        <button key={reference.id} type="button" onClick={() => onOpenArticle(reference.id)}>
+                          <span>{reference.title || reference.url}</span>
+                          <ArrowRight size={14} strokeWidth={1.8} />
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                ) : null}
 
                 <CollapsibleDetail title={`Saved Excerpts (${detail.artifacts.excerpts.length})`}>
                   <SavedExcerpts excerpts={detail.artifacts.excerpts} />
@@ -2110,22 +2210,18 @@ function renderArticleMath(latex: string, displayMode: boolean) {
 }
 
 function normalizeArticleDocumentMarkdown(markdown: string) {
-  return String(markdown || "")
-    .replace(/^##\s*(?:一段话总结|Summary)\s*\n+/i, "")
-    .trim();
+  return String(markdown || "").trim();
 }
 
-function splitTextWithInlineMath(node: Record<string, unknown>) {
+function splitTextWithInlineMath(node: Record<string, unknown>, inlineMath: Map<string, string>) {
   const text = typeof node.text === "string" ? node.text : "";
   const result: Record<string, unknown>[] = [];
-  const pattern = /(^|[^\\])\$([^$\n]+?)\$/g;
+  const pattern = /STARISLEINLINEMATH\d+TOKEN/g;
   let cursor = 0;
   let match: RegExpExecArray | null = null;
 
   while ((match = pattern.exec(text))) {
-    const prefixLength = match[1].length;
-    const mathStart = match.index + prefixLength;
-    const textBefore = text.slice(cursor, mathStart);
+    const textBefore = text.slice(cursor, match.index);
 
     if (textBefore) {
       result.push({ ...node, text: textBefore });
@@ -2133,7 +2229,7 @@ function splitTextWithInlineMath(node: Record<string, unknown>) {
 
     result.push({
       type: "inlineMath",
-      props: { latex: match[2].trim() }
+      props: { latex: inlineMath.get(match[0]) || "" }
     });
     cursor = pattern.lastIndex;
   }
@@ -2149,7 +2245,57 @@ function splitTextWithInlineMath(node: Record<string, unknown>) {
   return result;
 }
 
-function addMathNodesToBlock(block: Record<string, any>, displayMath: Map<string, string>): Record<string, any> {
+function addMathNodesToInlineContent(content: unknown, inlineMath: Map<string, string>): Record<string, any>[] {
+  if (!Array.isArray(content)) {
+    return [];
+  }
+
+  return content.flatMap((item: Record<string, any>) => {
+    if (item?.type === "text") {
+      return splitTextWithInlineMath(item, inlineMath);
+    }
+
+    if (Array.isArray(item?.content)) {
+      return [{
+        ...item,
+        content: addMathNodesToInlineContent(item.content, inlineMath)
+      }];
+    }
+
+    return [item];
+  });
+}
+
+function addMathNodesToTableContent(content: Record<string, any>, inlineMath: Map<string, string>) {
+  if (content?.type !== "tableContent" || !Array.isArray(content.rows)) {
+    return content;
+  }
+
+  return {
+    ...content,
+    rows: content.rows.map((row: Record<string, any>) => ({
+      ...row,
+      cells: Array.isArray(row.cells)
+        ? row.cells.map((cell: Record<string, any>[] | Record<string, any>) => {
+            if (Array.isArray(cell)) {
+              return addMathNodesToInlineContent(cell, inlineMath);
+            }
+
+            return {
+              ...cell,
+              content: addMathNodesToInlineContent(cell?.content, inlineMath)
+            };
+          })
+        : []
+    }))
+  };
+}
+
+function addMathNodesToBlock(
+  block: Record<string, any>,
+  displayMath: Map<string, string>,
+  inlineMath: Map<string, string>
+): Record<string, any> {
   const hasInlineContent = Array.isArray(block.content);
   const content = hasInlineContent ? block.content : [];
   const placeholderText = content.length === 1 && content[0]?.type === "text" ? String(content[0].text || "").trim() : "";
@@ -2166,10 +2312,12 @@ function addMathNodesToBlock(block: Record<string, any>, displayMath: Map<string
   return {
     ...block,
     ...(hasInlineContent ? {
-      content: content.flatMap((item: Record<string, unknown>) => item?.type === "text" ? splitTextWithInlineMath(item) : [item])
+      content: addMathNodesToInlineContent(content, inlineMath)
+    } : block.content?.type === "tableContent" ? {
+      content: addMathNodesToTableContent(block.content, inlineMath)
     } : {}),
     children: Array.isArray(block.children)
-      ? block.children.map((child: Record<string, any>) => addMathNodesToBlock(child, displayMath))
+      ? block.children.map((child: Record<string, any>) => addMathNodesToBlock(child, displayMath, inlineMath))
       : []
   };
 }
@@ -2179,15 +2327,21 @@ function parseArticleMarkdownToBlocks(
   markdown: string
 ) {
   const displayMath = new Map<string, string>();
-  const preparedMarkdown = String(markdown || "").replace(/\$\$([\s\S]+?)\$\$/g, (_match, latex: string) => {
-    const placeholder = `STARISLE_DISPLAY_MATH_${displayMath.size}`;
+  const inlineMath = new Map<string, string>();
+  const withoutDisplayMath = String(markdown || "").replace(/\$\$([\s\S]+?)\$\$/g, (_match, latex: string) => {
+    const placeholder = `STARISLEDISPLAYMATH${displayMath.size}TOKEN`;
     displayMath.set(placeholder, latex.trim());
     return `\n\n${placeholder}\n\n`;
+  });
+  const preparedMarkdown = withoutDisplayMath.replace(/(^|[^\\])\$([^$\n]+?)\$/g, (_match, prefix: string, latex: string) => {
+    const placeholder = `STARISLEINLINEMATH${inlineMath.size}TOKEN`;
+    inlineMath.set(placeholder, latex.trim());
+    return `${prefix}${placeholder}`;
   });
 
   return editor
     .tryParseMarkdownToBlocks(preparedMarkdown)
-    .map((block) => addMathNodesToBlock(block, displayMath));
+    .map((block) => addMathNodesToBlock(block, displayMath, inlineMath));
 }
 
 const InlineMathContent = createReactInlineContentSpec(
@@ -2240,31 +2394,166 @@ const articleEditorSchema = BlockNoteSchema.create({
 
 type ArticleBlockEditorProps = {
   markdown: string;
-  nodes?: ArticleContentNode[];
-  onCommit: (nodes: ArticleContentNode[]) => void | Promise<void>;
+  onCommit: (markdown: string) => void | Promise<void>;
+  onOpenArticle: (articleId: string) => void;
+  editable?: boolean;
 };
 
-function ArticleBlockEditor({ markdown, nodes, onCommit }: ArticleBlockEditorProps) {
+function serializeArticleInlineContent(content: unknown): string {
+  if (!Array.isArray(content)) {
+    return "";
+  }
+
+  return content.map((item: Record<string, any>): string => {
+    if (item?.type === "inlineMath") {
+      return `$${String(item.props?.latex || "").trim()}$`;
+    }
+
+    if (item?.type === "link") {
+      const label: string = serializeArticleInlineContent(item.content);
+      const href = String(item.href || item.props?.href || "").replace(/\)/g, "\\)");
+      return `[${label}](${href})`;
+    }
+
+    if (item?.type !== "text") {
+      return "";
+    }
+
+    let text = String(item.text || "");
+    const styles = item.styles || {};
+
+    if (styles.code) text = `\`${text.replace(/`/g, "\\`")}\``;
+    if (styles.bold) text = `**${text}**`;
+    if (styles.italic) text = `*${text}*`;
+    if (styles.strike) text = `~~${text}~~`;
+    if (styles.underline) text = `<u>${text}</u>`;
+    return text;
+  }).join("");
+}
+
+function indentMarkdown(markdown: string, indentation = "  ") {
+  return markdown.split("\n").map((line) => line ? `${indentation}${line}` : line).join("\n");
+}
+
+function serializeArticleTableCell(cell: Record<string, any>[] | Record<string, any>) {
+  const content = Array.isArray(cell) ? cell : cell?.content;
+  return serializeArticleInlineContent(content)
+    .replace(/\|/g, "\\|")
+    .replace(/\n/g, "<br>");
+}
+
+function serializeArticleTable(content: Record<string, any>) {
+  if (content?.type !== "tableContent" || !Array.isArray(content.rows) || content.rows.length === 0) {
+    return "";
+  }
+
+  const rows = content.rows.map((row: Record<string, any>) => (
+    Array.isArray(row.cells) ? row.cells.map(serializeArticleTableCell) : []
+  ));
+  const columnCount = Math.max(...rows.map((row: string[]) => row.length), 1);
+  const normalizedRows = rows.map((row: string[]) => [
+    ...row,
+    ...Array.from({ length: Math.max(0, columnCount - row.length) }, () => "")
+  ]);
+  const header = normalizedRows[0];
+  const divider = Array.from({ length: columnCount }, () => "---");
+  const body = normalizedRows.slice(1);
+  return [header, divider, ...body]
+    .map((row) => `| ${row.join(" | ")} |`)
+    .join("\n");
+}
+
+function serializeArticleBlock(block: Record<string, any>, depth = 0): string {
+  const content = serializeArticleInlineContent(block.content);
+  const children = Array.isArray(block.children)
+    ? block.children.map((child: Record<string, any>) => serializeArticleBlock(child, depth + 1)).filter(Boolean)
+    : [];
+  let own = "";
+
+  switch (block.type) {
+    case "heading":
+      own = `${"#".repeat(Math.max(1, Math.min(6, Number(block.props?.level) || 1)))} ${content}`;
+      break;
+    case "bulletListItem":
+      own = `- ${content}`;
+      break;
+    case "numberedListItem":
+      own = `${Number(block.props?.start) || 1}. ${content}`;
+      break;
+    case "checkListItem":
+      own = `- [${block.props?.checked ? "x" : " "}] ${content}`;
+      break;
+    case "quote":
+      own = content.split("\n").map((line: string) => `> ${line}`).join("\n");
+      break;
+    case "codeBlock": {
+      const language = String(block.props?.language || "").trim();
+      own = `\`\`\`${language}\n${content}\n\`\`\``;
+      break;
+    }
+    case "divider":
+      own = "---";
+      break;
+    case "mathBlock":
+      own = `$$\n${String(block.props?.latex || "").trim()}\n$$`;
+      break;
+    case "table":
+      own = serializeArticleTable(block.content);
+      break;
+    case "paragraph":
+      own = content;
+      break;
+    default:
+      own = content;
+      break;
+  }
+
+  if (children.length === 0) {
+    return own;
+  }
+
+  const nested = children.map((child) => indentMarkdown(child)).join("\n");
+  return own ? `${own}\n${nested}` : nested;
+}
+
+function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[]) {
+  const listTypes = new Set(["bulletListItem", "numberedListItem", "checkListItem"]);
+  let markdown = "";
+  let previousType = "";
+
+  for (const block of blocks) {
+    const serialized = serializeArticleBlock(block);
+
+    if (!serialized.trim()) {
+      continue;
+    }
+
+    const separator = markdown && listTypes.has(previousType) && listTypes.has(block.type) ? "\n" : (markdown ? "\n\n" : "");
+    markdown += `${separator}${serialized}`;
+    previousType = block.type;
+  }
+
+  return markdown
+    .replace(/\n{4,}/g, "\n\n\n")
+    .trim();
+}
+
+function ArticleBlockEditor({ markdown, onCommit, onOpenArticle, editable = true }: ArticleBlockEditorProps) {
   const editor = useCreateBlockNote({ schema: articleEditorSchema });
   const hydratedRef = useRef(false);
-  const lastSavedNodesRef = useRef("");
+  const lastSavedDocumentRef = useRef("");
   const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     hydratedRef.current = false;
-    const storedNodes = Array.isArray(nodes) && nodes.length > 0 ? nodes : null;
-    const blocks = storedNodes || parseArticleMarkdownToBlocks(editor, markdown);
+    const blocks = parseArticleMarkdownToBlocks(editor, markdown);
 
     if (blocks.length > 0) {
       editor.replaceBlocks(editor.document, blocks as typeof editor.document);
     }
-    lastSavedNodesRef.current = storedNodes ? JSON.stringify(storedNodes) : "";
+    lastSavedDocumentRef.current = JSON.stringify(editor.document);
     const hydrationTimer = window.setTimeout(() => {
       hydratedRef.current = true;
-
-      if (!storedNodes) {
-        commitNow();
-      }
     });
 
     return () => {
@@ -2279,19 +2568,18 @@ function ArticleBlockEditor({ markdown, nodes, onCommit }: ArticleBlockEditorPro
   }, [editor]);
 
   function commitNow() {
-    if (!hydratedRef.current) {
+    if (!editable || !hydratedRef.current) {
       return;
     }
 
-    const contentNodes = JSON.parse(JSON.stringify(editor.document)) as ArticleContentNode[];
-    const serializedNodes = JSON.stringify(contentNodes);
+    const serializedDocument = JSON.stringify(editor.document);
 
-    if (serializedNodes === lastSavedNodesRef.current) {
+    if (serializedDocument === lastSavedDocumentRef.current) {
       return;
     }
 
-    lastSavedNodesRef.current = serializedNodes;
-    void onCommit(contentNodes);
+    lastSavedDocumentRef.current = serializedDocument;
+    void onCommit(serializeArticleBlocksToMarkdown(editor.document as unknown as Record<string, any>[]));
   }
 
   function scheduleSave() {
@@ -2308,62 +2596,101 @@ function ArticleBlockEditor({ markdown, nodes, onCommit }: ArticleBlockEditorPro
     }, 650);
   }
 
+  function handleLinkClick(event: ReactMouseEvent<HTMLDivElement>) {
+    const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a");
+    const href = anchor?.getAttribute("href") || "";
+    const articleMatch = href.match(/^\.\.\/([^/]+)\/note\.md(?:#.*)?$/);
+
+    if (!articleMatch) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    onOpenArticle(articleMatch[1]);
+  }
+
   return (
     <BlockNoteView
       className="notion-markdown-editor"
       editor={editor}
       theme="light"
+      editable={editable}
+      sideMenu={false}
       onChange={scheduleSave}
       onBlur={commitNow}
+      onClickCapture={handleLinkClick}
     />
   );
 }
 
-function EntityChips({ entities, onChange }: { entities: ArticleEntity[]; onChange: (entities: ArticleEntity[]) => void | Promise<void> }) {
-  const [draftEntities, setDraftEntities] = useState(entities);
-  const containerRef = useRef<HTMLDivElement>(null);
+type EntityPanelModel = {
+  id: string;
+  name: string;
+  type: ArticleEntity["type"];
+  description: string;
+  markdown: string;
+  aliases: string[];
+  createdAt: string;
+  updatedAt: string;
+  locked: boolean;
+};
 
-  useEffect(() => {
-    setDraftEntities(entities);
-  }, [entities]);
+type EntityPreviewPosition = {
+  left: number;
+  top?: number;
+  bottom?: number;
+};
 
-  function commitEntities(nextEntities: ArticleEntity[]) {
-    setDraftEntities(nextEntities);
-    void onChange(nextEntities);
-  }
+function entityPanelModelFromArticleEntity(entity: ArticleEntity): EntityPanelModel {
+  return {
+    id: entity.id,
+    name: entity.name,
+    type: entity.type,
+    description: entity.description || "",
+    markdown: entity.entityMarkdown || entity.description || "",
+    aliases: entity.aliases || [],
+    createdAt: entity.entityCreatedAt || "",
+    updatedAt: entity.entityUpdatedAt || "",
+    locked: entity.entityLocked === true
+  };
+}
 
-  function addEntity() {
-    if (draftEntities.length >= 24) {
-      return;
-    }
+function entityPanelModelFromGraphNode(node: KnowledgeGraphNode): EntityPanelModel {
+  return {
+    id: node.entityId || node.id.replace(/^entity:/, ""),
+    name: node.label,
+    type: node.entityType || "other",
+    description: node.description || "",
+    markdown: node.markdown || node.description || "",
+    aliases: node.aliases || [],
+    createdAt: node.entityCreatedAt || "",
+    updatedAt: node.entityUpdatedAt || "",
+    locked: node.entityLocked === true
+  };
+}
 
-    const id = `entity_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const newEntity: ArticleEntity = { id, name: "", type: "other", description: "" };
-    const nextEntities = [...draftEntities, newEntity];
-    setDraftEntities(nextEntities);
-
-    window.setTimeout(() => {
-      containerRef.current?.querySelector<HTMLElement>(`[data-entity-editor="${id}"]`)?.focus();
-    });
-  }
-
-  return (
-    <div ref={containerRef} className="entity-chips">
-      {draftEntities.map((entity) => (
-        <span className="entity-chip" key={entity.id || entity.name} title={entity.description || entity.type}>
-          <span
-            className="entity-chip__name"
-            contentEditable
+function EntityPreviewCard({ entity, position, onExpand, onOpenArticle }: {
+  entity: EntityPanelModel;
+  position: EntityPreviewPosition;
+  onExpand: () => void;
+  onOpenArticle: (articleId: string) => void;
+}) {
+  return createPortal(
+    <section
+      className="entity-preview-card"
+      style={{ left: position.left, top: position.top, bottom: position.bottom }}
+      role="dialog"
+      aria-label={`${entity.name} preview`}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <header className="entity-preview-card__header">
+        <div className="entity-preview-card__heading">
+          <span>{entity.type}</span>
+          <h3
+            contentEditable={!entity.locked}
             suppressContentEditableWarning
-            role="textbox"
-            aria-label="Entity name"
-            data-empty={entity.name.trim() ? "false" : "true"}
-            data-entity-editor={entity.id}
-            data-placeholder="Entity"
             spellCheck={false}
-            onInput={(event) => {
-              event.currentTarget.dataset.empty = event.currentTarget.innerText.trim() ? "false" : "true";
-            }}
             onPaste={(event) => insertPlainText(event, true)}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
@@ -2378,34 +2705,304 @@ function EntityChips({ entities, onChange }: { entities: ArticleEntity[]; onChan
               }
             }}
             onBlur={(event) => {
-              const name = event.currentTarget.innerText.replace(/\s+/g, " ").trim();
-              const nextEntities = name
-                ? draftEntities.map((item) => item.id === entity.id ? { ...item, name } : item)
-                : draftEntities.filter((item) => item.id !== entity.id);
+              const title = event.currentTarget.innerText.replace(/\s+/g, " ").trim();
 
-              if (name !== entity.name || !name) {
-                commitEntities(nextEntities);
+              if (!title) {
+                event.currentTarget.innerText = entity.name;
+                return;
+              }
+
+              if (title !== entity.name) {
+                void window.knowledgeBrowser?.entities.updateTitle(entity.id, title);
               }
             }}
           >
             {entity.name}
-          </span>
-          <button
-            className="entity-chip__remove"
-            type="button"
-            aria-label={`Remove ${entity.name || "entity"}`}
-            title="Remove"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => commitEntities(draftEntities.filter((item) => item.id !== entity.id))}
+          </h3>
+        </div>
+        <button className="entity-preview-card__expand" type="button" aria-label="Open entity in side panel" title="Open in side panel" onClick={onExpand}>
+          <PanelRightOpen size={16} strokeWidth={1.8} />
+        </button>
+      </header>
+      <div className="entity-preview-card__body">
+        <ArticleBlockEditor
+          key={`${entity.id}-preview`}
+          markdown={entity.markdown}
+          onCommit={() => undefined}
+          onOpenArticle={onOpenArticle}
+          editable={false}
+        />
+      </div>
+    </section>,
+    document.body
+  );
+}
+
+function EntityChips({ entities, onChange, onOpenEntityPanel, onOpenArticle }: {
+  entities: ArticleEntity[];
+  onChange: (entities: ArticleEntity[]) => void | Promise<void>;
+  onOpenEntityPanel: (entityId: string) => void;
+  onOpenArticle: (articleId: string) => void;
+}) {
+  const [draftEntities, setDraftEntities] = useState(entities);
+  const [expanded, setExpanded] = useState(false);
+  const [canExpand, setCanExpand] = useState(false);
+  const [collapsedEntityCount, setCollapsedEntityCount] = useState<number | null>(null);
+  const [preview, setPreview] = useState<{ entity: EntityPanelModel; position: EntityPreviewPosition } | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const measuredWidthRef = useRef(0);
+
+  useEffect(() => {
+    setDraftEntities(entities);
+    setExpanded(false);
+    setCollapsedEntityCount(null);
+    setPreview((current) => {
+      if (!current) return null;
+      const nextEntity = entities.find((entity) => entity.id === current.entity.id);
+      return nextEntity ? { ...current, entity: entityPanelModelFromArticleEntity(nextEntity) } : null;
+    });
+  }, [entities]);
+
+  useEffect(() => {
+    if (!preview) {
+      return;
+    }
+
+    const closePreview = () => setPreview(null);
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") closePreview();
+    };
+
+    window.addEventListener("pointerdown", closePreview);
+    window.addEventListener("keydown", closeOnEscape);
+    window.addEventListener("resize", closePreview);
+    return () => {
+      window.removeEventListener("pointerdown", closePreview);
+      window.removeEventListener("keydown", closeOnEscape);
+      window.removeEventListener("resize", closePreview);
+    };
+  }, [preview]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+
+    if (!container) {
+      return;
+    }
+
+    const observer = new ResizeObserver(([entry]) => {
+      const width = entry.contentRect.width;
+
+      if (width > 0 && Math.abs(width - measuredWidthRef.current) > 1) {
+        measuredWidthRef.current = width;
+        setCollapsedEntityCount(null);
+      }
+    });
+
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (collapsedEntityCount !== null) {
+      return;
+    }
+
+    const container = containerRef.current;
+
+    if (!container || container.clientWidth <= 0) {
+      return;
+    }
+
+    const chips = Array.from(container.children).filter((child): child is HTMLElement => child instanceof HTMLElement);
+    const entityWidths = chips.slice(0, draftEntities.length).map((chip) => chip.getBoundingClientRect().width);
+    const addWidth = chips[draftEntities.length]?.getBoundingClientRect().width || 0;
+    const availableWidth = container.clientWidth;
+    const gap = 6;
+
+    const fitsInTwoRows = (widths: number[]) => {
+      let rows = 1;
+      let usedWidth = 0;
+
+      for (const rawWidth of widths) {
+        const width = Math.min(rawWidth, availableWidth);
+
+        if (usedWidth > 0 && usedWidth + gap + width > availableWidth + 0.5) {
+          rows += 1;
+          usedWidth = width;
+        } else {
+          usedWidth += (usedWidth > 0 ? gap : 0) + width;
+        }
+
+        if (rows > 2) {
+          return false;
+        }
+      }
+
+      return true;
+    };
+
+    if (fitsInTwoRows([...entityWidths, addWidth])) {
+      setCanExpand(false);
+      setCollapsedEntityCount(draftEntities.length);
+      setExpanded(false);
+      return;
+    }
+
+    let visibleCount = 0;
+
+    for (let count = 0; count <= entityWidths.length; count += 1) {
+      if (fitsInTwoRows([...entityWidths.slice(0, count), 32])) {
+        visibleCount = count;
+      } else {
+        break;
+      }
+    }
+
+    setCanExpand(true);
+    setCollapsedEntityCount(visibleCount);
+  }, [collapsedEntityCount, draftEntities]);
+
+  function commitEntities(nextEntities: ArticleEntity[]) {
+    setCollapsedEntityCount(null);
+    setDraftEntities(nextEntities);
+    void onChange(nextEntities);
+  }
+
+  function addEntity() {
+    if (draftEntities.length >= 24) {
+      return;
+    }
+
+    const id = `entity_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const newEntity: ArticleEntity = { id, name: "", type: "other", description: "" };
+    const nextEntities = [...draftEntities, newEntity];
+    setCollapsedEntityCount(null);
+    setDraftEntities(nextEntities);
+
+    window.setTimeout(() => {
+      containerRef.current?.querySelector<HTMLElement>(`[data-entity-editor="${id}"]`)?.focus();
+    });
+  }
+
+  function openEntityPreview(entity: ArticleEntity, anchor: HTMLElement) {
+    const rect = anchor.getBoundingClientRect();
+    const cardWidth = 380;
+    const viewportMargin = 12;
+    const left = Math.max(viewportMargin, Math.min(rect.left, window.innerWidth - cardWidth - viewportMargin));
+    const hasRoomBelow = window.innerHeight - rect.bottom >= 280;
+    const position = hasRoomBelow
+      ? { left, top: rect.bottom + 8 }
+      : { left, bottom: window.innerHeight - rect.top + 8 };
+
+    setPreview({ entity: entityPanelModelFromArticleEntity(entity), position });
+  }
+
+  const measuring = collapsedEntityCount === null;
+  const visibleEntities = !measuring && canExpand && !expanded
+    ? draftEntities.slice(0, collapsedEntityCount)
+    : draftEntities;
+  const showAdd = measuring || expanded || !canExpand;
+
+  return (
+    <div className="entity-chips-wrap">
+      <div
+        ref={containerRef}
+        className={expanded ? "entity-chips entity-chips--expanded" : "entity-chips entity-chips--collapsed"}
+        id="article-entity-chips"
+      >
+        {visibleEntities.map((entity) => (
+          <span
+            className="entity-chip"
+            key={entity.id || entity.name}
+            title={entity.description || entity.type}
+            onClick={(event) => {
+              if ((event.target as HTMLElement).closest("button")) return;
+              openEntityPreview(entity, event.currentTarget);
+            }}
           >
-            <X size={12} strokeWidth={2.2} />
+            <span
+              className="entity-chip__name"
+              contentEditable
+              suppressContentEditableWarning
+              role="textbox"
+              aria-label="Entity name"
+              data-empty={entity.name.trim() ? "false" : "true"}
+              data-entity-editor={entity.id}
+              data-placeholder="Entity"
+              spellCheck={false}
+              onInput={(event) => {
+                event.currentTarget.dataset.empty = event.currentTarget.innerText.trim() ? "false" : "true";
+              }}
+              onPaste={(event) => insertPlainText(event, true)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                }
+
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.currentTarget.innerText = entity.name;
+                  event.currentTarget.blur();
+                }
+              }}
+              onBlur={(event) => {
+                const name = event.currentTarget.innerText.replace(/\s+/g, " ").trim();
+                const nextEntities = name
+                  ? draftEntities.map((item) => item.id === entity.id ? { ...item, name } : item)
+                  : draftEntities.filter((item) => item.id !== entity.id);
+
+                if (name !== entity.name || !name) {
+                  commitEntities(nextEntities);
+                }
+              }}
+            >
+              {entity.name}
+            </span>
+            <button
+              className="entity-chip__remove"
+              type="button"
+              aria-label={`Remove ${entity.name || "entity"}`}
+              title="Remove"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => commitEntities(draftEntities.filter((item) => item.id !== entity.id))}
+            >
+              <X size={12} strokeWidth={2.2} />
+            </button>
+          </span>
+        ))}
+        {showAdd ? (
+          <button className="entity-chip entity-chip--add" type="button" disabled={draftEntities.length >= 24} onClick={addEntity}>
+            <Plus size={12} strokeWidth={2.2} />
+            Add
           </button>
-        </span>
-      ))}
-      <button className="entity-chip entity-chip--add" type="button" disabled={draftEntities.length >= 24} onClick={addEntity}>
-        <Plus size={12} strokeWidth={2.2} />
-        Add
-      </button>
+        ) : null}
+        {canExpand && !measuring ? (
+          <button
+            className="entity-chips__toggle"
+            type="button"
+            aria-controls="article-entity-chips"
+            aria-expanded={expanded}
+            aria-label={expanded ? "Collapse entities" : "Show all entities"}
+            title={expanded ? "Collapse" : "Show all"}
+            onClick={() => setExpanded((current) => !current)}
+          >
+            ...
+          </button>
+        ) : null}
+      </div>
+      {preview ? (
+        <EntityPreviewCard
+          entity={preview.entity}
+          position={preview.position}
+          onExpand={() => {
+            onOpenEntityPanel(preview.entity.id);
+            setPreview(null);
+          }}
+          onOpenArticle={onOpenArticle}
+        />
+      ) : null}
     </div>
   );
 }
@@ -2475,6 +3072,603 @@ function SavedAIChats({ threads }: { threads: AIThread[] }) {
   );
 }
 
+type KnowledgeGraphNodeAttributes = {
+  [key: string]: unknown;
+  label: string;
+  x: number;
+  y: number;
+  size: number;
+  color: string;
+  kind: "article" | "entity";
+  articleId?: string;
+  entityType?: ArticleEntity["type"];
+  description?: string;
+  articleIds?: string[];
+  forceLabel?: boolean;
+  zIndex?: number;
+};
+
+type KnowledgeGraphEdgeAttributes = {
+  [key: string]: unknown;
+  color: string;
+  size: number;
+  zIndex?: number;
+};
+
+type GraphFocusRequest = {
+  nodeId: string;
+  nonce: number;
+};
+
+type ForceGraphNode = SimulationNodeDatum & {
+  id: string;
+  kind: "article" | "entity";
+  radius: number;
+};
+
+type ForceGraphLink = SimulationLinkDatum<ForceGraphNode>;
+
+const entityGraphColors: Record<ArticleEntity["type"], string> = {
+  concept: "#55758a",
+  method: "#3f806f",
+  system: "#6f7190",
+  paper: "#a16f43",
+  person: "#9a6268",
+  organization: "#747d89",
+  dataset: "#8b7745",
+  model: "#626f9a",
+  tool: "#4f7b82",
+  other: "#7c8389"
+};
+
+const knowledgeGraphSigmaSettings: Partial<SigmaSettings<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>> = {
+  allowInvalidContainer: true,
+  defaultNodeColor: "#7c8389",
+  defaultEdgeColor: "#d9dcde",
+  hideEdgesOnMove: false,
+  hideLabelsOnMove: false,
+  labelColor: { color: "#303438" },
+  labelDensity: 0.75,
+  labelFont: "Inter, ui-sans-serif, system-ui, sans-serif",
+  labelGridCellSize: 96,
+  labelRenderedSizeThreshold: 6,
+  labelSize: 12,
+  labelWeight: "560",
+  minCameraRatio: 0.12,
+  maxCameraRatio: 4,
+  minEdgeThickness: 0.5,
+  renderEdgeLabels: false,
+  stagePadding: 56,
+  zIndex: true
+};
+
+function getInitialGraphPosition(key: string, index: number) {
+  let seed = 2166136261;
+
+  for (const character of key) {
+    seed ^= character.charCodeAt(0);
+    seed = Math.imul(seed, 16777619);
+  }
+
+  const normalizedSeed = seed >>> 0;
+  const angle = ((normalizedSeed % 10000) / 10000) * Math.PI * 2 + index * 0.37;
+  const radius = 0.8 + (((normalizedSeed >>> 8) % 1000) / 1000) * 2.6;
+
+  return {
+    x: Math.cos(angle) * radius,
+    y: Math.sin(angle) * radius
+  };
+}
+
+function buildKnowledgeGraph(data: KnowledgeGraph) {
+  const graph = new Graph<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>({
+    type: "undirected",
+    allowSelfLoops: false,
+    multi: false
+  });
+  data.nodes.forEach((node, index) => {
+    const position = getInitialGraphPosition(node.id, index);
+    const articleCount = node.articleCount || 1;
+
+    graph.addNode(node.id, {
+      label: node.label,
+      x: position.x,
+      y: position.y,
+      size: node.kind === "article" ? 12.5 : 5.8 + Math.min(4.5, Math.sqrt(articleCount) * 1.6),
+      color: node.kind === "article" ? "#202124" : entityGraphColors[node.entityType || "other"],
+      kind: node.kind,
+      articleId: node.articleId,
+      entityType: node.entityType,
+      description: node.description,
+      articleIds: node.articleIds,
+      forceLabel: true,
+      zIndex: node.kind === "article" ? 2 : 1
+    });
+  });
+
+  data.edges.forEach((edge) => {
+    if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target) || graph.hasEdge(edge.source, edge.target)) {
+      return;
+    }
+
+    graph.addUndirectedEdgeWithKey(edge.id, edge.source, edge.target, {
+      color: "#d9dcde",
+      size: 0.8,
+      zIndex: 0
+    });
+  });
+
+  return graph;
+}
+
+type KnowledgeGraphControllerProps = {
+  selectedNodeId: string;
+  focusRequest: GraphFocusRequest | null;
+  onSelectNode: (nodeId: string) => void;
+  onOpenArticle: (articleId: string) => void;
+};
+
+function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, onOpenArticle }: KnowledgeGraphControllerProps) {
+  const sigma = useSigma<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>();
+  const registerEvents = useRegisterEvents<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>();
+  const setSettings = useSetSettings<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>();
+  const { zoomIn, zoomOut, reset, gotoNode } = useCamera({ duration: 260, factor: 1.35 });
+  const simulationRef = useRef<Simulation<ForceGraphNode, ForceGraphLink> | null>(null);
+  const forceNodesRef = useRef(new Map<string, ForceGraphNode>());
+  const draggedNodeRef = useRef("");
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const didDragRef = useRef(false);
+  const suppressedClickRef = useRef<{ node: string; until: number } | null>(null);
+
+  useEffect(() => {
+    const graph = sigma.getGraph();
+    const forceNodes: ForceGraphNode[] = [];
+    const forceLinks: ForceGraphLink[] = [];
+    const graphExtent = Math.max(4.2, Math.sqrt(Math.max(1, graph.order)) * 1.35);
+
+    sigma.setCustomBBox({
+      x: [-graphExtent, graphExtent],
+      y: [-graphExtent, graphExtent]
+    });
+
+    graph.forEachNode((node, attributes) => {
+      forceNodes.push({
+        id: node,
+        kind: attributes.kind,
+        radius: attributes.kind === "article" ? 0.34 : 0.2,
+        x: attributes.x,
+        y: attributes.y
+      });
+    });
+
+    graph.forEachEdge((_edge, _attributes, source, target) => {
+      forceLinks.push({ source, target });
+    });
+
+    const forceNodesById = new Map(forceNodes.map((node) => [node.id, node]));
+    const simulation = forceSimulation<ForceGraphNode, ForceGraphLink>(forceNodes)
+      .alpha(0.55)
+      .alphaMin(0.003)
+      .alphaDecay(0.035)
+      .velocityDecay(0.58)
+      .force("link", forceLink<ForceGraphNode, ForceGraphLink>(forceLinks).id((node) => node.id).distance(0.65).strength(0.52))
+      .force("charge", forceManyBody<ForceGraphNode>().strength((node) => node.kind === "article" ? -1 : -0.55).distanceMax(5).theta(0.92))
+      .force("collision", forceCollide<ForceGraphNode>().radius((node) => node.radius).strength(0.72).iterations(1))
+      .force("x", forceX<ForceGraphNode>(0).strength(0.08))
+      .force("y", forceY<ForceGraphNode>(0).strength(0.08))
+      .on("tick", () => {
+        graph.updateEachNodeAttributes((node, attributes) => {
+          const forceNode = forceNodesById.get(node);
+
+          if (!forceNode || !Number.isFinite(forceNode.x) || !Number.isFinite(forceNode.y)) {
+            return attributes;
+          }
+
+          return {
+            ...attributes,
+            x: forceNode.x as number,
+            y: forceNode.y as number
+          };
+        }, { attributes: ["x", "y"] });
+      });
+
+    forceNodesRef.current = forceNodesById;
+    simulationRef.current = simulation;
+
+    return () => {
+      simulation.stop();
+      simulationRef.current = null;
+      forceNodesRef.current = new Map();
+      draggedNodeRef.current = "";
+      dragStartRef.current = null;
+      didDragRef.current = false;
+      suppressedClickRef.current = null;
+      sigma.setSetting("enableCameraPanning", true);
+      sigma.setCustomBBox(null);
+    };
+  }, [sigma]);
+
+  useEffect(() => {
+    function releaseDraggedNode() {
+      if (!draggedNodeRef.current) {
+        return;
+      }
+
+      const forceNode = forceNodesRef.current.get(draggedNodeRef.current);
+      const simulation = simulationRef.current;
+
+      if (didDragRef.current) {
+        suppressedClickRef.current = {
+          node: draggedNodeRef.current,
+          until: performance.now() + 350
+        };
+      }
+
+      if (forceNode) {
+        forceNode.fx = null;
+        forceNode.fy = null;
+      }
+
+      draggedNodeRef.current = "";
+      dragStartRef.current = null;
+      didDragRef.current = false;
+      sigma.setSetting("enableCameraPanning", true);
+
+      if (simulation) {
+        simulation.alphaTarget(0);
+        simulation.restart();
+      }
+    }
+
+    registerEvents({
+      clickNode: ({ node }) => {
+        const suppressedClick = suppressedClickRef.current;
+
+        if (suppressedClick?.node === node && performance.now() < suppressedClick.until) {
+          return;
+        }
+
+        onSelectNode(node);
+      },
+      clickStage: () => onSelectNode(""),
+      downNode: ({ node, event }) => {
+        const forceNode = forceNodesRef.current.get(node);
+        const position = sigma.viewportToGraph(event);
+
+        draggedNodeRef.current = node;
+        dragStartRef.current = { x: event.x, y: event.y };
+        didDragRef.current = false;
+        sigma.setSetting("enableCameraPanning", false);
+
+        if (forceNode) {
+          forceNode.fx = position.x;
+          forceNode.fy = position.y;
+          forceNode.x = position.x;
+          forceNode.y = position.y;
+        }
+
+        const simulation = simulationRef.current;
+
+        if (simulation) {
+          simulation.alpha(Math.max(simulation.alpha(), 0.04)).alphaTarget(0.055).restart();
+        }
+        event.preventSigmaDefault();
+      },
+      moveBody: ({ event }) => {
+        const node = draggedNodeRef.current;
+
+        if (!node) {
+          return;
+        }
+
+        const position = sigma.viewportToGraph(event);
+        const forceNode = forceNodesRef.current.get(node);
+        const dragStart = dragStartRef.current;
+
+        if (dragStart && Math.hypot(event.x - dragStart.x, event.y - dragStart.y) > 4) {
+          didDragRef.current = true;
+        }
+
+        if (forceNode) {
+          forceNode.fx = position.x;
+          forceNode.fy = position.y;
+          forceNode.x = position.x;
+          forceNode.y = position.y;
+        }
+
+        event.preventSigmaDefault();
+      },
+      upNode: releaseDraggedNode,
+      upStage: releaseDraggedNode,
+      doubleClickNode: ({ node, event }) => {
+        event.preventSigmaDefault();
+        const articleId = sigma.getGraph().getNodeAttribute(node, "articleId");
+
+        if (typeof articleId === "string" && articleId) {
+          onOpenArticle(articleId);
+        }
+      }
+    });
+
+    window.addEventListener("pointerup", releaseDraggedNode);
+    return () => window.removeEventListener("pointerup", releaseDraggedNode);
+  }, [onOpenArticle, onSelectNode, registerEvents, sigma]);
+
+  useEffect(() => {
+    if (focusRequest?.nodeId && sigma.getGraph().hasNode(focusRequest.nodeId)) {
+      gotoNode(focusRequest.nodeId, { duration: 280 });
+    }
+  }, [focusRequest, gotoNode, sigma]);
+
+  useEffect(() => {
+    const graph = sigma.getGraph();
+
+    if (!selectedNodeId || !graph.hasNode(selectedNodeId)) {
+      setSettings({ nodeReducer: null, edgeReducer: null });
+      return;
+    }
+
+    const neighbors = new Set(graph.neighbors(selectedNodeId));
+
+    setSettings({
+      nodeReducer: (node, attributes) => {
+        if (node === selectedNodeId) {
+          return {
+            ...attributes,
+            forceLabel: true,
+            highlighted: true,
+            size: attributes.size * 1.14,
+            zIndex: 4
+          };
+        }
+
+        if (neighbors.has(node)) {
+          return { ...attributes, forceLabel: true, zIndex: 3 };
+        }
+
+        return { ...attributes, color: "#dfe2e3", label: "", zIndex: 0 };
+      },
+      edgeReducer: (edge, attributes) => {
+        const [source, target] = graph.extremities(edge);
+        const connected = source === selectedNodeId || target === selectedNodeId;
+
+        return connected
+          ? { ...attributes, color: "#9ba5ad", size: 1.25, zIndex: 2 }
+          : { ...attributes, color: "#eceeef", size: 0.45, zIndex: 0 };
+      }
+    });
+  }, [selectedNodeId, setSettings, sigma]);
+
+  return (
+    <div className="knowledge-graph__camera-controls" aria-label="Graph view controls">
+      <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => zoomOut()}>
+        <Minus size={16} strokeWidth={1.9} />
+      </button>
+      <button type="button" aria-label="Reset graph view" title="Reset view" onClick={() => reset()}>
+        <Maximize2 size={15} strokeWidth={1.8} />
+      </button>
+      <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => zoomIn()}>
+        <Plus size={16} strokeWidth={1.9} />
+      </button>
+    </div>
+  );
+}
+
+function formatEntityMetadataTime(value?: string) {
+  const timestamp = Date.parse(value || "");
+  return Number.isFinite(timestamp) ? formatTimestamp(timestamp) : "—";
+}
+
+type EntityPanelConnection = {
+  id: string;
+  label: string;
+  meta?: string;
+};
+
+function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, className = "" }: {
+  entity: EntityPanelModel;
+  connections: EntityPanelConnection[];
+  onClose: () => void;
+  onOpenArticle: (articleId: string) => void;
+  className?: string;
+}) {
+  const aliases = entity.aliases.filter((alias) => alias.trim() && alias.trim().toLocaleLowerCase() !== entity.name.trim().toLocaleLowerCase());
+
+  return (
+    <aside className={`knowledge-graph__inspector entity-detail-panel ${className}`.trim()} aria-label={`${entity.name} details`}>
+      <button className="knowledge-graph__inspector-close" type="button" aria-label="Close entity details" title="Close" onClick={onClose}>
+        <X size={16} strokeWidth={1.9} />
+      </button>
+      <div className="knowledge-graph__node-kind">{entity.type}</div>
+      <div className="knowledge-graph__entity-title" data-has-aliases={aliases.length > 0 ? "true" : "false"}>
+        <h2>
+          <span tabIndex={aliases.length > 0 ? 0 : undefined} aria-describedby={aliases.length > 0 ? `entity-alias-history-${entity.id}` : undefined}>
+            {entity.name}
+          </span>
+        </h2>
+        {aliases.length > 0 ? (
+          <div className="knowledge-graph__alias-history" id={`entity-alias-history-${entity.id}`} role="tooltip">
+            <strong>Also known as</strong>
+            <ul>
+              {aliases.map((alias) => <li key={alias}>{alias}</li>)}
+            </ul>
+          </div>
+        ) : null}
+      </div>
+      <dl className="knowledge-graph__entity-metadata">
+        <div>
+          <dt>Created</dt>
+          <dd>{formatEntityMetadataTime(entity.createdAt)}</dd>
+        </div>
+        <div>
+          <dt>Updated</dt>
+          <dd>{formatEntityMetadataTime(entity.updatedAt)}</dd>
+        </div>
+        <div className="knowledge-graph__entity-id">
+          <dt>ID</dt>
+          <dd title={entity.id}>{entity.id}</dd>
+        </div>
+      </dl>
+      <div className="knowledge-graph__entity-editor">
+        <ArticleBlockEditor
+          key={`${entity.id}-detail`}
+          markdown={entity.markdown}
+          onCommit={(markdown) => void window.knowledgeBrowser?.entities.updateMarkdown(entity.id, markdown)}
+          onOpenArticle={onOpenArticle}
+          editable={!entity.locked}
+        />
+      </div>
+      {connections.length > 0 ? (
+        <div className="knowledge-graph__connections">
+          <h3>Articles</h3>
+          {connections.map((connection) => (
+            <button key={connection.id} type="button" onClick={() => onOpenArticle(connection.id)}>
+              <span>{connection.label}</span>
+              {connection.meta ? <small>{connection.meta}</small> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </aside>
+  );
+}
+
+function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: KnowledgeGraph; articles: Article[]; onOpenArticle: (articleId: string) => void }) {
+  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [focusRequest, setFocusRequest] = useState<GraphFocusRequest | null>(null);
+  const [query, setQuery] = useState("");
+  const graph = useMemo(() => buildKnowledgeGraph(data), [data]);
+  const nodeById = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data.nodes]);
+  const articleById = useMemo(() => new Map(articles.map((article) => [article.id, article])), [articles]);
+  const selectedNode = nodeById.get(selectedNodeId) || null;
+  const connectedNodeIds = useMemo(() => {
+    if (!selectedNodeId) {
+      return [];
+    }
+
+    return data.edges.flatMap((edge) => {
+      if (edge.source === selectedNodeId) {
+        return [edge.target];
+      }
+
+      if (edge.target === selectedNodeId) {
+        return [edge.source];
+      }
+
+      return [];
+    });
+  }, [data.edges, selectedNodeId]);
+  const connectedNodes = connectedNodeIds.map((nodeId) => nodeById.get(nodeId)).filter((node): node is KnowledgeGraphNode => Boolean(node));
+  const articleCount = data.nodes.filter((node) => node.kind === "article").length;
+  const entityCount = data.nodes.length - articleCount;
+  const selectedEntity = selectedNode?.kind === "entity" ? entityPanelModelFromGraphNode(selectedNode) : null;
+  const selectedEntityConnections = selectedEntity
+    ? connectedNodes.flatMap((node) => {
+        if (node.kind !== "article" || !node.articleId) return [];
+        return [{
+          id: node.articleId,
+          label: node.label,
+          meta: articleById.get(node.articleId)?.siteName || node.siteName || ""
+        }];
+      })
+    : [];
+
+  useEffect(() => {
+    if (selectedNodeId && !nodeById.has(selectedNodeId)) {
+      setSelectedNodeId("");
+    }
+  }, [nodeById, selectedNodeId]);
+
+  function focusNode(nodeId: string) {
+    setSelectedNodeId(nodeId);
+    setFocusRequest(nodeId ? { nodeId, nonce: Date.now() } : null);
+  }
+
+  function searchGraph(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const normalizedQuery = query.trim().toLocaleLowerCase();
+
+    if (!normalizedQuery) {
+      return;
+    }
+
+    const match = data.nodes.find((node) => node.label.toLocaleLowerCase() === normalizedQuery)
+      || data.nodes.find((node) => node.label.toLocaleLowerCase().startsWith(normalizedQuery))
+      || data.nodes.find((node) => node.label.toLocaleLowerCase().includes(normalizedQuery));
+
+    if (match) {
+      focusNode(match.id);
+    }
+  }
+
+  if (graph.order === 0) {
+    return <EmptyCollectionState title="No graph yet." body="Indexed articles and their important entities will appear here." />;
+  }
+
+  return (
+    <div className="knowledge-graph" data-inspector-open={selectedNode ? "true" : "false"}>
+      <div className="knowledge-graph__stage">
+        <div className="knowledge-graph__topbar">
+          <form className="knowledge-graph__search" role="search" onSubmit={searchGraph}>
+            <Search size={15} strokeWidth={1.9} aria-hidden="true" />
+            <input value={query} aria-label="Search graph" placeholder="Search articles and entities" onChange={(event) => setQuery(event.target.value)} />
+          </form>
+          <span>{articleCount} articles · {entityCount} entities</span>
+        </div>
+
+        <SigmaContainer className="knowledge-graph__canvas" graph={graph} settings={knowledgeGraphSigmaSettings}>
+          <KnowledgeGraphController
+            selectedNodeId={selectedNodeId}
+            focusRequest={focusRequest}
+            onSelectNode={setSelectedNodeId}
+            onOpenArticle={onOpenArticle}
+          />
+        </SigmaContainer>
+
+        <div className="knowledge-graph__legend" aria-label="Graph legend">
+          <span><i data-kind="article" />Article</span>
+          <span><i data-kind="entity" />Entity</span>
+        </div>
+      </div>
+
+      {selectedEntity ? (
+        <EntityDetailPanel
+          entity={selectedEntity}
+          connections={selectedEntityConnections}
+          onClose={() => setSelectedNodeId("")}
+          onOpenArticle={onOpenArticle}
+        />
+      ) : selectedNode ? (
+        <aside className="knowledge-graph__inspector">
+          <button className="knowledge-graph__inspector-close" type="button" aria-label="Close graph details" title="Close" onClick={() => setSelectedNodeId("")}>
+            <X size={16} strokeWidth={1.9} />
+          </button>
+          <div className="knowledge-graph__node-kind">{selectedNode.kind === "article" ? "Article" : selectedNode.entityType || "Entity"}</div>
+          <h2>{selectedNode.label}</h2>
+          {selectedNode.kind === "article" ? (
+            <>
+              <div className="knowledge-graph__node-meta">{selectedNode.siteName || articleById.get(selectedNode.articleId || "")?.siteName}</div>
+              <button className="knowledge-graph__open-article" type="button" onClick={() => selectedNode.articleId && onOpenArticle(selectedNode.articleId)}>
+                Open article
+                <ArrowRight size={15} strokeWidth={1.9} />
+              </button>
+            </>
+          ) : null}
+          <div className="knowledge-graph__connections">
+            <h3>{selectedNode.kind === "article" ? "Entities" : "Articles"}</h3>
+            {connectedNodes.map((node) => (
+              <button key={node.id} type="button" onClick={() => setSelectedNodeId(node.id)}>
+                <span>{node.label}</span>
+                {node.kind === "article" ? <small>{articleById.get(node.articleId || "")?.siteName || node.siteName}</small> : <small>{node.entityType}</small>}
+              </button>
+            ))}
+          </div>
+        </aside>
+      ) : null}
+    </div>
+  );
+}
+
 function EmptyCollectionState({ title, body }: { title: string; body: string }) {
   return (
     <div className="collection-empty">
@@ -2514,6 +3708,7 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
   const [settingsStatus, setSettingsStatus] = useState("");
   const [translationStatus, setTranslationStatus] = useState("");
   const [wallpaperStatus, setWallpaperStatus] = useState("");
+  const [trajectoryViewerOpen, setTrajectoryViewerOpen] = useState(false);
 
   useEffect(() => {
     window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
@@ -2772,6 +3967,34 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
             </div>
           </section>
 
+          <section className="settings-section" aria-labelledby="settings-library">
+            <div className="settings-section__head">
+              <h2 id="settings-library">Library</h2>
+              <p>Articles and entities are stored as portable files.</p>
+            </div>
+
+            <div className="settings-field">
+              <label>StarIsle Library</label>
+              <div className="settings-row settings-row--local">
+                <div className="settings-local-name">File-native knowledge base</div>
+                <div className="settings-row__actions">
+                  <button className="settings-secondary-button settings-secondary-button--quiet" type="button" onClick={() => setTrajectoryViewerOpen(true)}>
+                    <FileText size={15} strokeWidth={1.9} />
+                    View logs
+                  </button>
+                  <button
+                    className="settings-secondary-button"
+                    type="button"
+                    onClick={() => void window.knowledgeBrowser?.library.openFolder()}
+                  >
+                    <FolderOpen size={15} strokeWidth={1.9} />
+                    Open folder
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section className="settings-section" aria-labelledby="settings-wallpaper">
             <div className="settings-section__head">
               <h2 id="settings-wallpaper">Wallpaper</h2>
@@ -2850,7 +4073,224 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
           </section>
         </div>
       </div>
+      {trajectoryViewerOpen ? <TrajectoryViewerDialog onClose={() => setTrajectoryViewerOpen(false)} /> : null}
     </section>
+  );
+}
+
+function formatTrajectoryTime(value: string) {
+  const timestamp = Date.parse(value || "");
+  return Number.isFinite(timestamp) ? formatTimestamp(timestamp) : "Unknown time";
+}
+
+function formatTrajectoryJson(value: unknown) {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function TrajectoryViewerDialog({ onClose }: { onClose: () => void }) {
+  const [summaries, setSummaries] = useState<TrajectorySummary[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [trajectory, setTrajectory] = useState<AgentTrajectory | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    let firstLoad = true;
+
+    async function loadSummaries() {
+      if (firstLoad) setLoading(true);
+      setError("");
+
+      try {
+        const nextSummaries = await window.knowledgeBrowser?.trajectories.list(200) || [];
+
+        if (!cancelled) {
+          setSummaries(nextSummaries);
+          setSelectedId((current) => current || nextSummaries[0]?.id || "");
+        }
+      } catch {
+        if (!cancelled) setError("Could not load trajectories.");
+      } finally {
+        if (!cancelled && firstLoad) setLoading(false);
+        firstLoad = false;
+      }
+    }
+
+    void loadSummaries();
+    const refreshTimer = window.setInterval(loadSummaries, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(refreshTimer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setTrajectory(null);
+      return;
+    }
+
+    let cancelled = false;
+    setTrajectory(null);
+
+    function loadTrajectory() {
+      window.knowledgeBrowser?.trajectories.get(selectedId).then((nextTrajectory) => {
+        if (!cancelled) setTrajectory(nextTrajectory || null);
+      }).catch(() => {
+        if (!cancelled) setError("Could not read this trajectory.");
+      });
+    }
+
+    loadTrajectory();
+    const refreshTimer = window.setInterval(loadTrajectory, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(refreshTimer);
+    };
+  }, [selectedId]);
+
+  useEffect(() => {
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onClose]);
+
+  const selectedSummary = summaries.find((summary) => summary.id === selectedId) || null;
+
+  return createPortal(
+    <div
+      className="trajectory-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) onClose();
+      }}
+    >
+      <section className="trajectory-dialog" role="dialog" aria-modal="true" aria-labelledby="trajectory-dialog-title">
+        <header className="trajectory-dialog__header">
+          <div>
+            <h2 id="trajectory-dialog-title">Agent trajectories</h2>
+            <p>ATIF v1.7 · complete indexing runs</p>
+          </div>
+          <button className="icon-button" type="button" aria-label="Close trajectories" title="Close" onClick={onClose}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+
+        <div className="trajectory-dialog__body">
+          <nav className="trajectory-list" aria-label="Indexing trajectories">
+            {loading ? <div className="trajectory-list__empty">Loading...</div> : null}
+            {!loading && error && summaries.length === 0 ? <div className="trajectory-list__empty">{error}</div> : null}
+            {!loading && !error && summaries.length === 0 ? <div className="trajectory-list__empty">No trajectories yet.</div> : null}
+            {summaries.map((summary) => (
+              <button
+                key={summary.id}
+                className={summary.id === selectedId ? "trajectory-list__item trajectory-list__item--active" : "trajectory-list__item"}
+                type="button"
+                onClick={() => setSelectedId(summary.id)}
+              >
+                <span className="trajectory-list__title">{summary.title}</span>
+                <span className="trajectory-list__meta">
+                  <i data-status={summary.status} />
+                  {formatTrajectoryTime(summary.startedAt)} · {summary.toolCallCount} tools
+                </span>
+              </button>
+            ))}
+          </nav>
+
+          <main className="trajectory-detail">
+            {selectedSummary ? (
+              <header className="trajectory-detail__summary">
+                <div>
+                  <span className="trajectory-status" data-status={selectedSummary.status}>{selectedSummary.status}</span>
+                  <h3>{selectedSummary.title}</h3>
+                </div>
+                <p>
+                  {selectedSummary.model || "Unknown model"} · {selectedSummary.stepCount} steps · {(selectedSummary.promptTokens + selectedSummary.completionTokens).toLocaleString()} tokens
+                </p>
+              </header>
+            ) : null}
+
+            {!selectedSummary ? <div className="trajectory-detail__empty">Select a trajectory.</div> : null}
+            {selectedSummary && !trajectory ? <div className="trajectory-detail__empty">Loading trajectory...</div> : null}
+
+            {trajectory ? (
+              <div className="trajectory-steps">
+                {trajectory.steps.map((step) => (
+                  <article className="trajectory-step" data-source={step.source} key={step.step_id}>
+                    <div className="trajectory-step__rail"><span>{step.step_id}</span></div>
+                    <div className="trajectory-step__content">
+                      <header>
+                        <strong>{step.source === "agent" ? `Agent${step.extra?.round ? ` · round ${step.extra.round}` : ""}` : step.source}</strong>
+                        <time>{formatTrajectoryTime(step.timestamp || "")}</time>
+                      </header>
+
+                      {step.message ? (
+                        step.source === "agent" && step.message.length < 500
+                          ? <p className="trajectory-step__message">{step.message}</p>
+                          : (
+                            <details className="trajectory-payload" open={step.source === "user"}>
+                              <summary>{step.source === "system" ? "System prompt" : "Message"}</summary>
+                              <pre>{step.message}</pre>
+                            </details>
+                          )
+                      ) : null}
+
+                      {step.reasoning_content ? (
+                        <details className="trajectory-payload">
+                          <summary>Reasoning</summary>
+                          <pre>{step.reasoning_content}</pre>
+                        </details>
+                      ) : null}
+
+                      {step.tool_calls?.map((toolCall) => {
+                        const result = step.observation?.results.find((item) => item.source_call_id === toolCall.tool_call_id);
+
+                        return (
+                          <details className="trajectory-tool" key={toolCall.tool_call_id}>
+                            <summary>
+                              <span>{toolCall.function_name}</span>
+                              <small>{result ? "completed" : "no observation"}</small>
+                            </summary>
+                            <div>
+                              <label>Arguments</label>
+                              <pre>{formatTrajectoryJson(toolCall.arguments)}</pre>
+                              {result?.content ? (
+                                <>
+                                  <label>Observation</label>
+                                  <pre>{result.content}</pre>
+                                </>
+                              ) : null}
+                            </div>
+                          </details>
+                        );
+                      })}
+
+                      {step.metrics ? (
+                        <div className="trajectory-step__metrics">
+                          <span>{step.metrics.prompt_tokens?.toLocaleString() || 0} in</span>
+                          <span>{step.metrics.completion_tokens?.toLocaleString() || 0} out</span>
+                          {step.metrics.cached_tokens ? <span>{step.metrics.cached_tokens.toLocaleString()} cached</span> : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : null}
+          </main>
+        </div>
+      </section>
+    </div>,
+    document.body
   );
 }
 

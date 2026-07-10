@@ -1,8 +1,14 @@
 const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net, dialog } = require("electron");
 const crypto = require("node:crypto");
+const nodeFs = require("node:fs");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const { createLibraryRepository } = require("./library-repository.cjs");
+
+const execFileAsync = promisify(execFile);
 
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const TOOLBAR_HEIGHT = 64;
@@ -13,9 +19,9 @@ const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const ARTICLE_IMAGE_PROTOCOL = "kb-image";
 const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
-const MAX_ARTICLE_AI_TEXT_LENGTH = 52000;
 const MAX_ARTICLE_COVER_CANDIDATES = 72;
 const ARTICLE_COVER_DOWNLOAD_CONCURRENCY = 12;
+const MAX_ARTICLE_INDEX_AGENT_ROUNDS = 32;
 const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
 
 protocol.registerSchemesAsPrivileged([
@@ -40,6 +46,9 @@ let browserBoundsOverride = null;
 let settingsCache = null;
 let dictionaryCache = null;
 let artifactsCache = null;
+let libraryRepository = null;
+let libraryWatcher = null;
+let libraryRefreshTimer = null;
 const articleImageDownloads = new Set();
 const articleFaviconDownloads = new Set();
 const articleIndexTasks = new Map();
@@ -52,20 +61,43 @@ function getSettingsPath() {
   return path.join(app.getPath("userData"), "settings.json");
 }
 
-function getWordbookPath() {
-  return path.join(app.getPath("userData"), "wordbook.json");
-}
+function getLibraryRepository() {
+  if (!libraryRepository) {
+    libraryRepository = createLibraryRepository(() => path.join(app.getPath("userData"), "StarIsle Library"));
+  }
 
-function getArtifactsPath() {
-  return path.join(app.getPath("userData"), "reading-artifacts.json");
+  return libraryRepository;
 }
 
 function getArticleImagesDir() {
-  return path.join(app.getPath("userData"), "article-images");
+  return path.join(getLibraryRepository().getMediaDir(), "article-images");
 }
 
 function getArticleFaviconsDir() {
-  return path.join(app.getPath("userData"), "article-favicons");
+  return path.join(getLibraryRepository().getMediaDir(), "article-favicons");
+}
+
+async function startLibraryWatcher() {
+  const repository = getLibraryRepository();
+  await repository.ensureLibrary();
+
+  if (libraryWatcher) {
+    return;
+  }
+
+  libraryWatcher = nodeFs.watch(repository.getRoot(), { recursive: true }, () => {
+    if (libraryRefreshTimer) {
+      clearTimeout(libraryRefreshTimer);
+    }
+
+    libraryRefreshTimer = setTimeout(() => {
+      artifactsCache = null;
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("artifacts:changed", { external: true });
+      }
+    }, 180);
+  });
 }
 
 function getWallpaperImagesDir() {
@@ -286,62 +318,19 @@ function getDictionaryPaths() {
   ];
 }
 
-async function readWordbook() {
-  try {
-    const raw = await fs.readFile(getWordbookPath(), "utf8");
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed.entries) ? parsed : { version: 1, entries: [] };
-  } catch {
-    return { version: 1, entries: [] };
-  }
-}
-
-async function writeWordbook(wordbook) {
-  await fs.mkdir(path.dirname(getWordbookPath()), { recursive: true });
-  await fs.writeFile(getWordbookPath(), JSON.stringify(wordbook, null, 2), "utf8");
-}
-
-function createEmptyArtifactsStore() {
-  return {
-    version: 1,
-    articles: [],
-    words: [],
-    excerpts: [],
-    aiThreads: [],
-    articleSourceTexts: [],
-    articleIndexes: []
-  };
-}
-
 async function readArtifactsStore() {
   if (artifactsCache) {
     return artifactsCache;
   }
 
-  try {
-    const raw = await fs.readFile(getArtifactsPath(), "utf8");
-    const parsed = JSON.parse(raw);
-    artifactsCache = {
-      ...createEmptyArtifactsStore(),
-      ...parsed,
-      articles: Array.isArray(parsed.articles) ? parsed.articles : [],
-      words: Array.isArray(parsed.words) ? parsed.words : [],
-      excerpts: Array.isArray(parsed.excerpts) ? parsed.excerpts : [],
-      aiThreads: Array.isArray(parsed.aiThreads) ? parsed.aiThreads : [],
-      articleSourceTexts: Array.isArray(parsed.articleSourceTexts) ? parsed.articleSourceTexts : [],
-      articleIndexes: Array.isArray(parsed.articleIndexes) ? parsed.articleIndexes : []
-    };
-  } catch {
-    artifactsCache = createEmptyArtifactsStore();
-  }
+  artifactsCache = await getLibraryRepository().readStore();
 
   return artifactsCache;
 }
 
 async function writeArtifactsStore(store) {
   artifactsCache = store;
-  await fs.mkdir(path.dirname(getArtifactsPath()), { recursive: true });
-  await fs.writeFile(getArtifactsPath(), JSON.stringify(store, null, 2), "utf8");
+  await getLibraryRepository().writeStore(store);
 }
 
 function createId(prefix) {
@@ -1310,6 +1299,120 @@ function withArticle(store, item) {
   };
 }
 
+function createKnowledgeGraphSnapshot(store) {
+  const nodes = [];
+  const edges = [];
+  const entityNodes = new Map();
+  const edgeKeys = new Set();
+  const readyIndexes = store.articleIndexes.filter((index) => index.status === "ready");
+  const readyArticleIds = new Set(readyIndexes.map((index) => index.articleId));
+
+  for (const index of readyIndexes) {
+    const article = findArticle(store, index.articleId);
+
+    if (!article) {
+      continue;
+    }
+
+    nodes.push({
+      id: `article:${article.id}`,
+      kind: "article",
+      label: truncatePayloadText(article.title || article.url, 180),
+      articleId: article.id,
+      url: article.url,
+      siteName: article.siteName || getSiteName(article.url)
+    });
+
+    for (const entity of Array.isArray(index.entities) ? index.entities : []) {
+      const name = truncatePayloadText(entity?.name, 120);
+
+      if (!name || isTrivialEntityName(name)) {
+        continue;
+      }
+
+      const entityId = truncatePayloadText(entity?.id, 160) || hashText(normalizeEntityGraphKey(name));
+      const entityNodeId = `entity:${entityId}`;
+      let entityNode = entityNodes.get(entityNodeId);
+
+      if (!entityNode) {
+        entityNode = {
+          id: entityNodeId,
+          kind: "entity",
+          entityId,
+          label: name,
+          entityType: normalizeEntityType(entity?.type),
+          description: truncatePayloadText(entity?.description, 360),
+          markdown: truncatePayloadText(entity?.entityMarkdown || entity?.description, 120000),
+          aliases: (Array.isArray(entity?.aliases) ? entity.aliases : []).map((alias) => truncatePayloadText(alias, 160)).filter(Boolean).slice(0, 16),
+          entityCreatedAt: truncatePayloadText(entity?.entityCreatedAt, 80),
+          entityUpdatedAt: truncatePayloadText(entity?.entityUpdatedAt, 80),
+          entityLocked: entity?.entityLocked === true,
+          articleIds: []
+        };
+        entityNodes.set(entityNodeId, entityNode);
+      } else if (!entityNode.description && entity?.description) {
+        entityNode.description = truncatePayloadText(entity.description, 360);
+      }
+
+      if (!entityNode.markdown && entity?.entityMarkdown) {
+        entityNode.markdown = truncatePayloadText(entity.entityMarkdown, 120000);
+      }
+
+      if ((!entityNode.aliases || entityNode.aliases.length === 0) && Array.isArray(entity?.aliases)) {
+        entityNode.aliases = entity.aliases.map((alias) => truncatePayloadText(alias, 160)).filter(Boolean).slice(0, 16);
+      }
+
+      if (!entityNode.articleIds.includes(article.id)) {
+        entityNode.articleIds.push(article.id);
+      }
+
+      const edgeKey = `${article.id}:${entityNodeId}`;
+
+      if (!edgeKeys.has(edgeKey)) {
+        edgeKeys.add(edgeKey);
+        edges.push({
+          id: `mention:${hashText(edgeKey)}`,
+          source: `article:${article.id}`,
+          target: entityNodeId
+        });
+      }
+    }
+  }
+
+  for (const entityNode of entityNodes.values()) {
+    nodes.push({
+      ...entityNode,
+      articleCount: entityNode.articleIds.length
+    });
+  }
+
+  for (const index of readyIndexes) {
+    const sourceId = `article:${index.articleId}`;
+    const articleLinks = String(index.markdown || "").matchAll(/\]\(\.\.\/([^/)]+)\/note\.md(?:#[^)]+)?\)/g);
+
+    for (const match of articleLinks) {
+      const targetArticleId = truncatePayloadText(match[1], 160);
+
+      if (!readyArticleIds.has(targetArticleId) || targetArticleId === index.articleId) {
+        continue;
+      }
+
+      const edgeKey = `${sourceId}:article:${targetArticleId}`;
+
+      if (!edgeKeys.has(edgeKey)) {
+        edgeKeys.add(edgeKey);
+        edges.push({
+          id: `reference:${hashText(edgeKey)}`,
+          source: sourceId,
+          target: `article:${targetArticleId}`
+        });
+      }
+    }
+  }
+
+  return { nodes, edges };
+}
+
 function createArtifactsSnapshot(store, articleId = "") {
   const currentArticle = articleId ? findArticle(store, articleId) : null;
 
@@ -1320,6 +1423,7 @@ function createArtifactsSnapshot(store, articleId = "") {
     aiThreads: store.aiThreads.slice().sort((a, b) => b.updatedAt - a.updatedAt).map((item) => withArticle(store, item)),
     currentArticle: toRendererArticle(store, currentArticle),
     currentArticleIndex: currentArticle ? findArticleIndex(store, currentArticle.id) : null,
+    knowledgeGraph: createKnowledgeGraphSnapshot(store),
     currentArticleArtifacts: currentArticle
       ? {
           words: store.words.filter((item) => item.articleId === currentArticle.id).sort((a, b) => b.createdAt - a.createdAt),
@@ -1404,8 +1508,6 @@ function updateArticleIndexRecord(store, articleId, patch) {
         sourceTextId: "",
         entities: [],
         markdown: "",
-        contentNodes: [],
-        qaMarkdown: "",
         createdAt: now,
         updatedAt: now,
         ...patch
@@ -1437,7 +1539,11 @@ function createArticleDetail(store, articleId) {
       words: store.words.filter((item) => item.articleId === articleId).sort((a, b) => b.createdAt - a.createdAt),
       excerpts: store.excerpts.filter((item) => item.articleId === articleId).sort((a, b) => b.createdAt - a.createdAt),
       aiThreads: store.aiThreads.filter((item) => item.articleId === articleId).sort((a, b) => b.updatedAt - a.updatedAt)
-    }
+    },
+    referencedBy: store.articleIndexes
+      .filter((item) => item.status === "ready" && item.articleId !== articleId && String(item.markdown || "").includes(`../${articleId}/note.md`))
+      .map((item) => toRendererArticle(store, findArticle(store, item.articleId)))
+      .filter(Boolean)
   };
 }
 
@@ -2052,11 +2158,11 @@ function setBrowserPreviewCloseButton(enabled) {
   host.id = hostId;
   host.style.cssText = [
     "position:fixed!important",
-    "top:10px!important",
-    "right:10px!important",
+    "top:23px!important",
+    "right:12px!important",
     "z-index:2147483647!important",
-    "width:26px!important",
-    "height:26px!important",
+    "width:38px!important",
+    "height:38px!important",
     "pointer-events:auto!important"
   ].join(";");
 
@@ -2066,38 +2172,46 @@ function setBrowserPreviewCloseButton(enabled) {
     button {
       display: grid;
       place-items: center;
-      width: 26px;
-      height: 26px;
+      width: 38px;
+      height: 38px;
       padding: 0;
-      border: 1px solid rgba(32, 33, 36, 0.12);
+      border: 0;
       border-radius: 50%;
-      background: rgba(250, 250, 249, 0.82);
-      box-shadow: 0 2px 8px rgba(20, 24, 28, 0.1);
-      color: #202124;
+      background: rgba(248, 248, 246, 0.62);
+      box-shadow: none;
+      color: #4f5660;
       cursor: pointer;
-      font: 300 18px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      opacity: 0.72;
-      backdrop-filter: blur(8px);
-      transition: background 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+      opacity: 1;
+      -webkit-backdrop-filter: blur(12px) saturate(1.14);
+      backdrop-filter: blur(12px) saturate(1.14);
+      transition: background 140ms ease, color 140ms ease;
     }
     button:hover {
-      background: rgba(255, 255, 255, 0.96);
-      box-shadow: 0 3px 10px rgba(20, 24, 28, 0.14);
-      opacity: 1;
+      background: rgba(255, 255, 255, 0.82);
+      color: #202124;
     }
     button:active {
-      background: #f0f0ee;
+      background: rgba(239, 239, 236, 0.84);
     }
     button:focus-visible {
-      outline: 2px solid #8ba6c8;
+      outline: 2px solid #b9c8dc;
       outline-offset: 2px;
+    }
+    svg {
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
   `;
   const button = document.createElement("button");
   button.type = "button";
   button.title = "Close original article";
   button.setAttribute("aria-label", "Close original article");
-  button.textContent = "×";
+  button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>';
   button.addEventListener("click", () => {
     window.__knowledgeSelection?.closePreview?.();
   });
@@ -3306,14 +3420,756 @@ async function callOpenAIChat(messages) {
   return outputText;
 }
 
-function prepareArticleTextForAI(readableText) {
-  const text = String(readableText || "").trim();
+async function callOpenAIChatCompletion({ messages, tools = [] }) {
+  const apiKey = await getOpenAIKey();
 
-  if (text.length <= MAX_ARTICLE_AI_TEXT_LENGTH) {
+  if (!apiKey) {
+    throw new Error("OPENAI_KEY_MISSING");
+  }
+
+  const apiBase = await getOpenAIBase();
+  const model = await getOpenAIModel();
+  const response = await fetch(`${apiBase}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {})
+    })
+  });
+
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`OPENAI_REQUEST_FAILED:${response.status}:${detail.slice(0, 500)}`);
+  }
+
+  const data = await response.json();
+  const choice = data?.choices?.[0];
+  const message = choice?.message;
+
+  if (!message) {
+    throw new Error("OPENAI_EMPTY_RESPONSE");
+  }
+
+  return {
+    model,
+    message: {
+      role: "assistant",
+      content: message.content || "",
+      ...(Array.isArray(message.tool_calls) ? { tool_calls: message.tool_calls } : {})
+    },
+    reasoningContent: typeof message.reasoning_content === "string" ? message.reasoning_content : "",
+    finishReason: choice?.finish_reason || "",
+    usage: data?.usage || null
+  };
+}
+
+const ARTICLE_INDEX_AGENT_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "grep",
+      description: "Search text files inside the StarIsle Library. Backed by ripgrep and returns bounded path:line:content matches.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          pattern: { type: "string", description: "Regular expression or literal text to search for." },
+          path: { type: "string", description: "Library-relative file or directory. Defaults to the Library root." },
+          glob: { type: "string", description: "Optional ripgrep glob such as articles/*/note.md." },
+          case_sensitive: { type: "boolean" },
+          fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of a regular expression." },
+          max_results: { type: "integer", minimum: 1, maximum: 100 }
+        },
+        required: ["pattern"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read up to 800 lines of UTF-8 content from a Library-relative file. Returns plain text followed by a human-readable line range and truncation notice.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          path: { type: "string" },
+          start_line: { type: "integer", minimum: 1 },
+          end_line: { type: "integer", minimum: 1 }
+        },
+        required: ["path"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_entity",
+      description: "Create one high-signal Entity Markdown record found explicitly in the current article. Entity lookup and merging are intentionally disabled in this version.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          title: { type: "string" },
+          type: { type: "string", enum: ["concept", "method", "system", "paper", "person", "organization", "dataset", "model", "tool", "other"] },
+          aliases: { type: "array", items: { type: "string" }, maxItems: 16 },
+          markdown_body: { type: "string", description: "A concise reusable explanation grounded in the current article." }
+        },
+        required: ["title", "type", "aliases", "markdown_body"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_current_note",
+      description: "Replace the current article note draft with complete Markdown. It must start with '## 一段话总结' followed by one substantial multi-sentence paragraph, and must not contain an H1. This tool can only target the article currently being indexed.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          markdown: { type: "string" }
+        },
+        required: ["markdown"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "edit_current_note",
+      description: "Edit the current note draft by replacing one exact text occurrence. Use this for a focused correction after writing the note.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          old_text: { type: "string" },
+          new_text: { type: "string" }
+        },
+        required: ["old_text", "new_text"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "submit_index",
+      description: "Finish indexing after the note is written. Include only high-signal entity mentions created during this run.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          entity_mentions: {
+            type: "array",
+            maxItems: 12,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                entity_id: { type: "string" },
+                role: { type: "string", description: "The entity's concrete role in this article." },
+                importance: { type: "number", minimum: 0, maximum: 1 }
+              },
+              required: ["entity_id", "role", "importance"]
+            }
+          }
+        },
+        required: ["entity_mentions"]
+      }
+    }
+  }
+];
+
+function parseToolArguments(toolCall) {
+  try {
+    const parsed = JSON.parse(toolCall?.function?.arguments || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    throw new Error(`AGENT_TOOL_ARGUMENTS_INVALID:${toolCall?.function?.name || "unknown"}`);
+  }
+}
+
+function truncateToolOutput(value, maxLength = 24000) {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
+  if (text.length <= maxLength) {
     return text;
   }
 
-  return `${text.slice(0, MAX_ARTICLE_AI_TEXT_LENGTH)}\n\n[正文过长，已截断用于本次生成。]`;
+  return `${text.slice(0, maxLength)}\n\n[Tool output truncated at ${maxLength.toLocaleString()} characters.]`;
+}
+
+async function collectGrepFallbackFiles(targetPath, limit = 3000) {
+  const files = [];
+  const queue = [targetPath];
+
+  while (queue.length > 0 && files.length < limit) {
+    const current = queue.shift();
+    const stat = await fs.stat(current).catch(() => null);
+
+    if (!stat) continue;
+    if (stat.isFile()) {
+      files.push(current);
+      continue;
+    }
+
+    const entries = await fs.readdir(current, { withFileTypes: true }).catch(() => []);
+
+    for (const entry of entries) {
+      if (entry.name === "media" || entry.name === "trajectories" || entry.name.startsWith(".")) continue;
+      queue.push(path.join(current, entry.name));
+    }
+  }
+
+  return files;
+}
+
+async function grepLibraryWithoutRipgrep({ pattern, targetPath, fixedStrings, caseSensitive, maxResults, repository }) {
+  const files = await collectGrepFallbackFiles(targetPath);
+  const flags = caseSensitive ? "" : "i";
+  let matcher;
+
+  try {
+    const expression = fixedStrings ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern;
+    matcher = new RegExp(expression, flags);
+  } catch {
+    matcher = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
+  }
+
+  const matches = [];
+
+  for (const filePath of files) {
+    const raw = await fs.readFile(filePath, "utf8").catch(() => "");
+    const lines = raw.split("\n");
+
+    for (let index = 0; index < lines.length; index += 1) {
+      if (matcher.test(lines[index])) {
+        matches.push(`${path.relative(repository.getRoot(), filePath)}:${index + 1}:${lines[index]}`);
+      }
+
+      if (matches.length >= maxResults) return matches;
+    }
+  }
+
+  return matches;
+}
+
+async function grepLibraryWithRipgrep(input = {}) {
+  const pattern = truncatePayloadText(input.pattern, 500).trim();
+
+  if (!pattern) {
+    throw new Error("GREP_PATTERN_EMPTY");
+  }
+
+  const repository = getLibraryRepository();
+  const relativePath = truncatePayloadText(input.path, 1000).trim() || ".";
+  const targetPath = repository.resolveLibraryPath(relativePath);
+  const maxResults = Math.min(100, Math.max(1, Number(input.max_results) || 50));
+  const caseSensitive = input.case_sensitive === true;
+  const fixedStrings = input.fixed_strings === true;
+  const glob = truncatePayloadText(input.glob, 500).trim();
+  const args = ["--line-number", "--color", "never", "--no-heading"];
+
+  if (!caseSensitive) args.push("--ignore-case");
+  if (fixedStrings) args.push("--fixed-strings");
+  if (glob) args.push("--glob", glob);
+  args.push("--", pattern, targetPath);
+  let matches = [];
+  let engine = "ripgrep";
+
+  try {
+    const result = await execFileAsync("rg", args, {
+      maxBuffer: 2 * 1024 * 1024,
+      timeout: 12000
+    });
+    const rootPrefix = `${path.resolve(repository.getRoot())}${path.sep}`;
+    matches = String(result.stdout || "")
+      .split("\n")
+      .filter(Boolean)
+      .slice(0, maxResults)
+      .map((line) => line.startsWith(rootPrefix) ? line.slice(rootPrefix.length) : line);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      engine = "javascript";
+      matches = await grepLibraryWithoutRipgrep({
+        pattern,
+        targetPath,
+        fixedStrings,
+        caseSensitive,
+        maxResults,
+        repository
+      });
+    } else if (error?.code !== 1) {
+      throw new Error(`GREP_FAILED:${error?.message || "rg failed"}`);
+    }
+  }
+
+  const output = matches.length > 0
+    ? `${matches.join("\n")}\n\n[${matches.length} matches; engine=${engine}]`
+    : `[0 matches; engine=${engine}]`;
+
+  return {
+    pattern,
+    path: relativePath,
+    matchCount: matches.length,
+    output
+  };
+}
+
+async function readLibraryFileForAgent({ path: relativePath, start_line: startLine = 1, end_line: endLine }) {
+  const repository = getLibraryRepository();
+  const filePath = repository.resolveLibraryPath(relativePath);
+  const raw = await fs.readFile(filePath, "utf8");
+  const lines = raw.split("\n");
+  const start = Math.max(1, Number(startLine) || 1);
+  const requestedEnd = Number(endLine) || Math.min(lines.length, start + 799);
+  const end = Math.min(lines.length, Math.max(start, requestedEnd), start + 799);
+  const selected = truncateToolOutput(lines.slice(start - 1, end).join("\n"), 60000);
+  const rangeNotice = end < lines.length
+    ? `[Showing lines ${start}-${end} of ${lines.length}. Output truncated; use start_line=${end + 1} to continue.]`
+    : `[Showing lines ${start}-${end} of ${lines.length}.]`;
+  const output = `${selected}\n\n${rangeNotice}`;
+
+  return {
+    path: path.relative(repository.getRoot(), filePath),
+    output
+  };
+}
+
+function createIndexAgentSystemPrompt() {
+  return [
+    "You are StarIsle's indexing agent. You turn one collected web article into a faithful, reusable Markdown knowledge note inside a file-native personal library.",
+    "The current source.txt is the factual authority for this article. Never invent, infer as fact, or import claims that are absent from it.",
+    "A heading or title must remain a heading or title in meaning. Never replace it with a summary of the section below it.",
+    "Read the current source file before writing. You may use grep to find and read a small number of genuinely related article notes.",
+    "Old article notes are read-only context. Never attempt to rewrite them. Only write the current note and stage entities touched by this article.",
+    "Never output an H1 heading. The highest allowed Markdown heading is H2 (##), because the application already displays the article title.",
+    "Every note must start with the exact heading '## 一段话总结', followed by one substantial natural paragraph. The paragraph may contain multiple sentences; it must not be reduced to a one-sentence slogan or split into a list.",
+    "The summary paragraph should synthesize the problem, motivation, proposed approach, core mechanism, strongest source-supported evidence, and practical takeaway when those elements exist. Do not merely paraphrase the title or abstract.",
+    "Write the note and new entity explanations in the target language supplied by the user message, while preserving specialized terms in their established original language.",
+    "When document_type is academic-paper, follow this structure: '## 一段话总结', '## 研究背景与动机', '## 方法详解' with useful H3 subsections such as '### 整体框架', '### 关键设计', and '### 实现细节', then '## 实验关键数据', '## 关键发现', '## 亮点与洞察', '## 局限与展望', and '## 相关工作与启发'.",
+    "Before drafting an academic paper note, inspect the source beyond the abstract. Use read_file continuations and grep as needed to locate and read the method, experiments or evaluation, results, ablations, limitations, and conclusion. Omit unsupported sections instead of filling them with generic prose.",
+    "For an academic paper, explain the problem setting, novelty, mechanism, experimental setup, baselines, metrics, quantitative results, ablations, and limitations only when supported by the source. Prefer a compact Markdown table for important quantitative comparisons. Never invent a missing number, baseline, dataset, or experiment.",
+    "For non-paper documents, after '## 一段话总结' use a free Markdown structure suited to the source instead of forcing the academic-paper template.",
+    "Use $...$ and $$...$$ for math. Preserve established technical terms, model names, APIs, paper titles, commands, and acronyms in their original language when that is clearer.",
+    "Cross-article links are optional. Include at most two, only when a previously indexed article directly extends, contrasts with, depends on, or materially clarifies the current one.",
+    "Do not add a bibliography, citation numbering, or academic-style references. Mention a related note naturally in the prose using its relative Markdown path.",
+    "Extract zero to twelve high-signal entities. Exclude generic nouns, broad themes, section labels, incidental examples, and entities not explicitly supported by the source.",
+    "Entity lookup, deduplication, and merging are disabled in this version. Do not search the entity registry. Create records only for explicit high-signal entities in the current article.",
+    "An entity Markdown body is a concise reusable explanation of the entity. A mention role explains only how it functions in the current article.",
+    "Use tools deliberately, keep reads bounded, write the complete current note, then call submit_index."
+  ].join("\n");
+}
+
+function normalizeGeneratedArticleMarkdown(markdown) {
+  let insideFence = false;
+
+  return String(markdown || "")
+    .split("\n")
+    .map((line) => {
+      if (/^\s*```/.test(line)) {
+        insideFence = !insideFence;
+        return line;
+      }
+
+      if (!insideFence && /^#\s+/.test(line)) {
+        return line.replace(/^#\s+/, "## ");
+      }
+
+      return line;
+    })
+    .join("\n")
+    .trim();
+}
+
+function hasRequiredArticleSummary(markdown) {
+  return /^## 一段话总结[ \t]*\n+(?![ \t]*(?:[-*+]\s|\d+[.)]\s))[ \t]*\S/.test(String(markdown || "").trim());
+}
+
+async function executeIndexAgentTool({ toolCall, state, articleId }) {
+  const name = toolCall?.function?.name || "";
+  const input = parseToolArguments(toolCall);
+
+  if (name === "grep") {
+    const result = await grepLibraryWithRipgrep(input);
+    state.searches.push({ pattern: result.pattern, path: result.path, matchCount: result.matchCount });
+    return result.output;
+  }
+
+  if (name === "read_file") {
+    const result = await readLibraryFileForAgent(input);
+
+    if (!state.filesRead.includes(result.path)) {
+      state.filesRead.push(result.path);
+    }
+
+    return result.output;
+  }
+
+  if (name === "create_entity") {
+    const id = createId("entity");
+    const entity = {
+      id,
+      title: truncatePayloadText(input.title, 160),
+      type: normalizeEntityType(input.type),
+      aliases: (Array.isArray(input.aliases) ? input.aliases : []).map((alias) => truncatePayloadText(alias, 160)).filter(Boolean).slice(0, 16),
+      body: truncatePayloadText(input.markdown_body, 12000)
+    };
+
+    if (!entity.title || !entity.body) {
+      throw new Error("ENTITY_INPUT_INVALID");
+    }
+
+    state.entities.set(id, entity);
+    return { staged: true, entityId: id, title: entity.title, type: entity.type };
+  }
+
+  if (name === "write_current_note") {
+    const markdown = normalizeGeneratedArticleMarkdown(input.markdown);
+
+    if (!markdown) {
+      throw new Error("ARTICLE_NOTE_EMPTY");
+    }
+
+    if (!hasRequiredArticleSummary(markdown)) {
+      throw new Error("ARTICLE_NOTE_SUMMARY_SECTION_MISSING");
+    }
+
+    if (markdown.length > 180000) {
+      throw new Error("ARTICLE_NOTE_TOO_LARGE");
+    }
+
+    state.noteMarkdown = markdown;
+    await getLibraryRepository().writeArticleNote(articleId, markdown);
+    return { written: true, characters: markdown.length, path: `articles/${articleId}/note.md` };
+  }
+
+  if (name === "edit_current_note") {
+    const oldText = String(input.old_text || "");
+    const newText = String(input.new_text || "");
+
+    if (!state.noteMarkdown || !oldText) {
+      throw new Error("ARTICLE_NOTE_EDIT_INVALID");
+    }
+
+    const firstIndex = state.noteMarkdown.indexOf(oldText);
+
+    if (firstIndex < 0) {
+      return { edited: false, message: "old_text was not found in the current note." };
+    }
+
+    if (state.noteMarkdown.indexOf(oldText, firstIndex + oldText.length) >= 0) {
+      return { edited: false, message: "old_text is not unique; provide more surrounding text." };
+    }
+
+    const nextMarkdown = normalizeGeneratedArticleMarkdown(`${state.noteMarkdown.slice(0, firstIndex)}${newText}${state.noteMarkdown.slice(firstIndex + oldText.length)}`);
+
+    if (!hasRequiredArticleSummary(nextMarkdown)) {
+      throw new Error("ARTICLE_NOTE_SUMMARY_SECTION_MISSING");
+    }
+
+    state.noteMarkdown = nextMarkdown;
+    await getLibraryRepository().writeArticleNote(articleId, state.noteMarkdown);
+    return { edited: true, characters: state.noteMarkdown.length };
+  }
+
+  if (name === "submit_index") {
+    if (!state.noteMarkdown.trim()) {
+      throw new Error("ARTICLE_NOTE_MISSING");
+    }
+
+    state.entityMentions = (Array.isArray(input.entity_mentions) ? input.entity_mentions : [])
+      .map((mention) => ({
+        entityId: truncatePayloadText(mention.entity_id, 160),
+        role: truncatePayloadText(mention.role, 600),
+        importance: Math.max(0, Math.min(1, Number(mention.importance) || 0))
+      }))
+      .filter((mention) => mention.entityId && mention.role)
+      .slice(0, 12);
+    state.submitted = true;
+    return { accepted: true, entityMentionCount: state.entityMentions.length };
+  }
+
+  throw new Error(`AGENT_TOOL_UNKNOWN:${name}`);
+}
+
+function createAtifMetrics(usage) {
+  if (!usage || typeof usage !== "object") {
+    return null;
+  }
+
+  const metrics = {};
+  const promptTokens = Number(usage.prompt_tokens);
+  const completionTokens = Number(usage.completion_tokens);
+  const cachedTokens = Number(usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens);
+  const reasoningTokens = Number(usage.completion_tokens_details?.reasoning_tokens);
+
+  if (Number.isFinite(promptTokens)) metrics.prompt_tokens = promptTokens;
+  if (Number.isFinite(completionTokens)) metrics.completion_tokens = completionTokens;
+  if (Number.isFinite(cachedTokens)) metrics.cached_tokens = cachedTokens;
+  if (Number.isFinite(reasoningTokens)) {
+    metrics.extra = { reasoning_tokens: reasoningTokens };
+  }
+
+  return Object.keys(metrics).length > 0 ? metrics : null;
+}
+
+function parseAtifToolArguments(toolCall) {
+  try {
+    const parsed = JSON.parse(toolCall?.function?.arguments || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return { _raw: String(toolCall?.function?.arguments || "") };
+  }
+}
+
+function appendAtifStep(trajectory, step) {
+  trajectory.steps.push({
+    step_id: trajectory.steps.length + 1,
+    timestamp: new Date().toISOString(),
+    ...step
+  });
+}
+
+function finalizeAtifTrajectory(trajectory, status, error = "") {
+  const agentSteps = trajectory.steps.filter((step) => step.source === "agent");
+  const metrics = agentSteps.map((step) => step.metrics).filter(Boolean);
+  const sumMetric = (key) => metrics.reduce((total, item) => total + (Number(item[key]) || 0), 0);
+  trajectory.extra = {
+    ...trajectory.extra,
+    status,
+    finished_at: new Date().toISOString(),
+    ...(error ? { error } : {})
+  };
+  trajectory.final_metrics = {
+    total_prompt_tokens: sumMetric("prompt_tokens"),
+    total_completion_tokens: sumMetric("completion_tokens"),
+    total_cached_tokens: sumMetric("cached_tokens"),
+    total_steps: trajectory.steps.length,
+    extra: {
+      tool_call_count: trajectory.steps.reduce((total, step) => total + (Array.isArray(step.tool_calls) ? step.tool_calls.length : 0), 0)
+    }
+  };
+}
+
+async function runArticleIndexAgent({ article, sourceText }) {
+  const startedAt = Date.now();
+  const repository = getLibraryRepository();
+  const translationSettings = await getTranslationSettings();
+  const configuredModel = await getOpenAIModel();
+  const documentType = inferArticleKind({
+    title: article.title || sourceText.title,
+    url: article.url || sourceText.url,
+    readableText: sourceText.readableText
+  });
+  const state = {
+    noteMarkdown: "",
+    entities: new Map(),
+    entityMentions: [],
+    submitted: false,
+    filesRead: [],
+    searches: [],
+    toolCalls: 0,
+    model: ""
+  };
+  const currentSourcePath = `articles/${article.id}/source.txt`;
+  const systemMessage = createIndexAgentSystemPrompt();
+  const userMessage = [
+    `Index this article: ${article.title || sourceText.title || "Untitled"}`,
+    `URL: ${article.url || sourceText.url || ""}`,
+    `Document type: ${documentType === "paper" ? "academic-paper" : documentType}`,
+    `Knowledge note target language: ${translationSettings.targetLanguage}`,
+    `Current source file: ${currentSourcePath}`,
+    `Current note file: articles/${article.id}/note.md`,
+    "Begin by reading the source. Do not search or merge existing entities. Use grep on old article notes only when it may reveal a genuinely strong relation."
+  ].join("\n");
+  const messages = [
+    { role: "system", content: systemMessage },
+    {
+      role: "user",
+      content: userMessage
+    }
+  ];
+  const trajectoryId = createId("trajectory");
+  const trajectory = {
+    schema_version: "ATIF-v1.7",
+    session_id: trajectoryId,
+    trajectory_id: trajectoryId,
+    agent: {
+      name: "starisle-indexer",
+      version: app.getVersion(),
+      model_name: configuredModel,
+      tool_definitions: ARTICLE_INDEX_AGENT_TOOLS,
+      extra: {
+        runtime: "openai-compatible-chat-completions",
+        max_rounds: MAX_ARTICLE_INDEX_AGENT_ROUNDS
+      }
+    },
+    steps: [],
+    notes: "Tool observations contain the exact bounded content returned to the model.",
+    extra: {
+      article_id: article.id,
+      article_title: article.title || sourceText.title || "Untitled",
+      article_url: article.url || sourceText.url || "",
+      target_language: translationSettings.targetLanguage,
+      document_type: documentType,
+      status: "running",
+      started_at: new Date(startedAt).toISOString()
+    }
+  };
+  appendAtifStep(trajectory, { source: "system", message: systemMessage });
+  appendAtifStep(trajectory, { source: "user", message: userMessage });
+  await repository.writeTrajectory(trajectory);
+
+  try {
+    for (let round = 0; round < MAX_ARTICLE_INDEX_AGENT_ROUNDS && !state.submitted; round += 1) {
+      const completion = await callOpenAIChatCompletion({
+        messages,
+        tools: ARTICLE_INDEX_AGENT_TOOLS
+      });
+      state.model = completion.model;
+      trajectory.agent.model_name = completion.model;
+      const assistantMessage = completion.message;
+      const toolCalls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : [];
+      const observationResults = [];
+      messages.push(assistantMessage);
+
+      if (toolCalls.length === 0) {
+        const content = String(assistantMessage.content || "").trim();
+
+        if (content && !state.noteMarkdown) {
+          state.noteMarkdown = normalizeGeneratedArticleMarkdown(content);
+        }
+      } else {
+        for (const toolCall of toolCalls) {
+          state.toolCalls += 1;
+          let output;
+
+          try {
+            output = await executeIndexAgentTool({ toolCall, state, articleId: article.id });
+          } catch (error) {
+            output = {
+              error: error instanceof Error ? error.message : "AGENT_TOOL_FAILED"
+            };
+          }
+
+          const boundedOutput = toolCall?.function?.name === "read_file" && typeof output === "string"
+            ? output
+            : truncateToolOutput(output);
+          messages.push({
+            role: "tool",
+            tool_call_id: toolCall.id,
+            content: boundedOutput
+          });
+          observationResults.push({
+            source_call_id: toolCall.id,
+            content: boundedOutput
+          });
+        }
+      }
+
+      const metrics = createAtifMetrics(completion.usage);
+      appendAtifStep(trajectory, {
+        source: "agent",
+        model_name: completion.model,
+        message: String(assistantMessage.content || ""),
+        ...(completion.reasoningContent ? { reasoning_content: completion.reasoningContent } : {}),
+        ...(toolCalls.length > 0 ? {
+          tool_calls: toolCalls.map((toolCall) => ({
+            tool_call_id: toolCall.id,
+            function_name: toolCall?.function?.name || "unknown",
+            arguments: parseAtifToolArguments(toolCall)
+          })),
+          observation: { results: observationResults }
+        } : {}),
+        ...(metrics ? { metrics } : {}),
+        llm_call_count: 1,
+        extra: {
+          round: round + 1,
+          finish_reason: completion.finishReason
+        }
+      });
+      await repository.writeTrajectory(trajectory);
+
+      if (toolCalls.length === 0) {
+        break;
+      }
+    }
+
+    if (!state.noteMarkdown.trim()) {
+      throw new Error("AGENT_NOTE_NOT_WRITTEN");
+    }
+
+    state.noteMarkdown = normalizeGeneratedArticleMarkdown(state.noteMarkdown);
+
+    if (!hasRequiredArticleSummary(state.noteMarkdown)) {
+      throw new Error("ARTICLE_NOTE_SUMMARY_SECTION_MISSING");
+    }
+
+    const materializedEntities = new Map();
+
+    for (const staged of state.entities.values()) {
+      const entity = await repository.upsertEntity(staged);
+      materializedEntities.set(entity.id, entity);
+    }
+
+    const indexEntities = state.entityMentions.map((mention) => {
+      const entity = materializedEntities.get(mention.entityId);
+
+      return {
+        id: entity?.id || mention.entityId,
+        name: entity?.title || mention.entityId,
+        type: normalizeEntityType(entity?.type),
+        description: entity?.description || mention.role,
+        entityMarkdown: entity?.body || entity?.description || mention.role,
+        aliases: entity?.aliases || [],
+        entityCreatedAt: entity?.createdAt || "",
+        entityUpdatedAt: entity?.updatedAt || "",
+        entityLocked: entity?.locked === true,
+        role: mention.role,
+        importance: mention.importance
+      };
+    });
+
+    await repository.appendIndexingLog({
+      trajectoryId,
+      articleId: article.id,
+      startedAt: new Date(startedAt).toISOString(),
+      finishedAt: new Date().toISOString(),
+      model: state.model,
+      status: "ready",
+      toolCalls: state.toolCalls,
+      filesRead: state.filesRead,
+      searches: state.searches,
+      entityIds: indexEntities.map((entity) => entity.id)
+    });
+
+    finalizeAtifTrajectory(trajectory, "ready");
+    await repository.writeTrajectory(trajectory);
+
+    return {
+      markdown: state.noteMarkdown.trim(),
+      entities: indexEntities
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "ARTICLE_INDEX_FAILED";
+    appendAtifStep(trajectory, {
+      source: "system",
+      message: "Indexing run failed.",
+      observation: {
+        results: [{ content: message }]
+      },
+      extra: { event: "error" }
+    });
+    finalizeAtifTrajectory(trajectory, "failed", message);
+    await repository.writeTrajectory(trajectory).catch(() => undefined);
+    throw error;
+  }
 }
 
 function normalizeEntityType(value) {
@@ -3331,48 +4187,103 @@ function normalizeEntityType(value) {
   ].includes(value) ? value : "other";
 }
 
-function parseArticleEntities(outputText) {
-  const text = String(outputText || "").trim();
-  const jsonText = text.startsWith("[")
-    ? text
-    : (text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] || text.match(/\[[\s\S]*\]/)?.[0] || "[]");
+const trivialEntityNames = new Set([
+  "ai",
+  "article",
+  "author",
+  "content",
+  "concept",
+  "conclusion",
+  "data",
+  "design",
+  "example",
+  "framework",
+  "idea",
+  "introduction",
+  "method",
+  "model",
+  "paper",
+  "problem",
+  "process",
+  "reader",
+  "research",
+  "result",
+  "results",
+  "study",
+  "system",
+  "technology",
+  "文章",
+  "作者",
+  "内容",
+  "概念",
+  "结论",
+  "数据",
+  "设计",
+  "例子",
+  "示例",
+  "框架",
+  "想法",
+  "方法",
+  "模型",
+  "论文",
+  "问题",
+  "过程",
+  "读者",
+  "研究",
+  "结果",
+  "系统",
+  "技术"
+]);
 
-  let parsed = [];
+function normalizeEntityGraphKey(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .trim()
+    .toLocaleLowerCase("en-US")
+    .replace(/[\u2018\u2019\u201c\u201d]/g, "")
+    .replace(/\s+/g, " ");
+}
 
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    parsed = [];
-  }
+function isTrivialEntityName(value) {
+  const normalized = normalizeEntityGraphKey(value)
+    .replace(/^[\s.,:;!?()[\]{}'"`]+|[\s.,:;!?()[\]{}'"`]+$/g, "");
 
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-
-  const seen = new Set();
-
-  return parsed
-    .map((entity) => ({
-      id: createId("entity"),
-      name: truncatePayloadText(entity?.name, 120),
-      type: normalizeEntityType(entity?.type),
-      description: truncatePayloadText(entity?.description, 360)
-    }))
-    .filter((entity) => {
-      const key = entity.name.toLowerCase();
-
-      if (!entity.name || seen.has(key)) {
-        return false;
-      }
-
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 24);
+  return !normalized || trivialEntityNames.has(normalized);
 }
 
 function inferArticleKind({ title, url, readableText }) {
-  const sample = `${title || ""}\n${url || ""}\n${String(readableText || "").slice(0, 9000)}`.toLowerCase();
+  const source = String(readableText || "");
+  const sourceSample = `${source.slice(0, 36000)}\n${source.slice(-18000)}`.toLowerCase();
+  const sample = `${title || ""}\n${url || ""}\n${sourceSample}`.toLowerCase();
+  const paperUrlSignals = [
+    /arxiv\.org/,
+    /openreview\.net/,
+    /aclanthology\.org/,
+    /papernotes\.org/,
+    /proceedings\./,
+    /doi\.org/,
+    /papers\.nips\.cc/,
+    /ieeexplore\.ieee\.org/,
+    /dl\.acm\.org/
+  ];
+  const paperStructureSignals = [
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[.)]?\s*)?abstract(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[.)]?\s*)?introduction(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[.)]?\s*)?(references|bibliography)(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[.)]?\s*)?(method|methodology|approach)(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[.)]?\s*)?(experiment|experiments|evaluation)(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[.)]?\s*)?(conclusion|conclusions)(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[、.)]?\s*)?摘要(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[、.)]?\s*)?引言(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[、.)]?\s*)?参考文献(?:\s|[:：]|$)/,
+    /(^|\n)\s*(?:\d+(?:\.\d+)*[、.)]?\s*)?(方法|方法详解|实验|实验关键数据|结论|局限与展望)(?:\s|[:：]|$)/
+  ];
+  const paperStructureScore = paperStructureSignals.filter((pattern) => pattern.test(sourceSample)).length;
+
+  if (paperUrlSignals.some((pattern) => pattern.test(String(url || "").toLowerCase())) || paperStructureScore >= 4) {
+    return "paper";
+  }
+
   const researchSignals = [
     /\barxiv\b/,
     /\bopenreview\b/,
@@ -3392,188 +4303,6 @@ function inferArticleKind({ title, url, readableText }) {
   ];
 
   return researchSignals.some((pattern) => pattern.test(sample)) ? "research" : "general";
-}
-
-async function extractImportantEntitiesWithOpenAI({ article, sourceText }) {
-  const readableText = prepareArticleTextForAI(sourceText.readableText);
-  const output = await callOpenAIChat([
-    {
-      role: "system",
-      content: "你是 StarIsle 的文章 indexing 助手。你只输出 JSON，不输出 Markdown 或解释。"
-    },
-    {
-      role: "user",
-      content: [
-        "请从下面文章中提取最重要的 entities。Entity 可以是重要概念、方法、系统、项目、论文、人物、机构、数据集、模型、工具或技术术语。",
-        "",
-        "要求：",
-        "- 只提取真正重要的 entities。",
-        "- 不要提取普通词。",
-        "- 不要提取泛泛的词，例如 article、system、important、amount。",
-        "- 每个 entity 给出简短 description。",
-        "- 输出 JSON 数组，不要输出 Markdown。",
-        "",
-        "文章标题：",
-        article.title || sourceText.title || "",
-        "",
-        "文章正文：",
-        readableText,
-        "",
-        "输出格式：",
-        "[",
-        "  {",
-        "    \"name\": \"...\",",
-        "    \"type\": \"concept | method | system | paper | person | organization | dataset | model | tool | other\",",
-        "    \"description\": \"...\"",
-        "  }",
-        "]"
-      ].join("\n")
-    }
-  ]);
-
-  return parseArticleEntities(output);
-}
-
-async function generateArticleMarkdownWithOpenAI({ article, sourceText, entities }) {
-  const readableText = prepareArticleTextForAI(sourceText.readableText);
-  const entityText = entities.map((entity) =>
-    `${entity.name} (${entity.type})${entity.description ? `: ${entity.description}` : ""}`
-  ).join("\n");
-
-  return callOpenAIChat([
-    {
-      role: "system",
-      content: "你是 StarIsle 的文章阅读助手。你的任务不是写普通摘要，而是把文章变成用户之后可以回看的知识卡片。直接输出 Markdown。"
-    },
-    {
-      role: "user",
-      content: [
-        "请先判断文章类型：",
-        "- research：研究型文章。包括论文、技术研究博客、方法提出类文章、实验分析类文章、benchmark/evaluation 类文章。注意 research 不一定是 paper。",
-        "- general：一般文章，包括观点文章、新闻、教程、随笔、产品文章、经验分享等。",
-        "",
-        "然后根据文章类型生成 Markdown。",
-        "",
-        "通用要求：",
-        "- 生成一份从头到尾连续的 Markdown 文档，不要区分 Summary 和 Analysis。",
-        "- 无论文章属于哪种类型，正文开头都必须先输出一段话总结；这是必需内容，不能省略。",
-        "- 一段话总结必须只有一个自然段，不使用列表，具体概括文章的核心问题、主要观点或方法，以及最重要的结论。",
-        "- 一段话总结前不要添加 Summary、Analysis 或“一段话总结”标题；总结结束后空一行，再进入后续 Markdown 章节。",
-        "- 内容要具体，不要空泛。",
-        "- 不要把目录改写成总结。",
-        "- 不要编造文章没有的信息。",
-        "- 如果文章没有实验，不要硬编实验。",
-        "- 如果信息不足，请明确说明。",
-        "- 数学公式使用标准 LaTeX：行内公式用 $...$，独立公式用 $$...$$，不要用代码块包裹公式。",
-        "- 直接输出 Markdown，不要输出 JSON。",
-        "",
-        "文章标题：",
-        article.title || sourceText.title || "",
-        "",
-        "文章 URL：",
-        article.url || sourceText.url || "",
-        "",
-        "重要 entities：",
-        entityText || "无",
-        "",
-        "文章正文：",
-        readableText,
-        "",
-        "如果是 research 型文章，请使用这个框架：",
-        "",
-        "## 研究背景与动机",
-        "",
-        "## 方法详解",
-        "",
-        "需要尽量覆盖：",
-        "- 整体框架",
-        "- 关键设计",
-        "- 关键模块 / 机制",
-        "- 方法为什么可能有效",
-        "",
-        "## 实验与结果",
-        "",
-        "需要尽量覆盖：",
-        "- 数据集 / benchmark / 任务",
-        "- 关键数据",
-        "- 消融实验",
-        "- 关键发现",
-        "",
-        "如果文章没有实验，明确说明。",
-        "",
-        "## 亮点与洞察",
-        "",
-        "## 局限与展望",
-        "",
-        "## 相关工作与启发",
-        "",
-        "如果是 general 型文章，请使用这个框架：",
-        "",
-        "## 核心观点",
-        "",
-        "## 重要细节",
-        "",
-        "## 读完能带走什么",
-        "",
-        "## 可能的盲点",
-        "",
-        "## 延伸思考"
-      ].join("\n")
-    }
-  ]);
-}
-
-async function generateArticleQAMarkdownWithOpenAI({ article, sourceText, entities }) {
-  const readableText = prepareArticleTextForAI(sourceText.readableText);
-  const entityText = entities.map((entity) =>
-    `${entity.name} (${entity.type})${entity.description ? `: ${entity.description}` : ""}`
-  ).join("\n");
-
-  return callOpenAIChat([
-    {
-      role: "system",
-      content: "你是 StarIsle 的文章阅读助手。直接输出 Markdown。"
-    },
-    {
-      role: "user",
-      content: [
-        "请基于下面文章生成 3-6 个相关问题与回答，用来帮助用户进一步理解文章。",
-        "",
-        "要求：",
-        "- 问题要具体。",
-        "- 不要问“这篇文章讲了什么？”这种泛泛问题。",
-        "- 回答必须基于原文。",
-        "- 可以包含批判性问题。",
-        "- 可以包含后续阅读或研究启发。",
-        "- 数学公式使用标准 LaTeX：行内公式用 $...$，独立公式用 $$...$$，不要用代码块包裹公式。",
-        "- 直接输出 Markdown。",
-        "",
-        "文章标题：",
-        article.title || sourceText.title || "",
-        "",
-        "文章 URL：",
-        article.url || sourceText.url || "",
-        "",
-        "重要 entities：",
-        entityText || "无",
-        "",
-        "文章正文：",
-        readableText,
-        "",
-        "输出格式：",
-        "",
-        "## 相关问题与回答",
-        "",
-        "### Q1: ...",
-        "",
-        "A: ...",
-        "",
-        "### Q2: ...",
-        "",
-        "A: ..."
-      ].join("\n")
-    }
-  ]);
 }
 
 async function runArticleIndex(articleId) {
@@ -3602,8 +4331,6 @@ async function runArticleIndex(articleId) {
       sourceTextId: sourceText.id,
       entities: [],
       markdown: "",
-      contentNodes: [],
-      qaMarkdown: "",
       error: ""
     });
     await writeArtifactsStore(store);
@@ -3626,9 +4353,7 @@ async function runArticleIndex(articleId) {
       throw new Error("ARTICLE_TEXT_TOO_SHORT");
     }
 
-    const entities = await extractImportantEntitiesWithOpenAI({ article, sourceText });
-    const markdown = await generateArticleMarkdownWithOpenAI({ article, sourceText, entities });
-    const qaMarkdown = await generateArticleQAMarkdownWithOpenAI({ article, sourceText, entities });
+    const generated = await runArticleIndexAgent({ article, sourceText });
 
     store = await readArtifactsStore();
     updateArticleIndexRecord(store, articleId, {
@@ -3639,10 +4364,8 @@ async function runArticleIndex(articleId) {
         readableText: sourceText.readableText
       }),
       sourceTextId: sourceText.id,
-      entities,
-      markdown: markdown.trim(),
-      contentNodes: [],
-      qaMarkdown: qaMarkdown.trim(),
+      entities: generated.entities,
+      markdown: generated.markdown,
       error: ""
     });
     await writeArtifactsStore(store);
@@ -3654,6 +4377,13 @@ async function runArticleIndex(articleId) {
     return createArticleDetail(store, articleId);
   } catch (error) {
     const message = error instanceof Error ? error.message : "ARTICLE_INDEX_FAILED";
+
+    await getLibraryRepository().appendIndexingLog({
+      articleId,
+      finishedAt: new Date().toISOString(),
+      status: "failed",
+      error: message
+    }).catch(() => undefined);
 
     store = await readArtifactsStore();
     updateArticleIndexRecord(store, articleId, {
@@ -3696,20 +4426,6 @@ function generateArticleIndex(articleId) {
   return task;
 }
 
-function sanitizeArticleContentNodes(value) {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  const serialized = JSON.stringify(value);
-
-  if (serialized.length > 2_000_000) {
-    throw new Error("ARTICLE_CONTENT_TOO_LARGE");
-  }
-
-  return JSON.parse(serialized).slice(0, 1200);
-}
-
 async function updateArticleIndexContent(articleId, patch = {}) {
   const store = await readArtifactsStore();
   const article = findArticle(store, articleId);
@@ -3719,26 +4435,39 @@ async function updateArticleIndexContent(articleId, patch = {}) {
     throw new Error("ARTICLE_INDEX_MISSING");
   }
 
-  const hasContentNodes = Object.prototype.hasOwnProperty.call(patch, "contentNodes");
+  const hasMarkdown = Object.prototype.hasOwnProperty.call(patch, "markdown");
   const hasEntities = Object.prototype.hasOwnProperty.call(patch, "entities");
 
-  if (hasContentNodes) {
-    index.contentNodes = sanitizeArticleContentNodes(patch.contentNodes);
+  if (hasMarkdown) {
+    const markdown = String(patch.markdown || "").trim();
 
-    if (index.contentNodes.length > 0) {
-      index.markdown = "";
+    if (markdown.length > 180000) {
+      throw new Error("ARTICLE_CONTENT_TOO_LARGE");
     }
+
+    index.markdown = markdown;
   }
 
   if (hasEntities) {
     const seen = new Set();
+    const existingEntities = new Map(index.entities.map((entity) => [entity.id, entity]));
     index.entities = (Array.isArray(patch.entities) ? patch.entities : [])
-      .map((entity) => ({
-        id: truncatePayloadText(entity?.id, 160) || createId("entity"),
-        name: truncatePayloadText(entity?.name, 120),
-        type: normalizeEntityType(entity?.type),
-        description: truncatePayloadText(entity?.description, 360)
-      }))
+      .map((entity) => {
+        const id = truncatePayloadText(entity?.id, 160) || createId("entity");
+        const existing = existingEntities.get(id);
+
+        return {
+          id,
+          name: truncatePayloadText(entity?.name, 120),
+          type: normalizeEntityType(entity?.type),
+          description: truncatePayloadText(entity?.description || existing?.description, 360),
+          entityMarkdown: String(entity?.entityMarkdown || existing?.entityMarkdown || "").trim(),
+          aliases: Array.isArray(entity?.aliases) ? entity.aliases : existing?.aliases || [],
+          entityCreatedAt: entity?.entityCreatedAt || existing?.entityCreatedAt || "",
+          entityUpdatedAt: entity?.entityUpdatedAt || existing?.entityUpdatedAt || "",
+          entityLocked: entity?.entityLocked === true || existing?.entityLocked === true
+        };
+      })
       .filter((entity) => {
         const key = entity.name.trim().toLowerCase();
 
@@ -3755,6 +4484,122 @@ async function updateArticleIndexContent(articleId, patch = {}) {
   index.updatedAt = Date.now();
   await writeArtifactsStore(store);
   return createArticleDetail(store, articleId);
+}
+
+async function updateEntityMarkdownContent(entityId, nextMarkdown) {
+  const normalizedEntityId = truncatePayloadText(entityId, 160).trim();
+  const markdown = String(nextMarkdown || "").trim();
+
+  if (!normalizedEntityId) {
+    throw new Error("ENTITY_ID_MISSING");
+  }
+
+  if (markdown.length > 180000) {
+    throw new Error("ENTITY_CONTENT_TOO_LARGE");
+  }
+
+  const store = await readArtifactsStore();
+  const description = getLibraryRepository().firstParagraph(markdown);
+  const updatedAt = new Date().toISOString();
+  const matchingEntity = store.articleIndexes
+    .flatMap((index) => Array.isArray(index.entities) ? index.entities : [])
+    .find((entity) => entity.id === normalizedEntityId);
+
+  if (matchingEntity?.entityLocked === true) {
+    throw new Error("ENTITY_LOCKED");
+  }
+
+  let found = false;
+
+  for (const index of store.articleIndexes) {
+    let indexFound = false;
+    index.entities = (Array.isArray(index.entities) ? index.entities : []).map((entity) => {
+      if (entity.id !== normalizedEntityId) {
+        return entity;
+      }
+
+      found = true;
+      indexFound = true;
+      return {
+        ...entity,
+        description,
+        entityMarkdown: markdown,
+        entityUpdatedAt: updatedAt
+      };
+    });
+
+    if (indexFound) {
+      index.updatedAt = Date.now();
+    }
+  }
+
+  if (!found) {
+    throw new Error("ENTITY_MISSING");
+  }
+
+  await writeArtifactsStore(store);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { entityId: normalizedEntityId });
+  }
+
+  return {
+    id: normalizedEntityId,
+    description,
+    markdown
+  };
+}
+
+async function updateEntityTitleContent(entityId, nextTitle) {
+  const normalizedEntityId = truncatePayloadText(entityId, 160).trim();
+  const title = truncatePayloadText(nextTitle, 160).replace(/\s+/g, " ").trim();
+
+  if (!normalizedEntityId || !title) {
+    throw new Error("ENTITY_TITLE_INVALID");
+  }
+
+  const store = await readArtifactsStore();
+  const matchingEntity = store.articleIndexes
+    .flatMap((index) => Array.isArray(index.entities) ? index.entities : [])
+    .find((entity) => entity.id === normalizedEntityId);
+
+  if (!matchingEntity) {
+    throw new Error("ENTITY_MISSING");
+  }
+
+  if (matchingEntity.entityLocked === true) {
+    throw new Error("ENTITY_LOCKED");
+  }
+
+  const updatedAt = new Date().toISOString();
+
+  for (const index of store.articleIndexes) {
+    let indexFound = false;
+    index.entities = (Array.isArray(index.entities) ? index.entities : []).map((entity) => {
+      if (entity.id !== normalizedEntityId) {
+        return entity;
+      }
+
+      indexFound = true;
+      return {
+        ...entity,
+        name: title,
+        entityUpdatedAt: updatedAt
+      };
+    });
+
+    if (indexFound) {
+      index.updatedAt = Date.now();
+    }
+  }
+
+  await writeArtifactsStore(store);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { entityId: normalizedEntityId });
+  }
+
+  return { id: normalizedEntityId, title };
 }
 
 async function removeArticleCachedFiles(articleId) {
@@ -3800,6 +4645,7 @@ async function deleteArticleAndArtifacts(articleId) {
   store.articleIndexes = store.articleIndexes.filter((item) => item.articleId !== articleId);
 
   await writeArtifactsStore(store);
+  await getLibraryRepository().removeArticle(articleId);
   await removeArticleCachedFiles(articleId);
 
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -4071,6 +4917,26 @@ ipcMain.handle("settings:save-openai-model", async (_event, model) => {
   return {
     model: settings.openaiModel
   };
+});
+
+ipcMain.handle("library:open-folder", async () => {
+  const repository = getLibraryRepository();
+  await repository.ensureLibrary();
+  const error = await shell.openPath(repository.getRoot());
+
+  if (error) {
+    throw new Error(`LIBRARY_OPEN_FAILED:${error}`);
+  }
+
+  return { path: repository.getRoot() };
+});
+
+ipcMain.handle("trajectories:list", async (_event, limit = 100) => {
+  return getLibraryRepository().listTrajectories(Math.min(500, Math.max(1, Number(limit) || 100)));
+});
+
+ipcMain.handle("trajectories:get", async (_event, trajectoryId) => {
+  return getLibraryRepository().readTrajectory(truncatePayloadText(trajectoryId, 180));
 });
 
 ipcMain.handle("translation:get-settings", async () => {
@@ -4536,6 +5402,14 @@ ipcMain.handle("artifacts:update-index", async (_event, articleId, patch = {}) =
   return updateArticleIndexContent(truncatePayloadText(articleId, 160), patch);
 });
 
+ipcMain.handle("entities:update-markdown", async (_event, entityId, markdown) => {
+  return updateEntityMarkdownContent(entityId, markdown);
+});
+
+ipcMain.handle("entities:update-title", async (_event, entityId, title) => {
+  return updateEntityTitleContent(entityId, title);
+});
+
 ipcMain.handle("artifacts:delete-article", async (_event, articleId) => {
   return deleteArticleAndArtifacts(truncatePayloadText(articleId, 160));
 });
@@ -4543,12 +5417,23 @@ ipcMain.handle("artifacts:delete-article", async (_event, articleId) => {
 app.whenReady().then(() => {
   registerArticleImageProtocol();
   createMainWindow();
+  void startLibraryWatcher();
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createMainWindow();
     }
   });
+});
+
+app.on("before-quit", () => {
+  libraryWatcher?.close();
+  libraryWatcher = null;
+
+  if (libraryRefreshTimer) {
+    clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = null;
+  }
 });
 
 app.on("window-all-closed", () => {

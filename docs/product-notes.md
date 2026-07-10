@@ -174,7 +174,9 @@ Right AI panel:
 
 Collection surface:
 
-- Tabs are `Articles`, `Excerpts`, `Words`, `AI Chats`.
+- Tabs are `Articles`, `Graph`, `Excerpts`, `Words`. Saved AI chats remain associated with their source articles but no longer have a standalone Collection tab.
+- `Graph` derives a local article-entity bipartite graph from ready article indexes. Canonically matching entities merge across articles, making shared entities visible as article relationships without persisting a second graph store.
+- The graph uses Sigma.js for rendering and D3 Force for its force-directed simulation. A dragged node is fixed to the pointer with `fx`/`fy` while remaining part of the active simulation, so connected nodes respond in real time; releasing it removes the constraint and lets simulation alpha decay naturally to rest. The force balance follows Obsidian's center/repel/link/link-distance model with restrained repulsion, short links, stronger damping, and a stable compact Sigma world bounding box so dragging does not rescale the entire graph. Article nodes are larger, entity nodes are colored by type, and selecting a node emphasizes its one-hop neighborhood without moving the camera.
 - `Articles` shows local article image thumbnail, title, favicon/site, counts, and last-opened time.
 - Clicking an article opens a right-side `Article Detail` area instead of directly reopening the URL.
 - The detail area lives below the `Collection` header and `Articles / Excerpts / Words / AI Chats` tabs; those controls keep their normal styling.
@@ -190,14 +192,14 @@ Collection surface:
 - Right-clicking an article also offers `Delete article`. An in-app confirmation dialog warns that source text, indexes, entities, excerpts, words, AI chats, and local article media will be permanently removed together.
 - Ready Article Details place editable entity chips directly below the title and use one continuous BlockNote document without separate Summary or Analysis sections. Every generated document begins with a required one-paragraph summary, followed by the remaining Markdown sections. The Markdown is migrated once into persisted BlockNote nodes; formulas are stored as inline or block math nodes and rendered with KaTeX.
 - `Generate` extracts readable source text, saves one latest `articleSourceText`, then generates:
-  - important entities
+  - up to 12 high-signal entities; the prompt excludes generic topic words, incidental examples, shallow mentions, and inferred entities, and local post-processing removes common trivial names
   - markdown overview
   - related Q&A markdown
 - `articleIndexes` stores `pending`, `ready`, or `failed` status plus entities, editable `contentNodes`, Q&A, and error. Generated or legacy Markdown is only a one-time import source and is cleared after the nodes are persisted.
 - Active indexing tasks are tracked in the Electron main process. Article Detail reports `isIndexing`, so navigation away from Read does not turn a running task into a false "previous indexing did not finish" warning; persisted `pending` is treated as stale only when no live task exists.
 - Immersive translation processes up to 6 DOM blocks per request, then continues with subsequent batches through the existing automatic translation loop so the first translated content appears sooner.
 - Each in-flight translation block shows a small inline circular progress indicator at the end of its source paragraph; indicators are removed when translations apply, fail, or are cleared.
-- No chunks, embeddings, knowledge graph, related articles, re-index UI, or collection relationship graph in this version.
+- No chunks, embeddings, semantic similarity edges, graph database, or re-index UI in this version. Graph relationships currently come only from shared indexed entities.
 - `Excerpts`, `Words`, and `AI Chats` are global lists enriched with their source article.
 - Clicking non-article collection rows still reopens the source URL in `Read`.
 

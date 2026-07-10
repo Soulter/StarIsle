@@ -124,6 +124,11 @@ declare global {
       | "tool"
       | "other";
     description?: string;
+    entityMarkdown?: string;
+    aliases?: string[];
+    entityCreatedAt?: string;
+    entityUpdatedAt?: string;
+    entityLocked?: boolean;
   };
 
   type ArticleSourceText = {
@@ -146,18 +151,44 @@ declare global {
     id: string;
     articleId: string;
     status: "pending" | "ready" | "failed";
-    articleKind: "research" | "general";
+    articleKind: "paper" | "research" | "general";
     sourceTextId?: string;
     entities: ArticleEntity[];
     markdown: string;
-    contentNodes?: ArticleContentNode[];
-    qaMarkdown: string;
     error?: string;
     createdAt: number;
     updatedAt: number;
   };
 
-  type ArticleContentNode = Record<string, unknown>;
+  type KnowledgeGraphNode = {
+    id: string;
+    kind: "article" | "entity";
+    label: string;
+    articleId?: string;
+    entityId?: string;
+    url?: string;
+    siteName?: string;
+    entityType?: ArticleEntity["type"];
+    description?: string;
+    markdown?: string;
+    aliases?: string[];
+    entityCreatedAt?: string;
+    entityUpdatedAt?: string;
+    entityLocked?: boolean;
+    articleIds?: string[];
+    articleCount?: number;
+  };
+
+  type KnowledgeGraphEdge = {
+    id: string;
+    source: string;
+    target: string;
+  };
+
+  type KnowledgeGraph = {
+    nodes: KnowledgeGraphNode[];
+    edges: KnowledgeGraphEdge[];
+  };
 
   type ArticleDetail = {
     article: Article;
@@ -169,6 +200,7 @@ declare global {
       excerpts: ExcerptItem[];
       aiThreads: AIThread[];
     };
+    referencedBy: Article[];
   };
 
   type ArticleCoverCandidate = {
@@ -187,6 +219,7 @@ declare global {
     words: WordItem[];
     excerpts: ExcerptItem[];
     aiThreads: AIThread[];
+    knowledgeGraph: KnowledgeGraph;
     currentArticle: Article | null;
     currentArticleIndex: ArticleIndex | null;
     currentArticleArtifacts: {
@@ -209,6 +242,74 @@ declare global {
     targetLanguage: string;
   };
 
+  type TrajectorySummary = {
+    id: string;
+    schemaVersion: string;
+    articleId: string;
+    title: string;
+    status: string;
+    startedAt: string;
+    finishedAt: string;
+    model: string;
+    stepCount: number;
+    toolCallCount: number;
+    promptTokens: number;
+    completionTokens: number;
+  };
+
+  type AtifToolCall = {
+    tool_call_id: string;
+    function_name: string;
+    arguments: Record<string, unknown>;
+  };
+
+  type AtifStep = {
+    step_id: number;
+    timestamp?: string;
+    source: "system" | "user" | "agent";
+    model_name?: string;
+    message: string;
+    reasoning_content?: string;
+    tool_calls?: AtifToolCall[];
+    observation?: {
+      results: Array<{
+        source_call_id?: string;
+        content?: string;
+        extra?: Record<string, unknown>;
+      }>;
+    };
+    metrics?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      cached_tokens?: number;
+      cost_usd?: number;
+      extra?: Record<string, unknown>;
+    };
+    extra?: Record<string, unknown>;
+  };
+
+  type AgentTrajectory = {
+    schema_version: string;
+    session_id?: string;
+    trajectory_id: string;
+    agent: {
+      name: string;
+      version: string;
+      model_name?: string;
+      extra?: Record<string, unknown>;
+    };
+    steps: AtifStep[];
+    final_metrics?: {
+      total_prompt_tokens?: number;
+      total_completion_tokens?: number;
+      total_cached_tokens?: number;
+      total_cost_usd?: number;
+      total_steps?: number;
+      extra?: Record<string, unknown>;
+    };
+    extra?: Record<string, unknown>;
+  };
+
   interface Window {
     knowledgeBrowser?: {
       platform: NodeJS.Platform;
@@ -219,6 +320,24 @@ declare global {
         saveOpenAIBase: (apiBase: string) => Promise<{ apiBase: string }>;
         saveOpenAIModel?: (model: string) => Promise<{ model: string }>;
         clearOpenAIKey: () => Promise<{ hasKey: boolean }>;
+      };
+      library: {
+        openFolder: () => Promise<{ path: string }>;
+      };
+      entities: {
+        updateMarkdown: (entityId: string, markdown: string) => Promise<{
+          id: string;
+          description: string;
+          markdown: string;
+        }>;
+        updateTitle: (entityId: string, title: string) => Promise<{
+          id: string;
+          title: string;
+        }>;
+      };
+      trajectories: {
+        list: (limit?: number) => Promise<TrajectorySummary[]>;
+        get: (trajectoryId: string) => Promise<AgentTrajectory | null>;
       };
       browser: {
         open: (url: string) => Promise<void>;
@@ -287,11 +406,11 @@ declare global {
           mime: string;
         }) => Promise<Article>;
         updateIndex?: (articleId: string, patch: {
-          contentNodes?: ArticleContentNode[];
+          markdown?: string;
           entities?: ArticleEntity[];
         }) => Promise<ArticleDetail | null>;
         deleteArticle?: (articleId: string) => Promise<{ deleted: boolean; articleId: string }>;
-        onChanged: (listener: (payload: { articleId?: string }) => void) => () => void;
+        onChanged: (listener: (payload: { articleId?: string; entityId?: string }) => void) => () => void;
       };
     };
   }

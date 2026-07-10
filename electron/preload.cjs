@@ -10,6 +10,17 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     saveOpenAIModel: (model) => ipcRenderer.invoke("settings:save-openai-model", model),
     clearOpenAIKey: () => ipcRenderer.invoke("settings:clear-openai-key")
   },
+  library: {
+    openFolder: () => ipcRenderer.invoke("library:open-folder")
+  },
+  entities: {
+    updateMarkdown: (entityId, markdown) => ipcRenderer.invoke("entities:update-markdown", entityId, markdown),
+    updateTitle: (entityId, title) => ipcRenderer.invoke("entities:update-title", entityId, title)
+  },
+  trajectories: {
+    list: (limit) => ipcRenderer.invoke("trajectories:list", limit),
+    get: (trajectoryId) => ipcRenderer.invoke("trajectories:get", trajectoryId)
+  },
   browser: {
     open: (url) => ipcRenderer.invoke("browser:open", url),
     hide: () => ipcRenderer.invoke("browser:hide"),
