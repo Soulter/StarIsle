@@ -51,6 +51,7 @@ let libraryWatcher = null;
 let libraryRefreshTimer = null;
 const articleImageDownloads = new Set();
 const articleFaviconDownloads = new Set();
+const articleCoverSelections = new Set();
 const articleIndexTasks = new Map();
 
 function normalizeBoundsDimension(value) {
@@ -1053,6 +1054,108 @@ async function cacheArticleCoverCandidate(article, candidate) {
   }
 }
 
+async function collectArticleCoverCandidateMetadata(article) {
+  if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
+    try {
+      return await browserView.webContents.executeJavaScript(
+        `(${collectBrowserImageCandidates.toString()})()`,
+        true
+      );
+    } catch {
+      // Fall through to HTML extraction.
+    }
+  }
+
+  const html = await fetchArticleHtml(article.url);
+  return extractArticleImageCandidatesFromHtml(html, article.url);
+}
+
+async function ensureAutomaticArticleCover(article) {
+  if (!article?.id || article.imageIsManual || articleCoverSelections.has(article.id)) {
+    return false;
+  }
+
+  if (await articleImageFileExists(article)) {
+    return true;
+  }
+
+  articleCoverSelections.add(article.id);
+
+  try {
+    let rawCandidates = [];
+
+    try {
+      rawCandidates = await collectArticleCoverCandidateMetadata(article);
+    } catch {
+      rawCandidates = [];
+    }
+
+    const orderedCandidates = [];
+    const seen = new Set();
+
+    for (const candidate of [
+      ...(article.imageUrl ? [{ url: article.imageUrl, score: Number.MAX_SAFE_INTEGER }] : []),
+      ...rawCandidates
+    ]) {
+      if (!candidate?.url || seen.has(candidate.url)) {
+        continue;
+      }
+
+      seen.add(candidate.url);
+      orderedCandidates.push(candidate);
+
+      if (orderedCandidates.length >= 12) {
+        break;
+      }
+    }
+
+    if (orderedCandidates.length === 0) {
+      return false;
+    }
+
+    let selected = null;
+
+    for (let index = 0; index < orderedCandidates.length && !selected; index += 4) {
+      const cachedCandidates = await mapWithConcurrency(
+        orderedCandidates.slice(index, index + 4),
+        4,
+        (candidate) => cacheArticleCoverCandidate(article, candidate)
+      );
+      selected = cachedCandidates.find((candidate) => (
+        (!candidate.width || candidate.width >= 220) &&
+        (!candidate.height || candidate.height >= 120)
+      )) || cachedCandidates[0] || null;
+    }
+
+    if (!selected) {
+      return false;
+    }
+
+    const store = await readArtifactsStore();
+    const current = findArticle(store, article.id);
+
+    if (!current || current.imageIsManual) {
+      return false;
+    }
+
+    current.imageUrl = selected.url;
+    current.imageFileName = selected.fileName;
+    current.imagePath = path.join(getArticleImagesDir(), selected.fileName);
+    current.imageMime = selected.mime;
+    current.imageCapturedAt = Date.now();
+    current.imageIsManual = false;
+    await writeArtifactsStore(store);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("artifacts:changed", { articleId: current.id });
+    }
+
+    return true;
+  } finally {
+    articleCoverSelections.delete(article.id);
+  }
+}
+
 async function getArticleCoverCandidates(articleId) {
   const store = await readArtifactsStore();
   const article = findArticle(store, articleId);
@@ -1061,22 +1164,7 @@ async function getArticleCoverCandidates(articleId) {
     throw new Error("ARTICLE_MISSING");
   }
 
-  let rawCandidates = [];
-
-  if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
-    try {
-      rawCandidates = await browserView.webContents.executeJavaScript(
-        `(${collectBrowserImageCandidates.toString()})()`,
-        true
-      );
-    } catch {
-      const html = await fetchArticleHtml(article.url);
-      rawCandidates = extractArticleImageCandidatesFromHtml(html, article.url);
-    }
-  } else {
-    const html = await fetchArticleHtml(article.url);
-    rawCandidates = extractArticleImageCandidatesFromHtml(html, article.url);
-  }
+  const rawCandidates = await collectArticleCoverCandidateMetadata(article);
 
   const orderedCandidates = [];
   const seen = new Set();
@@ -1261,8 +1349,8 @@ async function createOrUpdateArticleForArtifact(url, metadata = {}) {
     imageUrl: pageMetadata.imageUrl || metadata.imageUrl
   });
 
-  if (article?.imageUrl) {
-    void downloadArticleImage(article, article.imageUrl);
+  if (article && !article.imageIsManual) {
+    await ensureAutomaticArticleCover(article);
   }
 
   if (article?.favicon) {

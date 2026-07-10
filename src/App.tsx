@@ -822,9 +822,21 @@ type HomePageProps = {
   onWallpaperSettingsChange: (settings: WallpaperSettings) => void;
 };
 
+const homeWelcomeQuestions = [
+  "What are you reading?",
+  "What caught your eye?",
+  "What are you curious about?",
+  "What would you like to explore today?",
+  "What are you diving into?",
+  "Found something worth reading?",
+  "Where are you wandering today?",
+  "What looks interesting today?"
+];
+
 function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpaperSettingsChange }: HomePageProps) {
   const [inputValue, setInputValue] = useState("");
   const [wallpaper, setWallpaper] = useState<HomeWallpaper | null>(null);
+  const [welcomeQuestion] = useState(() => homeWelcomeQuestions[Math.floor(Math.random() * homeWelcomeQuestions.length)]);
   const inputRef = useRef<HTMLInputElement>(null);
   const wallpaperUrl = wallpaperSettings.enabled
     ? wallpaperSettings.source === "local"
@@ -988,7 +1000,7 @@ function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpap
       ) : null}
 
       <div className="home-page__center">
-        {!wallpaperUrl ? <h1 className="welcome">What are we reading?</h1> : null}
+        {!wallpaperUrl ? <h1 className="welcome">{welcomeQuestion}</h1> : null}
 
         <Omnibox
           inputRef={inputRef}
