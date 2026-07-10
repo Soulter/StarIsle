@@ -155,6 +155,7 @@ declare global {
     sourceTextId?: string;
     entities: ArticleEntity[];
     markdown: string;
+    qaMarkdown: string;
     error?: string;
     createdAt: number;
     updatedAt: number;

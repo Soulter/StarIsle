@@ -77,6 +77,7 @@ StarIsle Library/
       meta.json
       source.txt
       note.md
+      qa.md
       artifacts.json
   entities/
     <entityId>.md
@@ -147,7 +148,14 @@ Library 默认位于 Electron `userData` 下。设置页提供 `Open Library Fol
 [另一篇相关文章](../article_02/note.md)
 ```
 
-### 5.4 `artifacts.json`
+### 5.4 `qa.md`
+
+- 保存与当前文章配套的 3–6 组具体问题与回答。
+- 必须以 `## 相关问题与回答` 开始，问题使用 H3，回答使用普通 Markdown 正文。
+- 问题避免“文章讲了什么”一类泛问；回答必须忠实于 `source.txt`，不补充原文没有支持的事实。
+- 与 `note.md` 一样支持公式渲染，并可在文章详情中直接编辑。
+
+### 5.5 `artifacts.json`
 
 保存只属于当前文章的结构化产物。
 
@@ -172,19 +180,19 @@ Library 默认位于 Electron `userData` 下。设置页提供 `Open Library Fol
 - Entity Mention 不保存 `exact/prefix/suffix` 证据。
 - 用户摘录和单词来源仍可保留 TextQuoteSelector 风格的 `exact/prefix/suffix`，用于页面变化后的重新定位。
 
-### 5.5 `wordbook.json`
+### 5.6 `wordbook.json`
 
 保存全局去重后的单词信息，例如标准词形、音标和中文释义。文章中的原句、URL、标题与定位信息放在该文章的 `artifacts.json.wordOccurrences` 中。
 
-### 5.6 `relations.json`
+### 5.7 `relations.json`
 
 保存无法从 Markdown 链接或 Entity Mention 直接推导的显式关系。首版保持最小化，避免提前构建复杂 Claim Graph。
 
-### 5.7 `indexing-log.jsonl`
+### 5.8 `indexing-log.jsonl`
 
 每行记录一次 Indexing 任务的轻量摘要，包括 Trajectory ID、文章 ID、开始/结束时间、模型、工具调用次数、读取过的相关文章、Entity 决策、状态与错误摘要。它用于快速检索，不承载完整运行历史。
 
-### 5.8 `trajectories/<trajectoryId>.json`
+### 5.9 `trajectories/<trajectoryId>.json`
 
 - 使用 Harbor Agent Trajectory Interchange Format `ATIF-v1.7`。
 - 保存 System/User Step，以及每次 LLM 推理对应的 Agent Step。
@@ -301,7 +309,7 @@ Graph、搜索和内部链接解析时必须先解析 Redirect，最终只展示
 
 - `grep(pattern, path?, glob?, options?)`：使用 `ripgrep` 搜索 Library 内文本文件。
 - `read_file(path, range?)`：最多返回 800 行正文，并在结尾以纯文本提示当前行范围、总行数和继续读取所需的 `start_line`；不返回 JSON 包装。
-- `write_current_note(markdown)`：写当前文章的 `note.md` 草稿。
+- `write_current_note(markdown, qa_markdown)`：一次写入当前文章的 `note.md` 与 `qa.md` 草稿。
 - `edit_current_note(old_text, new_text)`：通过唯一的精确文本替换修改当前文章笔记。
 - `create_entity(payload)`：根据当前文章创建一个 Entity Markdown；首版不负责复用和合并。
 - `submit_index(payload)`：提交 Entity Mention、任务摘要与最终状态。
@@ -440,6 +448,7 @@ Main Process 维护 Library 索引缓存，并监听文件变化。外部工具�
 ### 13.2 文章笔记
 
 - 所有成功 Indexing 的文章都以 `## 一段话总结` 和一个完整自然段开头，且不包含 H1。
+- 所有成功 Indexing 的文章都有 `qa.md`，包含 3–6 组忠实原文的具体问题与回答。
 - 编辑并保存标题、列表、引用、公式和内部链接后，重新打开内容不丢失。
 - Indexing 新文章不会改变任何旧文章的 `note.md` 修改时间或内容。
 

@@ -1596,6 +1596,7 @@ function updateArticleIndexRecord(store, articleId, patch) {
         sourceTextId: "",
         entities: [],
         markdown: "",
+        qaMarkdown: "",
         createdAt: now,
         updatedAt: now,
         ...patch
@@ -3616,14 +3617,15 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
     type: "function",
     function: {
       name: "write_current_note",
-      description: "Replace the current article note draft with complete Markdown. It must start with '## 一段话总结' followed by one substantial multi-sentence paragraph, and must not contain an H1. This tool can only target the article currently being indexed.",
+      description: "Write both current-article Markdown artifacts in one call: note.md and qa.md. The note must start with '## 一段话总结'. The Q&A must start with '## 相关问题与回答' and contain 3-6 specific, source-grounded question-and-answer pairs. Neither document may contain an H1.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
-          markdown: { type: "string" }
+          markdown: { type: "string", description: "The complete article knowledge note." },
+          qa_markdown: { type: "string", description: "Three to six related questions and source-grounded answers." }
         },
-        required: ["markdown"]
+        required: ["markdown", "qa_markdown"]
       }
     }
   },
@@ -3647,7 +3649,7 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
     type: "function",
     function: {
       name: "submit_index",
-      description: "Finish indexing after the note is written. Include only high-signal entity mentions created during this run.",
+      description: "Finish indexing after both note.md and qa.md are written. Include only high-signal entity mentions created during this run.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -3835,7 +3837,7 @@ function createIndexAgentSystemPrompt() {
     "The current source.txt is the factual authority for this article. Never invent, infer as fact, or import claims that are absent from it.",
     "A heading or title must remain a heading or title in meaning. Never replace it with a summary of the section below it.",
     "Read the current source file before writing. You may use grep to find and read a small number of genuinely related article notes.",
-    "Old article notes are read-only context. Never attempt to rewrite them. Only write the current note and stage entities touched by this article.",
+    "Old article notes are read-only context. Never attempt to rewrite them. Only write the current note, current Q&A, and stage entities touched by this article.",
     "Never output an H1 heading. The highest allowed Markdown heading is H2 (##), because the application already displays the article title.",
     "Every note must start with the exact heading '## 一段话总结', followed by one substantial natural paragraph. The paragraph may contain multiple sentences; it must not be reduced to a one-sentence slogan or split into a list.",
     "The summary paragraph should synthesize the problem, motivation, proposed approach, core mechanism, strongest source-supported evidence, and practical takeaway when those elements exist. Do not merely paraphrase the title or abstract.",
@@ -3844,13 +3846,15 @@ function createIndexAgentSystemPrompt() {
     "Before drafting an academic paper note, inspect the source beyond the abstract. Use read_file continuations and grep as needed to locate and read the method, experiments or evaluation, results, ablations, limitations, and conclusion. Omit unsupported sections instead of filling them with generic prose.",
     "For an academic paper, explain the problem setting, novelty, mechanism, experimental setup, baselines, metrics, quantitative results, ablations, and limitations only when supported by the source. Prefer a compact Markdown table for important quantitative comparisons. Never invent a missing number, baseline, dataset, or experiment.",
     "For non-paper documents, after '## 一段话总结' use a free Markdown structure suited to the source instead of forcing the academic-paper template.",
+    "Also generate qa.md in the target language. It must start with the exact heading '## 相关问题与回答' and contain 3-6 H3 questions, each followed by a direct, substantive answer grounded in source.txt.",
+    "Q&A questions must be specific and useful for deeper understanding. Avoid generic prompts such as asking what the article is about. Include critical, limitation, implication, or follow-up questions only when the source provides enough evidence to answer faithfully.",
     "Use $...$ and $$...$$ for math. Preserve established technical terms, model names, APIs, paper titles, commands, and acronyms in their original language when that is clearer.",
     "Cross-article links are optional. Include at most two, only when a previously indexed article directly extends, contrasts with, depends on, or materially clarifies the current one.",
     "Do not add a bibliography, citation numbering, or academic-style references. Mention a related note naturally in the prose using its relative Markdown path.",
     "Extract zero to twelve high-signal entities. Exclude generic nouns, broad themes, section labels, incidental examples, and entities not explicitly supported by the source.",
     "Entity lookup, deduplication, and merging are disabled in this version. Do not search the entity registry. Create records only for explicit high-signal entities in the current article.",
     "An entity Markdown body is a concise reusable explanation of the entity. A mention role explains only how it functions in the current article.",
-    "Use tools deliberately, keep reads bounded, write the complete current note, then call submit_index."
+    "Use tools deliberately, keep reads bounded, write the complete current note and Q&A together with write_current_note, then call submit_index."
   ].join("\n");
 }
 
@@ -3877,6 +3881,12 @@ function normalizeGeneratedArticleMarkdown(markdown) {
 
 function hasRequiredArticleSummary(markdown) {
   return /^## 一段话总结[ \t]*\n+(?![ \t]*(?:[-*+]\s|\d+[.)]\s))[ \t]*\S/.test(String(markdown || "").trim());
+}
+
+function hasRequiredArticleQA(markdown) {
+  const text = String(markdown || "").trim();
+  const questionCount = (text.match(/^###\s+(?:Q\d+[:：]?\s*)?\S.+$/gm) || []).length;
+  return /^## 相关问题与回答[ \t]*$/m.test(text) && questionCount >= 3;
 }
 
 async function executeIndexAgentTool({ toolCall, state, articleId }) {
@@ -3919,6 +3929,7 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
 
   if (name === "write_current_note") {
     const markdown = normalizeGeneratedArticleMarkdown(input.markdown);
+    const qaMarkdown = normalizeGeneratedArticleMarkdown(input.qa_markdown);
 
     if (!markdown) {
       throw new Error("ARTICLE_NOTE_EMPTY");
@@ -3932,9 +3943,26 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
       throw new Error("ARTICLE_NOTE_TOO_LARGE");
     }
 
+    if (!hasRequiredArticleQA(qaMarkdown)) {
+      throw new Error("ARTICLE_QA_FORMAT_INVALID");
+    }
+
+    if (qaMarkdown.length > 60000) {
+      throw new Error("ARTICLE_QA_TOO_LARGE");
+    }
+
     state.noteMarkdown = markdown;
-    await getLibraryRepository().writeArticleNote(articleId, markdown);
-    return { written: true, characters: markdown.length, path: `articles/${articleId}/note.md` };
+    state.qaMarkdown = qaMarkdown;
+    await Promise.all([
+      getLibraryRepository().writeArticleNote(articleId, markdown),
+      getLibraryRepository().writeArticleQA(articleId, qaMarkdown)
+    ]);
+    return {
+      written: true,
+      noteCharacters: markdown.length,
+      qaCharacters: qaMarkdown.length,
+      paths: [`articles/${articleId}/note.md`, `articles/${articleId}/qa.md`]
+    };
   }
 
   if (name === "edit_current_note") {
@@ -3969,6 +3997,10 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
   if (name === "submit_index") {
     if (!state.noteMarkdown.trim()) {
       throw new Error("ARTICLE_NOTE_MISSING");
+    }
+
+    if (!hasRequiredArticleQA(state.qaMarkdown)) {
+      throw new Error("ARTICLE_QA_MISSING");
     }
 
     state.entityMentions = (Array.isArray(input.entity_mentions) ? input.entity_mentions : [])
@@ -4057,6 +4089,7 @@ async function runArticleIndexAgent({ article, sourceText }) {
   });
   const state = {
     noteMarkdown: "",
+    qaMarkdown: "",
     entities: new Map(),
     entityMentions: [],
     submitted: false,
@@ -4074,6 +4107,7 @@ async function runArticleIndexAgent({ article, sourceText }) {
     `Knowledge note target language: ${translationSettings.targetLanguage}`,
     `Current source file: ${currentSourcePath}`,
     `Current note file: articles/${article.id}/note.md`,
+    `Current Q&A file: articles/${article.id}/qa.md`,
     "Begin by reading the source. Do not search or merge existing entities. Use grep on old article notes only when it may reveal a genuinely strong relation."
   ].join("\n");
   const messages = [
@@ -4199,6 +4233,10 @@ async function runArticleIndexAgent({ article, sourceText }) {
       throw new Error("ARTICLE_NOTE_SUMMARY_SECTION_MISSING");
     }
 
+    if (!hasRequiredArticleQA(state.qaMarkdown)) {
+      throw new Error("ARTICLE_QA_MISSING");
+    }
+
     const materializedEntities = new Map();
 
     for (const staged of state.entities.values()) {
@@ -4242,6 +4280,7 @@ async function runArticleIndexAgent({ article, sourceText }) {
 
     return {
       markdown: state.noteMarkdown.trim(),
+      qaMarkdown: state.qaMarkdown.trim(),
       entities: indexEntities
     };
   } catch (error) {
@@ -4419,6 +4458,7 @@ async function runArticleIndex(articleId) {
       sourceTextId: sourceText.id,
       entities: [],
       markdown: "",
+      qaMarkdown: "",
       error: ""
     });
     await writeArtifactsStore(store);
@@ -4454,6 +4494,7 @@ async function runArticleIndex(articleId) {
       sourceTextId: sourceText.id,
       entities: generated.entities,
       markdown: generated.markdown,
+      qaMarkdown: generated.qaMarkdown,
       error: ""
     });
     await writeArtifactsStore(store);
@@ -4524,6 +4565,7 @@ async function updateArticleIndexContent(articleId, patch = {}) {
   }
 
   const hasMarkdown = Object.prototype.hasOwnProperty.call(patch, "markdown");
+  const hasQAMarkdown = Object.prototype.hasOwnProperty.call(patch, "qaMarkdown");
   const hasEntities = Object.prototype.hasOwnProperty.call(patch, "entities");
 
   if (hasMarkdown) {
@@ -4534,6 +4576,16 @@ async function updateArticleIndexContent(articleId, patch = {}) {
     }
 
     index.markdown = markdown;
+  }
+
+  if (hasQAMarkdown) {
+    const qaMarkdown = String(patch.qaMarkdown || "").trim();
+
+    if (qaMarkdown.length > 60000) {
+      throw new Error("ARTICLE_QA_TOO_LARGE");
+    }
+
+    index.qaMarkdown = qaMarkdown;
   }
 
   if (hasEntities) {

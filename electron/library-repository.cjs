@@ -434,6 +434,7 @@ function createLibraryRepository(getRootPath) {
       const artifacts = await readJson(path.join(articleDir, "artifacts.json"), {});
       const sourceText = await readText(path.join(articleDir, "source.txt"));
       const noteMarkdown = await readText(path.join(articleDir, "note.md"));
+      const qaMarkdown = await readText(path.join(articleDir, "qa.md"));
       const createdAt = normalizeTimestamp(meta.createdAt);
       const updatedAt = normalizeTimestamp(meta.updatedAt, createdAt);
       const article = {
@@ -499,6 +500,7 @@ function createLibraryRepository(getRootPath) {
           sourceTextId: meta.source?.id || `source_${articleId}`,
           entities: indexEntities,
           markdown: noteMarkdown.trim(),
+          qaMarkdown: qaMarkdown.trim(),
           error: meta.index?.error || "",
           createdAt: normalizeTimestamp(meta.index?.createdAt, createdAt),
           updatedAt: normalizeTimestamp(meta.index?.updatedAt, updatedAt)
@@ -586,6 +588,7 @@ function createLibraryRepository(getRootPath) {
         atomicWriteJson(path.join(articleDir, "meta.json"), meta),
         atomicWriteFile(path.join(articleDir, "source.txt"), source?.readableText || ""),
         atomicWriteFile(path.join(articleDir, "note.md"), index?.markdown ? `${String(index.markdown).trim()}\n` : ""),
+        atomicWriteFile(path.join(articleDir, "qa.md"), index?.qaMarkdown ? `${String(index.qaMarkdown).trim()}\n` : ""),
         atomicWriteJson(path.join(articleDir, "artifacts.json"), {
           entityMentions,
           excerpts,
@@ -624,6 +627,12 @@ function createLibraryRepository(getRootPath) {
     const articleDir = getArticleDir(articleId);
     await fs.mkdir(articleDir, { recursive: true });
     await atomicWriteFile(path.join(articleDir, "note.md"), markdown ? `${String(markdown).trim()}\n` : "");
+  }
+
+  async function writeArticleQA(articleId, markdown) {
+    const articleDir = getArticleDir(articleId);
+    await fs.mkdir(articleDir, { recursive: true });
+    await atomicWriteFile(path.join(articleDir, "qa.md"), markdown ? `${String(markdown).trim()}\n` : "");
   }
 
   async function appendIndexingLog(record) {
@@ -706,6 +715,7 @@ function createLibraryRepository(getRootPath) {
     upsertEntity,
     writeEntityRedirect,
     writeArticleNote,
+    writeArticleQA,
     removeArticle,
     appendIndexingLog,
     writeTrajectory,

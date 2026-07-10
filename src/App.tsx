@@ -1082,6 +1082,7 @@ type CollectionPageProps = {
 
 type ArticleIndexEditPatch = {
   markdown?: string;
+  qaMarkdown?: string;
   entities?: ArticleEntity[];
 };
 
@@ -2116,6 +2117,17 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
                     onOpenArticle={onOpenArticle}
                   />
                 </section>
+
+                {index.qaMarkdown ? (
+                  <CollapsibleDetail title="Questions & Answers">
+                    <ArticleBlockEditor
+                      key={`${article.id}-qa`}
+                      markdown={index.qaMarkdown}
+                      onCommit={(qaMarkdown) => onUpdateIndex({ qaMarkdown })}
+                      onOpenArticle={onOpenArticle}
+                    />
+                  </CollapsibleDetail>
+                ) : null}
 
                 {detail.referencedBy.length > 0 ? (
                   <section className="article-backlinks" aria-labelledby={`article-backlinks-${article.id}`}>
