@@ -43,6 +43,7 @@ let aiPanelOpen = false;
 let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let toolbarHeight = TOOLBAR_HEIGHT;
 let browserBoundsOverride = null;
+let browserBoundsAnimationTimer = null;
 let settingsCache = null;
 let dictionaryCache = null;
 let artifactsCache = null;
@@ -56,6 +57,81 @@ const articleIndexTasks = new Map();
 
 function normalizeBoundsDimension(value) {
   return Math.max(0, Math.floor(value));
+}
+
+function stopBrowserBoundsAnimation() {
+  if (browserBoundsAnimationTimer !== null) {
+    clearTimeout(browserBoundsAnimationTimer);
+    browserBoundsAnimationTimer = null;
+  }
+}
+
+function normalizeBrowserBounds(bounds) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  const [windowWidth, windowHeight] = mainWindow.getContentSize();
+  const x = Math.min(normalizeBoundsDimension(bounds?.x), windowWidth);
+  const y = Math.min(normalizeBoundsDimension(bounds?.y), windowHeight);
+
+  return {
+    x,
+    y,
+    width: Math.min(normalizeBoundsDimension(bounds?.width), windowWidth - x),
+    height: Math.min(normalizeBoundsDimension(bounds?.height), windowHeight - y)
+  };
+}
+
+function animateBrowserBounds(targetBounds, duration = 520) {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return;
+  }
+
+  const target = normalizeBrowserBounds(targetBounds);
+
+  if (!target) {
+    return;
+  }
+
+  browserVisible = true;
+  browserView.setVisible(true);
+  stopBrowserBoundsAnimation();
+  const start = browserView.getBounds();
+  const startedAt = performance.now();
+  const animationDuration = Math.min(900, Math.max(180, Number(duration) || 520));
+  const previewWasEnabled = Boolean(browserBoundsOverride);
+  browserBoundsOverride = target;
+
+  if (previewWasEnabled !== Boolean(browserBoundsOverride)) {
+    void syncBrowserPreviewCloseButton();
+  }
+
+  const tick = () => {
+    if (!browserView || browserView.webContents.isDestroyed()) {
+      browserBoundsAnimationTimer = null;
+      return;
+    }
+
+    const progress = Math.min(1, (performance.now() - startedAt) / animationDuration);
+    const eased = 1 - Math.pow(1 - progress, 4);
+    const interpolate = (from, to) => Math.round(from + (to - from) * eased);
+    browserView.setBounds({
+      x: interpolate(start.x, target.x),
+      y: interpolate(start.y, target.y),
+      width: interpolate(start.width, target.width),
+      height: interpolate(start.height, target.height)
+    });
+
+    if (progress < 1) {
+      browserBoundsAnimationTimer = setTimeout(tick, 16);
+    } else {
+      browserBoundsAnimationTimer = null;
+      browserView.setBounds(target);
+    }
+  };
+
+  tick();
 }
 
 function getSettingsPath() {
@@ -2127,6 +2203,10 @@ function updateBrowserBounds() {
     return;
   }
 
+  if (browserBoundsAnimationTimer !== null) {
+    return;
+  }
+
   const [width, height] = mainWindow.getContentSize();
 
   if (browserBoundsOverride) {
@@ -2244,18 +2324,21 @@ function setBrowserPreviewCloseButton(enabled) {
     return true;
   }
 
-  if (existing) {
+  if (existing?.dataset.controlsVersion === "2") {
     return true;
   }
 
+  existing?.remove();
+
   const host = document.createElement("div");
   host.id = hostId;
+  host.dataset.controlsVersion = "2";
   host.style.cssText = [
     "position:fixed!important",
     "top:23px!important",
     "right:12px!important",
     "z-index:2147483647!important",
-    "width:38px!important",
+    "width:82px!important",
     "height:38px!important",
     "pointer-events:auto!important"
   ].join(";");
@@ -2263,6 +2346,11 @@ function setBrowserPreviewCloseButton(enabled) {
   const shadow = host.attachShadow({ mode: "closed" });
   const style = document.createElement("style");
   style.textContent = `
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
     button {
       display: grid;
       place-items: center;
@@ -2301,15 +2389,26 @@ function setBrowserPreviewCloseButton(enabled) {
       stroke-linejoin: round;
     }
   `;
-  const button = document.createElement("button");
-  button.type = "button";
-  button.title = "Close original article";
-  button.setAttribute("aria-label", "Close original article");
-  button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>';
-  button.addEventListener("click", () => {
+  const controls = document.createElement("div");
+  controls.className = "controls";
+  const expandButton = document.createElement("button");
+  expandButton.type = "button";
+  expandButton.title = "Open in Read";
+  expandButton.setAttribute("aria-label", "Open in Read");
+  expandButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5"></path><path d="M16 3h5v5"></path><path d="M8 21H3v-5"></path><path d="M16 21h5v-5"></path></svg>';
+  expandButton.addEventListener("click", () => {
+    window.__knowledgeSelection?.expandPreview?.();
+  });
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.title = "Close original article";
+  closeButton.setAttribute("aria-label", "Close original article");
+  closeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>';
+  closeButton.addEventListener("click", () => {
     window.__knowledgeSelection?.closePreview?.();
   });
-  shadow.append(style, button);
+  controls.append(expandButton, closeButton);
+  shadow.append(style, controls);
   document.documentElement.appendChild(host);
   return true;
 }
@@ -4921,6 +5020,7 @@ ipcMain.handle("browser:open", async (_event, url) => {
 });
 
 ipcMain.handle("browser:hide", () => {
+  stopBrowserBoundsAnimation();
   browserVisible = false;
 
   if (browserView) {
@@ -5093,6 +5193,7 @@ ipcMain.handle("browser:set-layout", (_event, layout) => {
 });
 
 ipcMain.handle("browser:set-bounds", (_event, bounds) => {
+  stopBrowserBoundsAnimation();
   const previewWasEnabled = Boolean(browserBoundsOverride);
 
   if (bounds === null) {
@@ -5118,6 +5219,54 @@ ipcMain.handle("browser:set-bounds", (_event, bounds) => {
   }
 });
 
+ipcMain.handle("browser:animate-bounds", (_event, bounds, duration) => {
+  if (
+    Number.isFinite(bounds?.x) &&
+    Number.isFinite(bounds?.y) &&
+    Number.isFinite(bounds?.width) &&
+    Number.isFinite(bounds?.height)
+  ) {
+    animateBrowserBounds(bounds, duration);
+  }
+});
+
+ipcMain.handle("browser:get-bounds", () => {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return null;
+  }
+
+  return browserView.getBounds();
+});
+
+ipcMain.on("browser:set-bounds-frame", (event, bounds) => {
+  if (
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    event.sender !== mainWindow.webContents ||
+    !browserView ||
+    browserView.webContents.isDestroyed()
+  ) {
+    return;
+  }
+
+  const nextBounds = normalizeBrowserBounds(bounds);
+
+  if (!nextBounds) {
+    return;
+  }
+
+  const previewWasEnabled = Boolean(browserBoundsOverride);
+  stopBrowserBoundsAnimation();
+  browserVisible = true;
+  browserBoundsOverride = nextBounds;
+  browserView.setVisible(true);
+  browserView.setBounds(nextBounds);
+
+  if (previewWasEnabled !== Boolean(browserBoundsOverride)) {
+    void syncBrowserPreviewCloseButton();
+  }
+});
+
 ipcMain.on("browser:close-preview", (event) => {
   if (
     browserBoundsOverride &&
@@ -5127,6 +5276,18 @@ ipcMain.on("browser:close-preview", (event) => {
     !mainWindow.isDestroyed()
   ) {
     mainWindow.webContents.send("browser:preview-close");
+  }
+});
+
+ipcMain.on("browser:expand-preview", (event) => {
+  if (
+    browserBoundsOverride &&
+    browserView &&
+    event.sender === browserView.webContents &&
+    mainWindow &&
+    !mainWindow.isDestroyed()
+  ) {
+    mainWindow.webContents.send("browser:preview-expand");
   }
 });
 

@@ -29,6 +29,9 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     setPanelOpen: (open) => ipcRenderer.invoke("browser:set-panel-open", open),
     setLayout: (layout) => ipcRenderer.invoke("browser:set-layout", layout),
     setBounds: (bounds) => ipcRenderer.invoke("browser:set-bounds", bounds),
+    animateBounds: (bounds, duration) => ipcRenderer.invoke("browser:animate-bounds", bounds, duration),
+    getBounds: () => ipcRenderer.invoke("browser:get-bounds"),
+    setBoundsFrame: (bounds) => ipcRenderer.send("browser:set-bounds-frame", bounds),
     goBack: () => ipcRenderer.invoke("browser:go-back"),
     goForward: () => ipcRenderer.invoke("browser:go-forward"),
     reload: () => ipcRenderer.invoke("browser:reload"),
@@ -38,6 +41,12 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
       ipcRenderer.on("browser:preview-close", wrapped);
 
       return () => ipcRenderer.removeListener("browser:preview-close", wrapped);
+    },
+    onPreviewExpand: (listener) => {
+      const wrapped = () => listener();
+      ipcRenderer.on("browser:preview-expand", wrapped);
+
+      return () => ipcRenderer.removeListener("browser:preview-expand", wrapped);
     },
     onState: (listener) => {
       const wrapped = (_event, state) => listener(state);

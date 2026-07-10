@@ -18,6 +18,7 @@ import {
   BookOpen,
   Bot,
   Check,
+  ChevronRight,
   Compass,
   FileText,
   FolderOpen,
@@ -55,8 +56,9 @@ import "@react-sigma/core/lib/style.css";
 import "katex/dist/katex.min.css";
 import { normalizeInputToUrl } from "./lib/url";
 
-type ReadRoute = { name: "home" } | { name: "browser"; url: string };
-type AppRoute = ReadRoute | { name: "collection" } | { name: "explore" } | { name: "settings" };
+type ReadRoute = { name: "home" } | { name: "browser"; url: string; revealToolbar?: boolean };
+type CollectionRoute = { name: "collection"; articleId?: string; sourcePreviewUrl?: string };
+type AppRoute = ReadRoute | CollectionRoute | { name: "explore" } | { name: "settings" };
 type CollectionTab = "articles" | "graph" | "excerpts" | "words";
 type PanelTab = "assistant" | "excerpts" | "history";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
@@ -687,10 +689,12 @@ function App() {
   }, [route.name]);
 
   useEffect(() => {
-    if (route.name !== "browser") {
+    const collectionKeepsBrowser = route.name === "collection" && Boolean(route.sourcePreviewUrl);
+
+    if (route.name !== "browser" && !collectionKeepsBrowser) {
       window.knowledgeBrowser?.browser.hide();
     }
-  }, [route.name]);
+  }, [route]);
 
   function rememberRecentPage(url: string, pageTitle = "") {
     let parsedUrl: URL;
@@ -757,6 +761,7 @@ function App() {
       ) : route.name === "browser" ? (
         <BrowserPage
           initialUrl={route.url}
+          revealToolbar={route.revealToolbar === true}
           translationSettings={translationSettings}
           onHome={goHome}
           onOpenUrl={openUrl}
@@ -764,11 +769,21 @@ function App() {
             setLastReadRoute({ name: "browser", url });
             rememberRecentPage(url, title);
           }}
+          onOpenCollectedArticle={(articleId, sourcePreviewUrl) => setRoute({ name: "collection", articleId, sourcePreviewUrl })}
           onShowNotice={setNotice}
           notice={notice}
         />
       ) : route.name === "collection" ? (
-        <CollectionPage onOpenUrl={openUrl} />
+        <CollectionPage
+          onOpenUrl={openUrl}
+          onReturnToRead={(url) => {
+            setLastReadRoute({ name: "browser", url });
+            setRoute({ name: "browser", url, revealToolbar: true });
+          }}
+          initialArticleId={route.articleId}
+          initialSourcePreviewUrl={route.sourcePreviewUrl}
+          animateBrowserHandoff={Boolean(route.articleId && route.sourcePreviewUrl)}
+        />
       ) : route.name === "explore" ? (
         <ExplorePage />
       ) : (
@@ -1102,7 +1117,73 @@ function Omnibox({ inputRef, value, placeholder, onChange, onSubmit }: OmniboxPr
 
 type CollectionPageProps = {
   onOpenUrl: (input: string) => void;
+  onReturnToRead: (url: string) => void;
+  initialArticleId?: string;
+  initialSourcePreviewUrl?: string;
+  animateBrowserHandoff?: boolean;
 };
+
+type NativeBrowserBounds = { x: number; y: number; width: number; height: number };
+
+async function animateNativeBrowserBounds(target: NativeBrowserBounds, duration = 560) {
+  const browser = window.knowledgeBrowser?.browser;
+
+  if (!browser) {
+    return;
+  }
+
+  const getBounds = browser.getBounds;
+  const setBoundsFrame = browser.setBoundsFrame;
+
+  if (!getBounds || !setBoundsFrame) {
+    if (browser.animateBounds) {
+      await browser.animateBounds(target, duration);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, duration));
+    } else {
+      await browser.setBounds(target);
+    }
+    return;
+  }
+
+  const start = await getBounds();
+
+  if (!start || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    await browser.setBounds(target);
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let startedAt = 0;
+    let previousBounds = "";
+
+    const drawFrame = (timestamp: number) => {
+      if (!startedAt) startedAt = timestamp;
+      const progress = Math.min(1, (timestamp - startedAt) / duration);
+      const eased = 1 - Math.pow(1 - progress, 4);
+      const interpolate = (from: number, to: number) => Math.round(from + (to - from) * eased);
+      const nextBounds = {
+        x: interpolate(start.x, target.x),
+        y: interpolate(start.y, target.y),
+        width: interpolate(start.width, target.width),
+        height: interpolate(start.height, target.height)
+      };
+      const signature = `${nextBounds.x}:${nextBounds.y}:${nextBounds.width}:${nextBounds.height}`;
+
+      if (signature !== previousBounds) {
+        previousBounds = signature;
+        setBoundsFrame(nextBounds);
+      }
+
+      if (progress < 1) {
+        window.requestAnimationFrame(drawFrame);
+      } else {
+        void browser.setBounds(target).then(() => resolve());
+      }
+    };
+
+    window.requestAnimationFrame(drawFrame);
+  });
+}
 
 type ArticleIndexEditPatch = {
   markdown?: string;
@@ -1110,16 +1191,16 @@ type ArticleIndexEditPatch = {
   entities?: ArticleEntity[];
 };
 
-function CollectionPage({ onOpenUrl }: CollectionPageProps) {
+function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", initialSourcePreviewUrl = "", animateBrowserHandoff = false }: CollectionPageProps) {
   const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
   const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
-  const [selectedArticleId, setSelectedArticleId] = useState("");
+  const [selectedArticleId, setSelectedArticleId] = useState(initialArticleId);
   const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [indexGeneratingArticleId, setIndexGeneratingArticleId] = useState("");
   const [detailError, setDetailError] = useState("");
-  const [sourcePreviewOpen, setSourcePreviewOpen] = useState(false);
-  const [sourcePreviewUrl, setSourcePreviewUrl] = useState("");
+  const [sourcePreviewOpen, setSourcePreviewOpen] = useState(Boolean(initialSourcePreviewUrl));
+  const [sourcePreviewUrl, setSourcePreviewUrl] = useState(initialSourcePreviewUrl);
   const [coverContextMenu, setCoverContextMenu] = useState<{ article: Article; x: number; y: number } | null>(null);
   const [coverDialogArticle, setCoverDialogArticle] = useState<Article | null>(null);
   const [coverCandidates, setCoverCandidates] = useState<ArticleCoverCandidate[]>([]);
@@ -1135,21 +1216,58 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const browserPaneRef = useRef<HTMLDivElement>(null);
   const previewWasOpenRef = useRef(false);
   const previewCloseTimerRef = useRef<number | null>(null);
+  const browserHandoffPendingRef = useRef(animateBrowserHandoff);
+  const browserHandoffInProgressRef = useRef(false);
 
   function syncCollectionBrowserBounds() {
     const pane = browserPaneRef.current;
 
     if (!pane) {
-      return;
+      return false;
     }
 
     const bounds = pane.getBoundingClientRect();
-
-    void window.knowledgeBrowser?.browser.setBounds({
+    const nextBounds = {
       x: Math.round(bounds.left + 1),
       y: Math.round(bounds.top),
       width: Math.max(0, Math.round(bounds.width - 1)),
       height: Math.max(0, Math.round(bounds.height))
+    };
+
+    if (browserHandoffPendingRef.current || browserHandoffInProgressRef.current) {
+      return true;
+    }
+
+    void window.knowledgeBrowser?.browser.setBounds(nextBounds);
+    return false;
+  }
+
+  function startCollectionBrowserHandoff(url: string) {
+    const pane = browserPaneRef.current;
+
+    if (!pane || browserHandoffInProgressRef.current) {
+      return;
+    }
+
+    const bounds = pane.getBoundingClientRect();
+    const nextBounds = {
+      x: Math.round(bounds.left + 1),
+      y: Math.round(bounds.top),
+      width: Math.max(0, Math.round(bounds.width - 1)),
+      height: Math.max(0, Math.round(bounds.height))
+    };
+    browserHandoffPendingRef.current = false;
+    browserHandoffInProgressRef.current = true;
+
+    void window.knowledgeBrowser?.browser.open(url).then(async () => {
+      try {
+        await animateNativeBrowserBounds(nextBounds, 560);
+      } finally {
+        browserHandoffInProgressRef.current = false;
+      }
+    }).catch(() => {
+      browserHandoffInProgressRef.current = false;
+      void window.knowledgeBrowser?.browser.setBounds(nextBounds);
     });
   }
 
@@ -1215,6 +1333,31 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
 
   function closeArticleSourcePreview() {
     setSourcePreviewOpen(false);
+  }
+
+  async function expandArticleSourcePreview() {
+    if (!sourcePreviewUrl || browserHandoffInProgressRef.current) {
+      return;
+    }
+
+    const sidebarWidth = Math.round(document.querySelector<HTMLElement>(".app-sidebar")?.getBoundingClientRect().width || 0);
+    const toolbarHeight = 64;
+    const targetBounds = {
+      x: sidebarWidth,
+      y: toolbarHeight,
+      width: Math.max(0, Math.round(window.innerWidth - sidebarWidth)),
+      height: Math.max(0, Math.round(window.innerHeight - toolbarHeight))
+    };
+    browserHandoffInProgressRef.current = true;
+
+    try {
+      await window.knowledgeBrowser?.browser.setPanelOpen(false);
+      await animateNativeBrowserBounds(targetBounds, 560);
+      await window.knowledgeBrowser?.browser.setBounds(null);
+      onReturnToRead(sourcePreviewUrl);
+    } finally {
+      browserHandoffInProgressRef.current = false;
+    }
   }
 
   function closeArticleDetail() {
@@ -1431,6 +1574,21 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   }, []);
 
   useEffect(() => {
+    if (!initialArticleId) {
+      return;
+    }
+
+    setActiveTab("articles");
+    setSelectedArticleId(initialArticleId);
+    void loadArticleDetail(initialArticleId);
+
+    if (initialSourcePreviewUrl) {
+      setSourcePreviewUrl(initialSourcePreviewUrl);
+      setSourcePreviewOpen(true);
+    }
+  }, [initialArticleId, initialSourcePreviewUrl]);
+
+  useEffect(() => {
     const pane = browserPaneRef.current;
 
     if (!pane) {
@@ -1456,8 +1614,16 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
 
     if (sourcePreviewOpen && sourcePreviewUrl) {
       previewWasOpenRef.current = true;
-      syncCollectionBrowserBounds();
-      void window.knowledgeBrowser?.browser.open(sourcePreviewUrl);
+
+      if (browserHandoffPendingRef.current) {
+        startCollectionBrowserHandoff(sourcePreviewUrl);
+      } else {
+        if (!browserHandoffInProgressRef.current) {
+          syncCollectionBrowserBounds();
+        }
+
+        void window.knowledgeBrowser?.browser.open(sourcePreviewUrl);
+      }
       return;
     }
 
@@ -1483,19 +1649,14 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   }, [sourcePreviewOpen, sourcePreviewUrl]);
 
   useEffect(() => {
-    return () => {
-      if (previewCloseTimerRef.current !== null) {
-        window.clearTimeout(previewCloseTimerRef.current);
-      }
-
-      void window.knowledgeBrowser?.browser.hide();
-      void window.knowledgeBrowser?.browser.setBounds(null);
-    };
+    return window.knowledgeBrowser?.browser.onPreviewClose(closeArticleSourcePreview);
   }, []);
 
   useEffect(() => {
-    return window.knowledgeBrowser?.browser.onPreviewClose(closeArticleSourcePreview);
-  }, []);
+    return window.knowledgeBrowser?.browser.onPreviewExpand?.(() => {
+      void expandArticleSourcePreview();
+    });
+  }, [sourcePreviewUrl]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.artifacts?.onChanged((payload) => {
@@ -4352,11 +4513,13 @@ function getHostLabel(value: string) {
 
 type BrowserPageProps = {
   initialUrl: string;
+  revealToolbar?: boolean;
   notice: string;
   translationSettings: TranslationSettings;
   onHome: () => void;
   onOpenUrl: (input: string) => void;
   onCurrentUrlChange: (url: string, title: string) => void;
+  onOpenCollectedArticle: (articleId: string, sourcePreviewUrl: string) => void;
   onShowNotice: (message: string) => void;
 };
 
@@ -4371,7 +4534,7 @@ type CollectSnapshotEffect = {
   active: boolean;
 };
 
-function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUrl, onCurrentUrlChange, onShowNotice }: BrowserPageProps) {
+function BrowserPage({ initialUrl, revealToolbar = false, notice, translationSettings, onHome, onOpenUrl, onCurrentUrlChange, onOpenCollectedArticle, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const collectButtonRef = useRef<HTMLButtonElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
@@ -4385,12 +4548,14 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   const [translationAutoEnabled, setTranslationAutoEnabled] = useState(translationSettings.enabled);
   const [translationStatus, setTranslationStatus] = useState("");
   const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
+  const [collectedArticleId, setCollectedArticleId] = useState("");
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
   const [collectSnapshotEffect, setCollectSnapshotEffect] = useState<CollectSnapshotEffect | null>(null);
   const translationBusyRef = useRef(false);
   const collectEffectTimerRef = useRef<number | null>(null);
   const collectEffectMountedRef = useRef(true);
+  const browserHandoffRef = useRef(false);
 
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
   const currentThreads = artifactsSnapshot?.currentArticleArtifacts.aiThreads ?? [];
@@ -4454,6 +4619,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   useEffect(() => {
     setActiveThread(null);
     setCollectState("idle");
+    setCollectedArticleId("");
   }, [currentUrl]);
 
   useEffect(() => {
@@ -4464,7 +4630,8 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
 
     const indexStatus = artifactsSnapshot?.currentArticleIndex?.status;
     setCollectState(indexStatus === "ready" ? "collected" : indexStatus === "failed" ? "error" : "idle");
-  }, [artifactsSnapshot?.currentArticleIndex?.status, artifactsSnapshot?.currentArticleIsIndexing]);
+    setCollectedArticleId(indexStatus === "ready" ? artifactsSnapshot?.currentArticle?.id || "" : "");
+  }, [artifactsSnapshot?.currentArticle?.id, artifactsSnapshot?.currentArticleIndex?.status, artifactsSnapshot?.currentArticleIsIndexing]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.selection?.onAction((payload) => {
@@ -4544,6 +4711,10 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
 
   useEffect(() => {
     return () => {
+      if (browserHandoffRef.current) {
+        return;
+      }
+
       window.knowledgeBrowser?.browser.hide();
       void window.knowledgeBrowser?.browser.setBounds(null);
     };
@@ -4649,6 +4820,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
 
       if (detail.index?.status === "ready") {
         setCollectState("collected");
+        setCollectedArticleId(detail.article.id);
         onShowNotice("Article collected and indexed.");
       } else {
         setCollectState("error");
@@ -4662,6 +4834,20 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
     }
 
     window.setTimeout(() => onShowNotice(""), 2600);
+  }
+
+  function handleCollectButtonClick() {
+    if (collectState === "collected") {
+      if (collectedArticleId) {
+        browserHandoffRef.current = true;
+        onOpenCollectedArticle(collectedArticleId, currentUrl);
+      } else {
+        void refreshArtifacts();
+      }
+      return;
+    }
+
+    void collectCurrentArticle();
   }
 
   async function translateVisibleArea(options: { silent?: boolean } = {}) {
@@ -4705,7 +4891,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   }
 
   return (
-    <section className="browser-page" aria-label="Browser">
+    <section className={revealToolbar ? "browser-page browser-page--toolbar-reveal" : "browser-page"} aria-label="Browser">
       <header className="browser-toolbar">
         <div className="traffic-spacer" aria-hidden="true" />
 
@@ -4761,10 +4947,10 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
             type="button"
             data-state={collectState}
             data-capture-active={collectSnapshotEffect?.active ? "true" : "false"}
-            disabled={collectState === "collecting" || collectState === "collected"}
-            aria-label={collectState === "collecting" ? "Collecting article" : collectState === "collected" ? "Article collected" : "Collect article"}
-            title={collectState === "collecting" ? "Collecting and indexing" : collectState === "collected" ? "Article already collected" : "Collect and index article"}
-            onClick={collectCurrentArticle}
+            disabled={collectState === "collecting"}
+            aria-label={collectState === "collecting" ? "Collecting article" : collectState === "collected" ? "Open collected article" : "Collect article"}
+            title={collectState === "collecting" ? "Collecting and indexing" : collectState === "collected" ? "Open in Collection" : "Collect and index article"}
+            onClick={handleCollectButtonClick}
           >
             {collectState === "collecting" ? (
               <span className="collecting-dots" aria-hidden="true">
@@ -4774,6 +4960,11 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
               </span>
             ) : <Library size={17} strokeWidth={1.9} />}
             {collectState === "collecting" ? "Collecting" : collectState === "collected" ? "Collected" : "Collect"}
+            {collectState === "collected" ? (
+              <span className="collected-arrow" aria-hidden="true">
+                <ChevronRight size={14} strokeWidth={2} />
+              </span>
+            ) : null}
           </button>
           <button
             className="text-button"

@@ -358,11 +358,15 @@ declare global {
         setPanelOpen: (open: boolean) => Promise<void>;
         setLayout: (layout: { sidebarWidth: number; toolbarHeight: number }) => Promise<void>;
         setBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => Promise<void>;
+        animateBounds: (bounds: { x: number; y: number; width: number; height: number }, duration?: number) => Promise<void>;
+        getBounds?: () => Promise<{ x: number; y: number; width: number; height: number } | null>;
+        setBoundsFrame?: (bounds: { x: number; y: number; width: number; height: number }) => void;
         goBack: () => Promise<void>;
         goForward: () => Promise<void>;
         reload: () => Promise<void>;
         stop: () => Promise<void>;
         onPreviewClose: (listener: () => void) => () => void;
+        onPreviewExpand?: (listener: () => void) => () => void;
         onState: (listener: (state: BrowserState) => void) => () => void;
       };
       translation: {
