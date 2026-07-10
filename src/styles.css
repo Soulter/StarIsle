@@ -479,6 +479,18 @@ button {
   background: #ffffff;
 }
 
+.collection-page::before,
+.explore-page::before {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: var(--sidebar-width);
+  z-index: 2;
+  height: 46px;
+  content: "";
+  -webkit-app-region: drag;
+}
+
 .collection-page {
   transition: padding-bottom 420ms cubic-bezier(0.22, 0.72, 0, 1);
 }
@@ -501,6 +513,7 @@ button {
   gap: 18px;
   padding: 0 0 18px;
   border-bottom: 1px solid #ededeb;
+  -webkit-app-region: drag;
 }
 
 .collection-header h1 {

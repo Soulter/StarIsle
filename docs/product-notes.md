@@ -35,9 +35,10 @@
 - Uses Chat Completions, not Responses API.
 - Translates visible and near-viewport DOM blocks.
 - The collection window includes a buffer above and below the viewport so nearby content can be translated before the user scrolls to it.
+- Hidden, collapsed, transparent, inert, `aria-hidden`, and fully clipped DOM blocks are excluded until they become visibly rendered.
 - When translate mode is active, the renderer polls visible blocks so scrolling continues translation.
 - Already translated blocks are skipped in the page DOM.
-- Prompt keeps established technical terms, product names, model names, API/library names, acronyms, commands, variables, citations, and code-like phrases in the source language when that is more natural for technical readers.
+- Prompt requires a faithful block-by-block translation, forbids summaries or invented context (especially for headings), and keeps established technical terms, product names, model names, API/library names, acronyms, commands, variables, citations, and code-like phrases in the source language when that is more natural for technical readers.
 
 ## Selection Popover
 
@@ -193,6 +194,9 @@ Collection surface:
   - markdown overview
   - related Q&A markdown
 - `articleIndexes` stores `pending`, `ready`, or `failed` status plus entities, editable `contentNodes`, Q&A, and error. Generated or legacy Markdown is only a one-time import source and is cleared after the nodes are persisted.
+- Active indexing tasks are tracked in the Electron main process. Article Detail reports `isIndexing`, so navigation away from Read does not turn a running task into a false "previous indexing did not finish" warning; persisted `pending` is treated as stale only when no live task exists.
+- Immersive translation processes up to 6 DOM blocks per request, then continues with subsequent batches through the existing automatic translation loop so the first translated content appears sooner.
+- Each in-flight translation block shows a small inline circular progress indicator at the end of its source paragraph; indicators are removed when translations apply, fail, or are cleared.
 - No chunks, embeddings, knowledge graph, related articles, re-index UI, or collection relationship graph in this version.
 - `Excerpts`, `Words`, and `AI Chats` are global lists enriched with their source article.
 - Clicking non-article collection rows still reopens the source URL in `Read`.

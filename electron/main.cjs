@@ -42,6 +42,7 @@ let dictionaryCache = null;
 let artifactsCache = null;
 const articleImageDownloads = new Set();
 const articleFaviconDownloads = new Set();
+const articleIndexTasks = new Map();
 
 function normalizeBoundsDimension(value) {
   return Math.max(0, Math.floor(value));
@@ -1424,6 +1425,7 @@ function createArticleDetail(store, articleId) {
 
   return {
     article: toRendererArticle(store, article),
+    isIndexing: articleIndexTasks.has(articleId),
     sourceText: sourceText
       ? {
           ...sourceText,
@@ -2846,8 +2848,9 @@ function installSelectionToolbar() {
   return true;
 }
 
-function collectVisibleTranslatableBlocks() {
+function collectVisibleTranslatableBlocks(maxBlocks = 6) {
   const translatedClass = "__kb_translation";
+  const progressClass = "__kb_translation_progress";
   const selectors = [
     "article h1",
     "article h2",
@@ -2898,23 +2901,74 @@ function collectVisibleTranslatableBlocks() {
   }
 
   function isVisible(element) {
-    const style = window.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    let visibleLeft = Math.max(rect.left, 0);
+    let visibleRight = Math.min(rect.right, window.innerWidth);
+    let visibleTop = Math.max(rect.top, -verticalBuffer);
+    let visibleBottom = Math.min(rect.bottom, window.innerHeight + verticalBuffer);
+    let current = element;
 
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      Number(style.opacity) === 0
-    ) {
-      return false;
+    while (current) {
+      if (
+        current.hidden ||
+        current.inert ||
+        current.getAttribute("aria-hidden") === "true"
+      ) {
+        return false;
+      }
+
+      if (current instanceof HTMLDetailsElement && !current.open) {
+        const summary = current.querySelector(":scope > summary");
+
+        if (!summary || !summary.contains(element)) {
+          return false;
+        }
+      }
+
+      const style = window.getComputedStyle(current);
+
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.visibility === "collapse" ||
+        style.contentVisibility === "hidden" ||
+        Number(style.opacity) <= 0.01
+      ) {
+        return false;
+      }
+
+      if (
+        current !== element &&
+        current !== document.body &&
+        current !== document.documentElement
+      ) {
+        const clipsX = ["auto", "scroll", "hidden", "clip"].includes(style.overflowX);
+        const clipsY = ["auto", "scroll", "hidden", "clip"].includes(style.overflowY);
+
+        if (clipsX || clipsY) {
+          const clipRect = current.getBoundingClientRect();
+          const clipLeft = clipRect.left + current.clientLeft;
+          const clipTop = clipRect.top + current.clientTop;
+
+          if (clipsX) {
+            visibleLeft = Math.max(visibleLeft, clipLeft);
+            visibleRight = Math.min(visibleRight, clipLeft + current.clientWidth);
+          }
+
+          if (clipsY) {
+            visibleTop = Math.max(visibleTop, clipTop);
+            visibleBottom = Math.min(visibleBottom, clipTop + current.clientHeight);
+          }
+        }
+      }
+
+      current = current.parentElement;
     }
 
-    const rect = element.getBoundingClientRect();
-    const visibleWidth = Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0);
-    const bandTop = -verticalBuffer;
-    const bandBottom = window.innerHeight + verticalBuffer;
-    const bandHeight = Math.min(rect.bottom, bandBottom) - Math.max(rect.top, bandTop);
+    const visibleWidth = visibleRight - visibleLeft;
+    const visibleHeight = visibleBottom - visibleTop;
 
-    return visibleWidth > 24 && bandHeight > 8;
+    return visibleWidth > 24 && visibleHeight > 8;
   }
 
   function isNestedInSelectedBlock(element, selectedElements) {
@@ -2948,7 +3002,7 @@ function collectVisibleTranslatableBlocks() {
   });
 
   for (const element of visibleCandidates) {
-    if (blocks.length >= 36) {
+    if (blocks.length >= maxBlocks) {
       break;
     }
 
@@ -2973,6 +3027,10 @@ function collectVisibleTranslatableBlocks() {
       continue;
     }
 
+    if (document.querySelector(`.${progressClass}[data-kb-source-id="${element.dataset.kbTranslateId}"]`)) {
+      continue;
+    }
+
     blocks.push({
       id: element.dataset.kbTranslateId,
       tag: element.tagName.toLowerCase(),
@@ -2982,6 +3040,70 @@ function collectVisibleTranslatableBlocks() {
 
   document.documentElement.dataset.kbTranslateNextId = String(nextId);
   return blocks;
+}
+
+function markVisibleTranslationsPending(payload) {
+  const progressClass = "__kb_translation_progress";
+  let style = document.getElementById("__kb_translation_progress_style");
+
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "__kb_translation_progress_style";
+    style.textContent = `
+      .${progressClass} {
+        display: inline-block !important;
+        width: 11px !important;
+        height: 11px !important;
+        margin-left: 0.45em !important;
+        border: 1.5px solid rgba(97, 102, 109, 0.24) !important;
+        border-top-color: #61666d !important;
+        border-radius: 50% !important;
+        vertical-align: -0.05em !important;
+        pointer-events: none !important;
+        animation: __kb_translation_spin 720ms linear infinite !important;
+      }
+      @keyframes __kb_translation_spin {
+        to { transform: rotate(360deg); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .${progressClass} { animation-duration: 1500ms !important; }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  for (const block of payload.blocks || []) {
+    const source = document.querySelector(`[data-kb-translate-id="${CSS.escape(block.id)}"]`);
+
+    if (!source || document.querySelector(`.${progressClass}[data-kb-source-id="${CSS.escape(block.id)}"]`)) {
+      continue;
+    }
+
+    const progress = document.createElement("span");
+    progress.className = progressClass;
+    progress.dataset.kbSourceId = block.id;
+    progress.setAttribute("role", "status");
+    progress.setAttribute("aria-label", "Translating");
+    source.appendChild(progress);
+  }
+
+  return true;
+}
+
+function clearVisibleTranslationProgress(payload = {}) {
+  const sourceIds = new Set(payload.sourceIds || []);
+  let removed = 0;
+
+  document.querySelectorAll(".__kb_translation_progress").forEach((element) => {
+    if (sourceIds.size > 0 && !sourceIds.has(element.dataset.kbSourceId || "")) {
+      return;
+    }
+
+    element.remove();
+    removed += 1;
+  });
+
+  return removed;
 }
 
 function applyVisibleTranslations(payload) {
@@ -3006,7 +3128,14 @@ function applyVisibleTranslations(payload) {
     document.head.appendChild(style);
   }
 
+  const sourceIds = new Set(payload.sourceIds || []);
   let applied = 0;
+
+  document.querySelectorAll(".__kb_translation_progress").forEach((element) => {
+    if (sourceIds.has(element.dataset.kbSourceId || "")) {
+      element.remove();
+    }
+  });
 
   for (const item of payload.translations || []) {
     const source = document.querySelector(`[data-kb-translate-id="${CSS.escape(item.id)}"]`);
@@ -3034,6 +3163,7 @@ function applyVisibleTranslations(payload) {
 
 function clearVisibleTranslations() {
   document.querySelectorAll(".__kb_translation").forEach((element) => element.remove());
+  document.querySelectorAll(".__kb_translation_progress").forEach((element) => element.remove());
   return true;
 }
 
@@ -3064,7 +3194,11 @@ async function translateBlocksWithOpenAI({ blocks, targetLanguage, model }) {
 
   const translatorSystemPrompt = [
     "You are a precise literary and technical translator for immersive web reading.",
-    "Translate each block into the requested target language with natural phrasing and high fidelity.",
+    "Translate each block into the requested target language with natural phrasing and strict fidelity to that block's exact source text.",
+    "Translate only what is explicitly present in the source block. Never summarize, explain, interpret, expand, embellish, infer, or invent content.",
+    "Do not replace a block with a summary of its section or use neighboring blocks to add information that is absent from the block itself.",
+    "For headings and titles, return only a direct translation of the heading or title itself, never a description or summary of the section beneath it.",
+    "Do not omit any meaningful source content. When fluency conflicts with fidelity, fidelity takes priority.",
     "Keep specialized terminology in the source language when it is an established technical term, product name, model name, paper title, API name, library/framework name, acronym, variable, command, citation label, or code-like phrase.",
     "Do not force-translate terms whose original wording is more standard for technical readers.",
     "Preserve meaning, tone, inline citations, numbers, punctuation intent, markdown-like symbols, and paragraph boundaries.",
@@ -3442,7 +3576,7 @@ async function generateArticleQAMarkdownWithOpenAI({ article, sourceText, entiti
   ]);
 }
 
-async function generateArticleIndex(articleId) {
+async function runArticleIndex(articleId) {
   let store = await readArtifactsStore();
   const article = findArticle(store, articleId);
 
@@ -3535,6 +3669,31 @@ async function generateArticleIndex(articleId) {
 
     return createArticleDetail(store, articleId);
   }
+}
+
+function generateArticleIndex(articleId) {
+  const existingTask = articleIndexTasks.get(articleId);
+
+  if (existingTask) {
+    return existingTask;
+  }
+
+  const task = (async () => {
+    try {
+      await runArticleIndex(articleId);
+    } finally {
+      articleIndexTasks.delete(articleId);
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("artifacts:changed", { articleId });
+      }
+    }
+
+    const store = await readArtifactsStore();
+    return createArticleDetail(store, articleId);
+  })();
+  articleIndexTasks.set(articleId, task);
+  return task;
 }
 
 function sanitizeArticleContentNodes(value) {
@@ -3962,7 +4121,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
   }
 
   const blocks = await browserView.webContents.executeJavaScript(
-    `(${collectVisibleTranslatableBlocks.toString()})()`,
+    `(${collectVisibleTranslatableBlocks.toString()})(6)`,
     true
   );
 
@@ -3973,26 +4132,46 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     };
   }
 
-  const translated = await translateBlocksWithOpenAI({
-    blocks,
-    targetLanguage: options.targetLanguage || "Simplified Chinese",
-    model: options.model || await getOpenAIModel()
-  });
+  const sourceIds = blocks.map((block) => block.id);
 
-  const translations = (translated.translations || []).filter((item) =>
-    blocks.some((block) => block.id === item.id)
-  );
-
-  const applied = await browserView.webContents.executeJavaScript(
-    `(${applyVisibleTranslations.toString()})(${JSON.stringify({ translations })})`,
+  await browserView.webContents.executeJavaScript(
+    `(${markVisibleTranslationsPending.toString()})(${JSON.stringify({ blocks })})`,
     true
   );
 
-  return {
-    collected: blocks.length,
-    translated: translations.length,
-    applied
-  };
+  try {
+    const translated = await translateBlocksWithOpenAI({
+      blocks,
+      targetLanguage: options.targetLanguage || "Simplified Chinese",
+      model: options.model || await getOpenAIModel()
+    });
+
+    const translations = (translated.translations || []).filter((item) =>
+      blocks.some((block) => block.id === item.id)
+    );
+
+    const applied = await browserView.webContents.executeJavaScript(
+      `(${applyVisibleTranslations.toString()})(${JSON.stringify({ translations, sourceIds })})`,
+      true
+    );
+
+    return {
+      collected: blocks.length,
+      translated: translations.length,
+      applied
+    };
+  } catch (error) {
+    try {
+      await browserView.webContents.executeJavaScript(
+        `(${clearVisibleTranslationProgress.toString()})(${JSON.stringify({ sourceIds })})`,
+        true
+      );
+    } catch {
+      // The page may have navigated while the translation request was running.
+    }
+
+    throw error;
+  }
 });
 
 ipcMain.handle("translation:clear", async () => {

@@ -1853,8 +1853,8 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
   const index = detail?.index;
   const sourceText = detail?.sourceText;
   const isReady = index?.status === "ready";
-  const isPending = generating && !isReady;
-  const hasStalePendingIndex = !generating && index?.status === "pending";
+  const isPending = (generating || detail?.isIndexing === true) && !isReady;
+  const hasStalePendingIndex = !isPending && index?.status === "pending";
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [rawSourceText, setRawSourceText] = useState<ArticleSourceText | null>(null);
   const [sourceDialogLoading, setSourceDialogLoading] = useState(false);

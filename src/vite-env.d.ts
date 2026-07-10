@@ -161,6 +161,7 @@ declare global {
 
   type ArticleDetail = {
     article: Article;
+    isIndexing: boolean;
     sourceText: ArticleSourceText | null;
     index: ArticleIndex | null;
     artifacts: {
