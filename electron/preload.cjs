@@ -15,10 +15,17 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     hide: () => ipcRenderer.invoke("browser:hide"),
     setPanelOpen: (open) => ipcRenderer.invoke("browser:set-panel-open", open),
     setLayout: (layout) => ipcRenderer.invoke("browser:set-layout", layout),
+    setBounds: (bounds) => ipcRenderer.invoke("browser:set-bounds", bounds),
     goBack: () => ipcRenderer.invoke("browser:go-back"),
     goForward: () => ipcRenderer.invoke("browser:go-forward"),
     reload: () => ipcRenderer.invoke("browser:reload"),
     stop: () => ipcRenderer.invoke("browser:stop"),
+    onPreviewClose: (listener) => {
+      const wrapped = () => listener();
+      ipcRenderer.on("browser:preview-close", wrapped);
+
+      return () => ipcRenderer.removeListener("browser:preview-close", wrapped);
+    },
     onState: (listener) => {
       const wrapped = (_event, state) => listener(state);
       ipcRenderer.on("browser:state", wrapped);
@@ -63,6 +70,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     getCoverCandidates: (articleId) => ipcRenderer.invoke("artifacts:cover-candidates", articleId),
     setCover: (payload) => ipcRenderer.invoke("artifacts:set-cover", payload),
     updateIndex: (articleId, patch) => ipcRenderer.invoke("artifacts:update-index", articleId, patch),
+    deleteArticle: (articleId) => ipcRenderer.invoke("artifacts:delete-article", articleId),
     onChanged: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
       ipcRenderer.on("artifacts:changed", wrapped);

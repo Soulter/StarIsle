@@ -224,10 +224,12 @@ declare global {
         hide: () => Promise<void>;
         setPanelOpen: (open: boolean) => Promise<void>;
         setLayout: (layout: { sidebarWidth: number; toolbarHeight: number }) => Promise<void>;
+        setBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => Promise<void>;
         goBack: () => Promise<void>;
         goForward: () => Promise<void>;
         reload: () => Promise<void>;
         stop: () => Promise<void>;
+        onPreviewClose: (listener: () => void) => () => void;
         onState: (listener: (state: BrowserState) => void) => () => void;
       };
       translation: {
@@ -287,6 +289,7 @@ declare global {
           contentNodes?: ArticleContentNode[];
           entities?: ArticleEntity[];
         }) => Promise<ArticleDetail | null>;
+        deleteArticle?: (articleId: string) => Promise<{ deleted: boolean; articleId: string }>;
         onChanged: (listener: (payload: { articleId?: string }) => void) => () => void;
       };
     };

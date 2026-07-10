@@ -20,6 +20,7 @@ import {
   ImageOff,
   Images,
   Library,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Plus,
@@ -30,6 +31,7 @@ import {
   ShieldPlus,
   Sparkles,
   StopCircle,
+  Trash2,
   Upload,
   Wallpaper,
   X
@@ -1068,6 +1070,8 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [indexGeneratingArticleId, setIndexGeneratingArticleId] = useState("");
   const [detailError, setDetailError] = useState("");
+  const [sourcePreviewOpen, setSourcePreviewOpen] = useState(false);
+  const [sourcePreviewUrl, setSourcePreviewUrl] = useState("");
   const [coverContextMenu, setCoverContextMenu] = useState<{ article: Article; x: number; y: number } | null>(null);
   const [coverDialogArticle, setCoverDialogArticle] = useState<Article | null>(null);
   const [coverCandidates, setCoverCandidates] = useState<ArticleCoverCandidate[]>([]);
@@ -1075,7 +1079,30 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   const [coverLoading, setCoverLoading] = useState(false);
   const [coverSaving, setCoverSaving] = useState(false);
   const [coverError, setCoverError] = useState("");
+  const [deleteDialogArticle, setDeleteDialogArticle] = useState<Article | null>(null);
+  const [articleDeleting, setArticleDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const coverRequestIdRef = useRef(0);
+  const browserPaneRef = useRef<HTMLDivElement>(null);
+  const previewWasOpenRef = useRef(false);
+  const previewCloseTimerRef = useRef<number | null>(null);
+
+  function syncCollectionBrowserBounds() {
+    const pane = browserPaneRef.current;
+
+    if (!pane) {
+      return;
+    }
+
+    const bounds = pane.getBoundingClientRect();
+
+    void window.knowledgeBrowser?.browser.setBounds({
+      x: Math.round(bounds.left + 1),
+      y: Math.round(bounds.top),
+      width: Math.max(0, Math.round(bounds.width - 1)),
+      height: Math.max(0, Math.round(bounds.height))
+    });
+  }
 
   async function refreshCollection() {
     const nextSnapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot();
@@ -1110,10 +1137,33 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     void loadArticleDetail(article.id);
   }
 
+  function openArticleSourcePreview(url: string) {
+    if (sourcePreviewOpen && sourcePreviewUrl === url) {
+      syncCollectionBrowserBounds();
+      void window.knowledgeBrowser?.browser.open(url);
+      return;
+    }
+
+    setSourcePreviewUrl(url);
+    setSourcePreviewOpen(true);
+  }
+
+  function closeArticleSourcePreview() {
+    setSourcePreviewOpen(false);
+  }
+
+  function closeArticleDetail() {
+    closeArticleSourcePreview();
+    setSelectedArticleId("");
+    setArticleDetail(null);
+    setDetailError("");
+  }
+
   function selectCollectionTab(tab: CollectionTab) {
     setActiveTab(tab);
 
     if (tab !== "articles") {
+      closeArticleSourcePreview();
       setSelectedArticleId("");
       setArticleDetail(null);
       setDetailError("");
@@ -1168,7 +1218,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     setCoverContextMenu({
       article,
       x: Math.min(event.clientX, window.innerWidth - 176),
-      y: Math.min(event.clientY, window.innerHeight - 58)
+      y: Math.min(event.clientY, window.innerHeight - 86)
     });
   }
 
@@ -1219,6 +1269,51 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     setCoverError("");
   }
 
+  function openDeleteDialog(article: Article) {
+    setCoverContextMenu(null);
+    setDeleteDialogArticle(article);
+    setDeleteError("");
+  }
+
+  function closeDeleteDialog() {
+    if (articleDeleting) {
+      return;
+    }
+
+    setDeleteDialogArticle(null);
+    setDeleteError("");
+  }
+
+  async function confirmDeleteArticle() {
+    const article = deleteDialogArticle;
+
+    if (!article || articleDeleting) {
+      return;
+    }
+
+    setArticleDeleting(true);
+    setDeleteError("");
+
+    try {
+      const result = await window.knowledgeBrowser?.artifacts?.deleteArticle?.(article.id);
+
+      if (!result?.deleted) {
+        throw new Error("ARTICLE_DELETE_UNAVAILABLE");
+      }
+
+      if (selectedArticleId === article.id) {
+        closeArticleDetail();
+      }
+
+      setDeleteDialogArticle(null);
+      await refreshCollection();
+    } catch {
+      setDeleteError("Could not delete this article.");
+    } finally {
+      setArticleDeleting(false);
+    }
+  }
+
   async function applySelectedCover() {
     const article = coverDialogArticle;
     const candidate = coverCandidates.find((item) => item.id === selectedCoverId);
@@ -1263,6 +1358,73 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
   }, []);
 
   useEffect(() => {
+    const pane = browserPaneRef.current;
+
+    if (!pane) {
+      return;
+    }
+
+    const observer = new ResizeObserver(syncCollectionBrowserBounds);
+    observer.observe(pane);
+    window.addEventListener("resize", syncCollectionBrowserBounds);
+    syncCollectionBrowserBounds();
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", syncCollectionBrowserBounds);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (previewCloseTimerRef.current !== null) {
+      window.clearTimeout(previewCloseTimerRef.current);
+      previewCloseTimerRef.current = null;
+    }
+
+    if (sourcePreviewOpen && sourcePreviewUrl) {
+      previewWasOpenRef.current = true;
+      syncCollectionBrowserBounds();
+      void window.knowledgeBrowser?.browser.open(sourcePreviewUrl);
+      return;
+    }
+
+    if (!previewWasOpenRef.current) {
+      void window.knowledgeBrowser?.browser.hide();
+      void window.knowledgeBrowser?.browser.setBounds(null);
+      return;
+    }
+
+    previewCloseTimerRef.current = window.setTimeout(() => {
+      previewWasOpenRef.current = false;
+      previewCloseTimerRef.current = null;
+      void window.knowledgeBrowser?.browser.hide();
+      void window.knowledgeBrowser?.browser.setBounds(null);
+    }, 440);
+
+    return () => {
+      if (previewCloseTimerRef.current !== null) {
+        window.clearTimeout(previewCloseTimerRef.current);
+        previewCloseTimerRef.current = null;
+      }
+    };
+  }, [sourcePreviewOpen, sourcePreviewUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (previewCloseTimerRef.current !== null) {
+        window.clearTimeout(previewCloseTimerRef.current);
+      }
+
+      void window.knowledgeBrowser?.browser.hide();
+      void window.knowledgeBrowser?.browser.setBounds(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.browser.onPreviewClose(closeArticleSourcePreview);
+  }, []);
+
+  useEffect(() => {
     return window.knowledgeBrowser?.artifacts?.onChanged((payload) => {
       void refreshCollection();
 
@@ -1302,13 +1464,28 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
     return () => window.removeEventListener("keydown", handleDialogKeyDown);
   }, [coverDialogArticle, coverSaving]);
 
+  useEffect(() => {
+    if (!deleteDialogArticle) {
+      return;
+    }
+
+    const handleDialogKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeDeleteDialog();
+      }
+    };
+
+    window.addEventListener("keydown", handleDialogKeyDown);
+    return () => window.removeEventListener("keydown", handleDialogKeyDown);
+  }, [deleteDialogArticle, articleDeleting]);
+
   const articles = snapshot?.articles ?? [];
   const excerpts = snapshot?.excerpts ?? [];
   const words = snapshot?.words ?? [];
   const aiThreads = snapshot?.aiThreads ?? [];
 
   return (
-    <section className="collection-page" aria-label="Collection">
+    <section className="collection-page" aria-label="Collection" data-source-preview={sourcePreviewOpen ? "true" : "false"}>
       <div className="collection-shell">
         <header className="collection-header">
           <h1>Collection</h1>
@@ -1328,8 +1505,13 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
           </div>
         </header>
 
-        <div className="collection-content" data-detail-open={Boolean(selectedArticleId) && activeTab === "articles"}>
+        <div
+          className="collection-content"
+          data-detail-open={Boolean(selectedArticleId) && activeTab === "articles"}
+          data-source-preview={sourcePreviewOpen ? "true" : "false"}
+        >
           <div className="collection-list">
+          <div className="collection-list__content">
           {activeTab === "articles" ? (
             articles.length > 0 ? articles.map((article) => (
               <button
@@ -1337,6 +1519,7 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
                 key={article.id}
                 type="button"
                 onClick={() => openArticleDetail(article)}
+                onContextMenu={(event) => showCoverContextMenu(event, article)}
               >
                 <div
                   className="artifact-thumb"
@@ -1441,7 +1624,18 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
               <EmptyCollectionState title="No AI chats yet." body="Select text while reading and ask AI." />
             )
           ) : null}
-
+          </div>
+          {sourcePreviewOpen ? (
+            <button
+              className="collection-list-expander"
+              type="button"
+              aria-label="Show article list"
+              title="Show article list"
+              onClick={closeArticleSourcePreview}
+            >
+              <PanelLeftOpen size={18} strokeWidth={1.8} />
+            </button>
+          ) : null}
           </div>
 
           <ArticleDetailPanel
@@ -1450,14 +1644,15 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
             generating={indexGeneratingArticleId === selectedArticleId}
             error={detailError}
             open={Boolean(selectedArticleId) && activeTab === "articles"}
-            onClose={() => {
-              setSelectedArticleId("");
-              setArticleDetail(null);
-              setDetailError("");
-            }}
+            onClose={closeArticleDetail}
             onGenerate={generateArticleOverview}
             onUpdateIndex={saveArticleIndexEdits}
-            onOpenOriginal={(url) => onOpenUrl(url)}
+            onOpenSourcePreview={openArticleSourcePreview}
+          />
+          <div
+            ref={browserPaneRef}
+            className="collection-browser-pane"
+            aria-hidden={!sourcePreviewOpen}
           />
         </div>
       </div>
@@ -1473,6 +1668,10 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
             <Images size={15} strokeWidth={1.9} />
             Change cover
           </button>
+          <button className="cover-context-menu__danger" type="button" role="menuitem" onClick={() => openDeleteDialog(coverContextMenu.article)}>
+            <Trash2 size={15} strokeWidth={1.9} />
+            Delete article
+          </button>
         </div>
       ) : null}
 
@@ -1487,6 +1686,16 @@ function CollectionPage({ onOpenUrl }: CollectionPageProps) {
           onSelect={setSelectedCoverId}
           onClose={closeCoverDialog}
           onApply={() => void applySelectedCover()}
+        />
+      ) : null}
+
+      {deleteDialogArticle ? (
+        <ArticleDeleteDialog
+          article={deleteDialogArticle}
+          deleting={articleDeleting}
+          error={deleteError}
+          onClose={closeDeleteDialog}
+          onConfirm={() => void confirmDeleteArticle()}
         />
       ) : null}
     </section>
@@ -1582,6 +1791,51 @@ function ArticleCoverDialog({ article, candidates, selectedId, loading, saving, 
   );
 }
 
+type ArticleDeleteDialogProps = {
+  article: Article;
+  deleting: boolean;
+  error: string;
+  onClose: () => void;
+  onConfirm: () => void;
+};
+
+function ArticleDeleteDialog({ article, deleting, error, onClose, onConfirm }: ArticleDeleteDialogProps) {
+  return createPortal(
+    <div
+      className="article-delete-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) {
+          onClose();
+        }
+      }}
+    >
+      <section className="article-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="article-delete-dialog-title" aria-describedby="article-delete-dialog-description">
+        <header>
+          <div className="article-delete-dialog__icon" aria-hidden="true">
+            <Trash2 size={17} strokeWidth={1.9} />
+          </div>
+          <div>
+            <h2 id="article-delete-dialog-title">Delete article?</h2>
+            <p>{article.title || article.url}</p>
+          </div>
+        </header>
+        <p id="article-delete-dialog-description" className="article-delete-dialog__message">
+          This permanently deletes the source text, index, entities, excerpts, saved words, and AI chats linked to this article.
+        </p>
+        {error ? <div className="article-delete-dialog__error">{error}</div> : null}
+        <footer>
+          <button className="article-delete-dialog__cancel" type="button" disabled={deleting} onClick={onClose}>Cancel</button>
+          <button className="article-delete-dialog__confirm" type="button" disabled={deleting} onClick={onConfirm}>
+            {deleting ? "Deleting..." : "Delete article"}
+          </button>
+        </footer>
+      </section>
+    </div>,
+    document.body
+  );
+}
+
 type ArticleDetailPanelProps = {
   detail: ArticleDetail | null;
   loading: boolean;
@@ -1591,10 +1845,10 @@ type ArticleDetailPanelProps = {
   onClose: () => void;
   onGenerate: () => void;
   onUpdateIndex: (patch: ArticleIndexEditPatch) => Promise<void>;
-  onOpenOriginal: (url: string) => void;
+  onOpenSourcePreview: (url: string) => void;
 };
 
-function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenOriginal }: ArticleDetailPanelProps) {
+function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview }: ArticleDetailPanelProps) {
   const article = detail?.article;
   const index = detail?.index;
   const sourceText = detail?.sourceText;
@@ -1677,8 +1931,8 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
               <button
                 className="article-detail__title-link"
                 type="button"
-                title="Open original article"
-                onClick={() => article && onOpenOriginal(article.url)}
+                title="Open article beside details"
+                onClick={() => article && onOpenSourcePreview(article.url)}
               >
                 {article?.title || "Article"}
               </button>
@@ -2654,6 +2908,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
     setAddressInput(initialUrl);
     setArtifactsSnapshot(null);
     setIsLoading(true);
+    void window.knowledgeBrowser?.browser.setBounds(null);
     window.knowledgeBrowser?.browser.open(initialUrl).catch(() => {
       onShowNotice("Could not open this page.");
       window.setTimeout(() => onShowNotice(""), 2200);
@@ -2771,6 +3026,7 @@ function BrowserPage({ initialUrl, notice, translationSettings, onHome, onOpenUr
   useEffect(() => {
     return () => {
       window.knowledgeBrowser?.browser.hide();
+      void window.knowledgeBrowser?.browser.setBounds(null);
     };
   }, []);
 

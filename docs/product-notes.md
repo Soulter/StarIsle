@@ -178,13 +178,15 @@ Collection surface:
 - Clicking an article opens a right-side `Article Detail` area instead of directly reopening the URL.
 - The detail area lives below the `Collection` header and `Articles / Excerpts / Words / AI Chats` tabs; those controls keep their normal styling.
 - When Article Detail is open, the Articles list becomes compact: no cover thumbnail and no right-side last-opened/count block.
-- Clicking the Article Detail title reopens the article URL in `Read`; there is no separate `Open Original` button.
+- Clicking the Article Detail title opens the original URL in an embedded native browser on the right without leaving Collection. The compact article list collapses into a narrow rail while the detail remains visible; the rail's expand control restores the normal article-list + detail layout.
+- The embedded source browser has a small floating close control in its top-right corner; closing it uses the same animated return to article-list + detail.
 - Article Detail shows icon-labelled creation time and source-text length. Clicking the source-text metadata lazily loads the locally stored readable text into a scrollable raw-text dialog.
 - Article Detail is a single vertical flow, not tabs.
 - Article Detail Markdown renders headings, lists, blockquotes, code blocks, inline bold/italic/code, and KaTeX formulas. Inline math supports `$...$` and `\(...\)`; display math supports `$$...$$` and `\[...\]`.
 - The browser toolbar shows only the full URL in the address field. `Collect` explicitly saves the current article and immediately starts indexing; indexed articles count as collected even without excerpts, words, or AI chats.
 - A successfully indexed current article shows a disabled `Collected` button. Duplicate collect requests return the existing ready index; failed indexes remain retryable.
 - Right-clicking an article cover in Collection opens `Change cover`. The picker gathers page image candidates from the current DOM or fetched HTML, caches usable images locally, and lets the user choose a persistent manual cover. Later metadata refreshes do not overwrite a manual cover.
+- Right-clicking an article also offers `Delete article`. An in-app confirmation dialog warns that source text, indexes, entities, excerpts, words, AI chats, and local article media will be permanently removed together.
 - Ready Article Details place editable entity chips directly below the title and use one continuous BlockNote document without separate Summary or Analysis sections. Every generated document begins with a required one-paragraph summary, followed by the remaining Markdown sections. The Markdown is migrated once into persisted BlockNote nodes; formulas are stored as inline or block math nodes and rendered with KaTeX.
 - `Generate` extracts readable source text, saves one latest `articleSourceText`, then generates:
   - important entities

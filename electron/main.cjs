@@ -36,6 +36,7 @@ let browserVisible = false;
 let aiPanelOpen = false;
 let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let toolbarHeight = TOOLBAR_HEIGHT;
+let browserBoundsOverride = null;
 let settingsCache = null;
 let dictionaryCache = null;
 let artifactsCache = null;
@@ -1929,6 +1930,20 @@ function updateBrowserBounds() {
   }
 
   const [width, height] = mainWindow.getContentSize();
+
+  if (browserBoundsOverride) {
+    const x = Math.min(normalizeBoundsDimension(browserBoundsOverride.x), width);
+    const y = Math.min(normalizeBoundsDimension(browserBoundsOverride.y), height);
+
+    browserView.setBounds({
+      x,
+      y,
+      width: Math.min(normalizeBoundsDimension(browserBoundsOverride.width), width - x),
+      height: Math.min(normalizeBoundsDimension(browserBoundsOverride.height), height - y)
+    });
+    return;
+  }
+
   const panelWidth = aiPanelOpen ? AI_PANEL_WIDTH : 0;
 
   browserView.setBounds({
@@ -1992,7 +2007,10 @@ function createBrowserView() {
   browserView.webContents.on("did-navigate-in-page", () => {
     sendBrowserState();
   });
-  browserView.webContents.on("dom-ready", installSelectionToolbarInBrowser);
+  browserView.webContents.on("dom-ready", () => {
+    void installSelectionToolbarInBrowser();
+    void syncBrowserPreviewCloseButton();
+  });
 
   mainWindow.contentView.addChildView(browserView);
   updateBrowserBounds();
@@ -2012,6 +2030,92 @@ async function installSelectionToolbarInBrowser() {
     );
   } catch {
     // Some pages block script execution during early navigations; the next DOM-ready will retry.
+  }
+}
+
+function setBrowserPreviewCloseButton(enabled) {
+  const hostId = "__starisle_preview_close";
+  const existing = document.getElementById(hostId);
+
+  if (!enabled) {
+    existing?.remove();
+    return true;
+  }
+
+  if (existing) {
+    return true;
+  }
+
+  const host = document.createElement("div");
+  host.id = hostId;
+  host.style.cssText = [
+    "position:fixed!important",
+    "top:10px!important",
+    "right:10px!important",
+    "z-index:2147483647!important",
+    "width:26px!important",
+    "height:26px!important",
+    "pointer-events:auto!important"
+  ].join(";");
+
+  const shadow = host.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = `
+    button {
+      display: grid;
+      place-items: center;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border: 1px solid rgba(32, 33, 36, 0.12);
+      border-radius: 50%;
+      background: rgba(250, 250, 249, 0.82);
+      box-shadow: 0 2px 8px rgba(20, 24, 28, 0.1);
+      color: #202124;
+      cursor: pointer;
+      font: 300 18px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      opacity: 0.72;
+      backdrop-filter: blur(8px);
+      transition: background 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+    }
+    button:hover {
+      background: rgba(255, 255, 255, 0.96);
+      box-shadow: 0 3px 10px rgba(20, 24, 28, 0.14);
+      opacity: 1;
+    }
+    button:active {
+      background: #f0f0ee;
+    }
+    button:focus-visible {
+      outline: 2px solid #8ba6c8;
+      outline-offset: 2px;
+    }
+  `;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.title = "Close original article";
+  button.setAttribute("aria-label", "Close original article");
+  button.textContent = "×";
+  button.addEventListener("click", () => {
+    window.__knowledgeSelection?.closePreview?.();
+  });
+  shadow.append(style, button);
+  document.documentElement.appendChild(host);
+  return true;
+}
+
+async function syncBrowserPreviewCloseButton() {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return;
+  }
+
+  try {
+    await browserView.webContents.executeJavaScript(
+      `(${setBrowserPreviewCloseButton.toString()})(${Boolean(browserBoundsOverride)})`,
+      true
+    );
+  } catch {
+    // Navigation can replace the document while the preview state is changing.
   }
 }
 
@@ -3494,6 +3598,58 @@ async function updateArticleIndexContent(articleId, patch = {}) {
   return createArticleDetail(store, articleId);
 }
 
+async function removeArticleCachedFiles(articleId) {
+  const locations = [
+    {
+      directory: getArticleImagesDir(),
+      prefixes: [`${articleId}-`, `cover-option-${articleId}-`]
+    },
+    {
+      directory: getArticleFaviconsDir(),
+      prefixes: [`${articleId}-`]
+    }
+  ];
+
+  await Promise.all(locations.map(async ({ directory, prefixes }) => {
+    let fileNames = [];
+
+    try {
+      fileNames = await fs.readdir(directory);
+    } catch {
+      return;
+    }
+
+    await Promise.all(fileNames
+      .filter((fileName) => prefixes.some((prefix) => fileName.startsWith(prefix)))
+      .map((fileName) => fs.rm(path.join(directory, fileName), { force: true }).catch(() => undefined)));
+  }));
+}
+
+async function deleteArticleAndArtifacts(articleId) {
+  const store = await readArtifactsStore();
+  const article = findArticle(store, articleId);
+
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
+  }
+
+  store.articles = store.articles.filter((item) => item.id !== articleId);
+  store.words = store.words.filter((item) => item.articleId !== articleId);
+  store.excerpts = store.excerpts.filter((item) => item.articleId !== articleId);
+  store.aiThreads = store.aiThreads.filter((item) => item.articleId !== articleId);
+  store.articleSourceTexts = store.articleSourceTexts.filter((item) => item.articleId !== articleId);
+  store.articleIndexes = store.articleIndexes.filter((item) => item.articleId !== articleId);
+
+  await writeArtifactsStore(store);
+  await removeArticleCachedFiles(articleId);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { articleId, deleted: true });
+  }
+
+  return { deleted: true, articleId };
+}
+
 async function collectCurrentArticleAndGenerateIndex(payload = {}) {
   const articlePayload = sanitizeArticlePayload(payload);
   const browserUrl = browserView && !browserView.webContents.isDestroyed()
@@ -3556,6 +3712,7 @@ function createMainWindow() {
     mainWindow = null;
     browserView = null;
     browserVisible = false;
+    browserBoundsOverride = null;
   });
 
   if (isDev) {
@@ -3636,6 +3793,44 @@ ipcMain.handle("browser:set-layout", (_event, layout) => {
   }
 
   updateBrowserBounds();
+});
+
+ipcMain.handle("browser:set-bounds", (_event, bounds) => {
+  const previewWasEnabled = Boolean(browserBoundsOverride);
+
+  if (bounds === null) {
+    browserBoundsOverride = null;
+  } else if (
+    Number.isFinite(bounds?.x) &&
+    Number.isFinite(bounds?.y) &&
+    Number.isFinite(bounds?.width) &&
+    Number.isFinite(bounds?.height)
+  ) {
+    browserBoundsOverride = {
+      x: normalizeBoundsDimension(bounds.x),
+      y: normalizeBoundsDimension(bounds.y),
+      width: normalizeBoundsDimension(bounds.width),
+      height: normalizeBoundsDimension(bounds.height)
+    };
+  }
+
+  updateBrowserBounds();
+
+  if (previewWasEnabled !== Boolean(browserBoundsOverride)) {
+    void syncBrowserPreviewCloseButton();
+  }
+});
+
+ipcMain.on("browser:close-preview", (event) => {
+  if (
+    browserBoundsOverride &&
+    browserView &&
+    event.sender === browserView.webContents &&
+    mainWindow &&
+    !mainWindow.isDestroyed()
+  ) {
+    mainWindow.webContents.send("browser:preview-close");
+  }
 });
 
 ipcMain.handle("browser:go-back", () => {
@@ -4160,6 +4355,10 @@ ipcMain.handle("artifacts:set-cover", async (_event, payload = {}) => {
 
 ipcMain.handle("artifacts:update-index", async (_event, articleId, patch = {}) => {
   return updateArticleIndexContent(truncatePayloadText(articleId, 160), patch);
+});
+
+ipcMain.handle("artifacts:delete-article", async (_event, articleId) => {
+  return deleteArticleAndArtifacts(truncatePayloadText(articleId, 160));
 });
 
 app.whenReady().then(() => {
