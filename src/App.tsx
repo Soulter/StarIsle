@@ -2091,6 +2091,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
           <ArticleDetailPanel
             detail={articleDetail}
+            articles={snapshot?.articles || []}
             loading={detailLoading}
             generating={indexGeneratingArticleId === selectedArticleId}
             error={detailError}
@@ -2374,6 +2375,7 @@ function ArtifactDeleteDialog({ target, deleting, error, onClose, onConfirm }: A
 
 type ArticleDetailPanelProps = {
   detail: ArticleDetail | null;
+  articles: Article[];
   loading: boolean;
   generating: boolean;
   error: string;
@@ -2386,7 +2388,7 @@ type ArticleDetailPanelProps = {
   onOpenEntityPanel: (entityId: string) => void;
 };
 
-function ArticleDetailPanel({ detail, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview, onOpenArticle, onOpenEntityPanel }: ArticleDetailPanelProps) {
+function ArticleDetailPanel({ detail, articles, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview, onOpenArticle, onOpenEntityPanel }: ArticleDetailPanelProps) {
   const article = detail?.article;
   const index = detail?.index;
   const sourceText = detail?.sourceText;
@@ -2553,6 +2555,7 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
                   <ArticleBlockEditor
                     key={`${article.id}-document`}
                     markdown={normalizeArticleDocumentMarkdown(index.markdown || "")}
+                    articles={articles}
                     onCommit={(markdown) => onUpdateIndex({ markdown })}
                     onOpenArticle={onOpenArticle}
                   />
@@ -2563,6 +2566,7 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
                     <ArticleBlockEditor
                       key={`${article.id}-qa`}
                       markdown={index.qaMarkdown}
+                      articles={articles}
                       onCommit={(qaMarkdown) => onUpdateIndex({ qaMarkdown })}
                       onOpenArticle={onOpenArticle}
                     />
@@ -2575,8 +2579,23 @@ function ArticleDetailPanel({ detail, loading, generating, error, open, onClose,
                     <div>
                       {detail.referencedBy.map((reference) => (
                         <button key={reference.id} type="button" onClick={() => onOpenArticle(reference.id)}>
-                          <span>{reference.title || reference.url}</span>
-                          <ArrowRight size={14} strokeWidth={1.8} />
+                          <span
+                            className="article-backlinks__favicon"
+                            data-has-favicon={reference.faviconLocalUrl ? "true" : "false"}
+                            aria-hidden="true"
+                          >
+                            {reference.faviconLocalUrl ? (
+                              <img
+                                src={reference.faviconLocalUrl}
+                                alt=""
+                                onError={(event) => {
+                                  event.currentTarget.parentElement?.setAttribute("data-has-favicon", "false");
+                                }}
+                              />
+                            ) : null}
+                            <Globe2 size={13} strokeWidth={1.9} />
+                          </span>
+                          <span className="article-backlinks__title">{reference.title || reference.url}</span>
                         </button>
                       ))}
                     </div>
@@ -2709,7 +2728,11 @@ function splitTextWithInlineMath(node: Record<string, unknown>, inlineMath: Map<
   return result;
 }
 
-function addMathNodesToInlineContent(content: unknown, inlineMath: Map<string, string>): Record<string, any>[] {
+function addMathNodesToInlineContent(
+  content: unknown,
+  inlineMath: Map<string, string>,
+  articleReferences: Map<string, Article>
+): Record<string, any>[] {
   if (!Array.isArray(content)) {
     return [];
   }
@@ -2719,10 +2742,28 @@ function addMathNodesToInlineContent(content: unknown, inlineMath: Map<string, s
       return splitTextWithInlineMath(item, inlineMath);
     }
 
+    if (item?.type === "link") {
+      const href = String(item.href || item.props?.href || "");
+      const articleMatch = href.match(/^\.\.\/([^/]+)\/note\.md(?:#.*)?$/);
+      const article = articleMatch ? articleReferences.get(articleMatch[1]) : null;
+
+      if (articleMatch && article) {
+        return [{
+          type: "articleReference",
+          props: {
+            articleId: article.id,
+            title: article.title || serializeArticleInlineContent(item.content) || article.url,
+            href,
+            faviconUrl: article.faviconLocalUrl || ""
+          }
+        }];
+      }
+    }
+
     if (Array.isArray(item?.content)) {
       return [{
         ...item,
-        content: addMathNodesToInlineContent(item.content, inlineMath)
+        content: addMathNodesToInlineContent(item.content, inlineMath, articleReferences)
       }];
     }
 
@@ -2730,7 +2771,11 @@ function addMathNodesToInlineContent(content: unknown, inlineMath: Map<string, s
   });
 }
 
-function addMathNodesToTableContent(content: Record<string, any>, inlineMath: Map<string, string>) {
+function addMathNodesToTableContent(
+  content: Record<string, any>,
+  inlineMath: Map<string, string>,
+  articleReferences: Map<string, Article>
+) {
   if (content?.type !== "tableContent" || !Array.isArray(content.rows)) {
     return content;
   }
@@ -2742,12 +2787,12 @@ function addMathNodesToTableContent(content: Record<string, any>, inlineMath: Ma
       cells: Array.isArray(row.cells)
         ? row.cells.map((cell: Record<string, any>[] | Record<string, any>) => {
             if (Array.isArray(cell)) {
-              return addMathNodesToInlineContent(cell, inlineMath);
+              return addMathNodesToInlineContent(cell, inlineMath, articleReferences);
             }
 
             return {
               ...cell,
-              content: addMathNodesToInlineContent(cell?.content, inlineMath)
+              content: addMathNodesToInlineContent(cell?.content, inlineMath, articleReferences)
             };
           })
         : []
@@ -2758,7 +2803,8 @@ function addMathNodesToTableContent(content: Record<string, any>, inlineMath: Ma
 function addMathNodesToBlock(
   block: Record<string, any>,
   displayMath: Map<string, string>,
-  inlineMath: Map<string, string>
+  inlineMath: Map<string, string>,
+  articleReferences: Map<string, Article>
 ): Record<string, any> {
   const hasInlineContent = Array.isArray(block.content);
   const content = hasInlineContent ? block.content : [];
@@ -2776,19 +2822,20 @@ function addMathNodesToBlock(
   return {
     ...block,
     ...(hasInlineContent ? {
-      content: addMathNodesToInlineContent(content, inlineMath)
+      content: addMathNodesToInlineContent(content, inlineMath, articleReferences)
     } : block.content?.type === "tableContent" ? {
-      content: addMathNodesToTableContent(block.content, inlineMath)
+      content: addMathNodesToTableContent(block.content, inlineMath, articleReferences)
     } : {}),
     children: Array.isArray(block.children)
-      ? block.children.map((child: Record<string, any>) => addMathNodesToBlock(child, displayMath, inlineMath))
+      ? block.children.map((child: Record<string, any>) => addMathNodesToBlock(child, displayMath, inlineMath, articleReferences))
       : []
   };
 }
 
 function parseArticleMarkdownToBlocks(
   editor: { tryParseMarkdownToBlocks: (markdown: string) => Record<string, any>[] },
-  markdown: string
+  markdown: string,
+  articleReferences: Map<string, Article>
 ) {
   const displayMath = new Map<string, string>();
   const inlineMath = new Map<string, string>();
@@ -2805,7 +2852,7 @@ function parseArticleMarkdownToBlocks(
 
   return editor
     .tryParseMarkdownToBlocks(preparedMarkdown)
-    .map((block) => addMathNodesToBlock(block, displayMath, inlineMath));
+    .map((block) => addMathNodesToBlock(block, displayMath, inlineMath, articleReferences));
 }
 
 const InlineMathContent = createReactInlineContentSpec(
@@ -2822,6 +2869,47 @@ const InlineMathContent = createReactInlineContentSpec(
         className="article-math article-math--inline"
         dangerouslySetInnerHTML={{ __html: renderArticleMath(inlineContent.props.latex, false) }}
       />
+    )
+  }
+);
+
+const ArticleReferenceContent = createReactInlineContentSpec(
+  {
+    type: "articleReference",
+    propSchema: {
+      articleId: { default: "" },
+      title: { default: "" },
+      href: { default: "" },
+      faviconUrl: { default: "" }
+    },
+    content: "none"
+  },
+  {
+    render: ({ inlineContent }) => (
+      <a
+        className="article-reference-chip"
+        href={inlineContent.props.href}
+        data-article-id={inlineContent.props.articleId}
+        title={inlineContent.props.title}
+      >
+        <span
+          className="article-reference-chip__favicon"
+          data-has-favicon={inlineContent.props.faviconUrl ? "true" : "false"}
+          aria-hidden="true"
+        >
+          {inlineContent.props.faviconUrl ? (
+            <img
+              src={inlineContent.props.faviconUrl}
+              alt=""
+              onError={(event) => {
+                event.currentTarget.parentElement?.setAttribute("data-has-favicon", "false");
+              }}
+            />
+          ) : null}
+          <Globe2 size={13} strokeWidth={1.9} />
+        </span>
+        <span className="article-reference-chip__title">{inlineContent.props.title}</span>
+      </a>
     )
   }
 );
@@ -2851,13 +2939,15 @@ const articleEditorSchema = BlockNoteSchema.create({
   },
   inlineContentSpecs: {
     ...defaultInlineContentSpecs,
-    inlineMath: InlineMathContent
+    inlineMath: InlineMathContent,
+    articleReference: ArticleReferenceContent
   },
   styleSpecs: defaultStyleSpecs
 });
 
 type ArticleBlockEditorProps = {
   markdown: string;
+  articles?: Article[];
   onCommit: (markdown: string) => void | Promise<void>;
   onOpenArticle: (articleId: string) => void;
   editable?: boolean;
@@ -2871,6 +2961,12 @@ function serializeArticleInlineContent(content: unknown): string {
   return content.map((item: Record<string, any>): string => {
     if (item?.type === "inlineMath") {
       return `$${String(item.props?.latex || "").trim()}$`;
+    }
+
+    if (item?.type === "articleReference") {
+      const title = String(item.props?.title || "").replace(/([\\\[\]])/g, "\\$1");
+      const href = String(item.props?.href || "").replace(/\)/g, "\\)");
+      return `[${title}](${href})`;
     }
 
     if (item?.type === "link") {
@@ -3002,15 +3098,16 @@ function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[]
     .trim();
 }
 
-function ArticleBlockEditor({ markdown, onCommit, onOpenArticle, editable = true }: ArticleBlockEditorProps) {
+function ArticleBlockEditor({ markdown, articles = [], onCommit, onOpenArticle, editable = true }: ArticleBlockEditorProps) {
   const editor = useCreateBlockNote({ schema: articleEditorSchema });
+  const articleReferences = useMemo(() => new Map(articles.map((article) => [article.id, article])), [articles]);
   const hydratedRef = useRef(false);
   const lastSavedDocumentRef = useRef("");
   const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     hydratedRef.current = false;
-    const blocks = parseArticleMarkdownToBlocks(editor, markdown);
+    const blocks = parseArticleMarkdownToBlocks(editor, markdown, articleReferences);
 
     if (blocks.length > 0) {
       editor.replaceBlocks(editor.document, blocks as typeof editor.document);

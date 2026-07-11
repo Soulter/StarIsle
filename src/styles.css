@@ -2895,35 +2895,71 @@ button {
 }
 
 .article-backlinks > div {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .article-backlinks button {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 6px;
+  max-width: min(360px, 100%);
+  height: 27px;
   min-width: 0;
-  padding: 7px 0;
+  padding: 0 9px 0 6px;
   border: 0;
-  background: transparent;
-  color: #303338;
+  border-radius: 999px;
+  background: #f0f1ef;
+  color: #35393e;
   cursor: pointer;
   font: inherit;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 650;
   text-align: left;
+  transition:
+    background 160ms ease,
+    color 160ms ease;
 }
 
-.article-backlinks button span {
+.article-backlinks button:hover {
+  background: #e6e8e5;
+  color: #151719;
+}
+
+.article-backlinks__title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.article-backlinks button svg {
-  flex: 0 0 auto;
-  color: #92979d;
+.article-backlinks__favicon {
+  position: relative;
+  display: inline-grid;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 4px;
+  color: #8b9096;
+}
+
+.article-backlinks__favicon img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.article-backlinks__favicon[data-has-favicon="true"] svg {
+  display: none;
+}
+
+.article-backlinks__favicon[data-has-favicon="false"] img {
+  display: none;
 }
 
 .entity-chips {
@@ -3173,6 +3209,73 @@ button {
   padding: 7px 0 5px;
   overflow-x: auto;
   text-align: center;
+}
+
+.article-reference-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(360px, 100%);
+  height: 27px;
+  margin: 0 2px;
+  padding: 0 9px 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: #f0f1ef;
+  color: #35393e !important;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1;
+  text-decoration: none !important;
+  vertical-align: middle;
+  white-space: nowrap;
+  transition:
+    background 160ms ease,
+    color 160ms ease;
+}
+
+.article-reference-chip:hover {
+  background: #e6e8e5;
+  color: #151719 !important;
+}
+
+.article-reference-chip:focus-visible {
+  outline: 2px solid rgba(2, 133, 255, 0.3);
+  outline-offset: 2px;
+}
+
+.article-reference-chip__favicon {
+  position: relative;
+  display: inline-grid;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 4px;
+  color: #8b9096;
+}
+
+.article-reference-chip__favicon img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.article-reference-chip__favicon[data-has-favicon="true"] svg {
+  display: none;
+}
+
+.article-reference-chip__favicon[data-has-favicon="false"] img {
+  display: none;
+}
+
+.article-reference-chip__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .notion-markdown-editor .bn-block-content[data-content-type="mathBlock"] {
