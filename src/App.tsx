@@ -642,6 +642,10 @@ function App() {
   const [notice, setNotice] = useState("");
   const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
   const [translationSettings, setTranslationSettings] = useState(getInitialTranslationSettings);
+  const [collectionBrowserVisible, setCollectionBrowserVisible] = useState(false);
+  const translationBusyRef = useRef(false);
+  const browserHostsImmersiveTranslation = route.name === "browser"
+    || (route.name === "collection" && (collectionBrowserVisible || Boolean(route.sourcePreviewUrl)));
   const activeWallpaperMode: WallpaperMode = wallpaperSettings.enabled
     ? wallpaperSettings.source === "local" ? "custom" : "bing-daily"
     : "plain";
@@ -670,6 +674,50 @@ function App() {
       applyTranslationSettings(settings);
     });
   }, []);
+
+  useEffect(() => {
+    if (!translationSettings.enabled) {
+      void window.knowledgeBrowser?.translation.clear();
+      return;
+    }
+
+    if (!browserHostsImmersiveTranslation) {
+      return;
+    }
+
+    let stopped = false;
+
+    async function translateVisibleArea() {
+      if (stopped || translationBusyRef.current) {
+        return;
+      }
+
+      translationBusyRef.current = true;
+
+      try {
+        await window.knowledgeBrowser?.translation.translateVisible({
+          targetLanguage: translationSettings.targetLanguage,
+          model: ""
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error || "");
+
+        if (!message.includes("BROWSER_NOT_OPEN")) {
+          stopped = true;
+        }
+      } finally {
+        translationBusyRef.current = false;
+      }
+    }
+
+    void translateVisibleArea();
+    const interval = window.setInterval(() => void translateVisibleArea(), 1100);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(interval);
+    };
+  }, [browserHostsImmersiveTranslation, translationSettings.enabled, translationSettings.targetLanguage]);
 
   useEffect(() => {
     function syncNativeBrowserLayout() {
@@ -762,7 +810,6 @@ function App() {
         <BrowserPage
           initialUrl={route.url}
           revealToolbar={route.revealToolbar === true}
-          translationSettings={translationSettings}
           onHome={goHome}
           onOpenUrl={openUrl}
           onCurrentUrlChange={(url, title) => {
@@ -776,6 +823,7 @@ function App() {
       ) : route.name === "collection" ? (
         <CollectionPage
           onOpenUrl={openUrl}
+          onSourcePreviewOpenChange={setCollectionBrowserVisible}
           onReturnToRead={(url) => {
             setLastReadRoute({ name: "browser", url });
             setRoute({ name: "browser", url, revealToolbar: true });
@@ -1117,6 +1165,7 @@ function Omnibox({ inputRef, value, placeholder, onChange, onSubmit }: OmniboxPr
 
 type CollectionPageProps = {
   onOpenUrl: (input: string) => void;
+  onSourcePreviewOpenChange: (open: boolean) => void;
   onReturnToRead: (url: string) => void;
   initialArticleId?: string;
   initialSourcePreviewUrl?: string;
@@ -1191,7 +1240,11 @@ type ArticleIndexEditPatch = {
   entities?: ArticleEntity[];
 };
 
-function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", initialSourcePreviewUrl = "", animateBrowserHandoff = false }: CollectionPageProps) {
+type ArtifactDeleteTarget =
+  | { kind: "excerpt"; item: ExcerptItem }
+  | { kind: "word"; item: WordItem };
+
+function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, initialArticleId = "", initialSourcePreviewUrl = "", animateBrowserHandoff = false }: CollectionPageProps) {
   const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
   const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState(initialArticleId);
@@ -1211,6 +1264,10 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
   const [deleteDialogArticle, setDeleteDialogArticle] = useState<Article | null>(null);
   const [articleDeleting, setArticleDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [artifactContextMenu, setArtifactContextMenu] = useState<{ target: ArtifactDeleteTarget; x: number; y: number } | null>(null);
+  const [artifactDeleteTarget, setArtifactDeleteTarget] = useState<ArtifactDeleteTarget | null>(null);
+  const [artifactDeleting, setArtifactDeleting] = useState(false);
+  const [artifactDeleteError, setArtifactDeleteError] = useState("");
   const [entityPanelId, setEntityPanelId] = useState("");
   const coverRequestIdRef = useRef(0);
   const browserPaneRef = useRef<HTMLDivElement>(null);
@@ -1438,6 +1495,17 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
     });
   }
 
+  function showArtifactContextMenu(event: ReactMouseEvent<HTMLElement>, target: ArtifactDeleteTarget) {
+    event.preventDefault();
+    event.stopPropagation();
+    setCoverContextMenu(null);
+    setArtifactContextMenu({
+      target,
+      x: Math.min(event.clientX, window.innerWidth - 176),
+      y: Math.min(event.clientY, window.innerHeight - 52)
+    });
+  }
+
   async function openCoverDialog(article: Article) {
     const requestId = coverRequestIdRef.current + 1;
     coverRequestIdRef.current = requestId;
@@ -1530,6 +1598,49 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
     }
   }
 
+  function openArtifactDeleteDialog(target: ArtifactDeleteTarget) {
+    setArtifactContextMenu(null);
+    setArtifactDeleteTarget(target);
+    setArtifactDeleteError("");
+  }
+
+  function closeArtifactDeleteDialog() {
+    if (artifactDeleting) {
+      return;
+    }
+
+    setArtifactDeleteTarget(null);
+    setArtifactDeleteError("");
+  }
+
+  async function confirmDeleteArtifact() {
+    const target = artifactDeleteTarget;
+
+    if (!target || artifactDeleting) {
+      return;
+    }
+
+    setArtifactDeleting(true);
+    setArtifactDeleteError("");
+
+    try {
+      const result = target.kind === "excerpt"
+        ? await window.knowledgeBrowser?.artifacts?.deleteExcerpt?.(target.item.id)
+        : await window.knowledgeBrowser?.artifacts?.deleteWord?.(target.item.id);
+
+      if (!result?.deleted) {
+        throw new Error("ARTIFACT_DELETE_UNAVAILABLE");
+      }
+
+      setArtifactDeleteTarget(null);
+      await refreshCollection();
+    } catch {
+      setArtifactDeleteError(`Could not delete this ${target.kind}.`);
+    } finally {
+      setArtifactDeleting(false);
+    }
+  }
+
   async function applySelectedCover() {
     const article = coverDialogArticle;
     const candidate = coverCandidates.find((item) => item.id === selectedCoverId);
@@ -1572,6 +1683,12 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
   useEffect(() => {
     void refreshCollection();
   }, []);
+
+  useEffect(() => {
+    onSourcePreviewOpenChange(sourcePreviewOpen);
+
+    return () => onSourcePreviewOpenChange(false);
+  }, [onSourcePreviewOpenChange, sourcePreviewOpen]);
 
   useEffect(() => {
     if (!initialArticleId) {
@@ -1688,6 +1805,21 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
   }, [coverContextMenu]);
 
   useEffect(() => {
+    if (!artifactContextMenu) {
+      return;
+    }
+
+    const closeMenu = () => setArtifactContextMenu(null);
+    window.addEventListener("pointerdown", closeMenu);
+    window.addEventListener("blur", closeMenu);
+
+    return () => {
+      window.removeEventListener("pointerdown", closeMenu);
+      window.removeEventListener("blur", closeMenu);
+    };
+  }, [artifactContextMenu]);
+
+  useEffect(() => {
     if (!coverDialogArticle) {
       return;
     }
@@ -1716,6 +1848,21 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
     window.addEventListener("keydown", handleDialogKeyDown);
     return () => window.removeEventListener("keydown", handleDialogKeyDown);
   }, [deleteDialogArticle, articleDeleting]);
+
+  useEffect(() => {
+    if (!artifactDeleteTarget) {
+      return;
+    }
+
+    const handleDialogKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeArtifactDeleteDialog();
+      }
+    };
+
+    window.addEventListener("keydown", handleDialogKeyDown);
+    return () => window.removeEventListener("keydown", handleDialogKeyDown);
+  }, [artifactDeleteTarget, artifactDeleting]);
 
   useEffect(() => {
     if (!entityPanelId) {
@@ -1861,7 +2008,13 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
 
           {activeTab === "excerpts" ? (
             excerpts.length > 0 ? excerpts.map((item) => (
-              <button className="artifact-row artifact-row--excerpt artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
+              <button
+                className="artifact-row artifact-row--excerpt artifact-row--button artifact-row--deletable"
+                key={item.id}
+                type="button"
+                onClick={() => onOpenUrl(item.sourceUrl)}
+                onContextMenu={(event) => showArtifactContextMenu(event, { kind: "excerpt", item })}
+              >
                 <div className="artifact-excerpt-mark" aria-hidden="true">
                   <Quote size={16} strokeWidth={2} />
                 </div>
@@ -1881,7 +2034,13 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
 
           {activeTab === "words" ? (
             words.length > 0 ? words.map((item) => (
-              <button className="artifact-row artifact-row--button" key={item.id} type="button" onClick={() => onOpenUrl(item.sourceUrl)}>
+              <button
+                className="artifact-row artifact-row--button artifact-row--deletable"
+                key={item.id}
+                type="button"
+                onClick={() => onOpenUrl(item.sourceUrl)}
+                onContextMenu={(event) => showArtifactContextMenu(event, { kind: "word", item })}
+              >
                 <div className="artifact-row__main">
                   <div className="artifact-title">{item.word} {item.phonetic ? <span className="artifact-phonetic">/{item.phonetic}/</span> : null}</div>
                   <div className="artifact-note">{item.translation || item.definition || "No local definition"}</div>
@@ -1959,6 +2118,25 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
         </div>
       ) : null}
 
+      {artifactContextMenu ? (
+        <div
+          className="cover-context-menu artifact-context-menu"
+          role="menu"
+          style={{ left: artifactContextMenu.x, top: artifactContextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <button
+            className="cover-context-menu__danger"
+            type="button"
+            role="menuitem"
+            onClick={() => openArtifactDeleteDialog(artifactContextMenu.target)}
+          >
+            <Trash2 size={15} strokeWidth={1.9} />
+            Delete {artifactContextMenu.target.kind}
+          </button>
+        </div>
+      ) : null}
+
       {coverDialogArticle ? (
         <ArticleCoverDialog
           article={coverDialogArticle}
@@ -1980,6 +2158,16 @@ function CollectionPage({ onOpenUrl, onReturnToRead, initialArticleId = "", init
           error={deleteError}
           onClose={closeDeleteDialog}
           onConfirm={() => void confirmDeleteArticle()}
+        />
+      ) : null}
+
+      {artifactDeleteTarget ? (
+        <ArtifactDeleteDialog
+          target={artifactDeleteTarget}
+          deleting={artifactDeleting}
+          error={artifactDeleteError}
+          onClose={closeArtifactDeleteDialog}
+          onConfirm={() => void confirmDeleteArtifact()}
         />
       ) : null}
     </section>
@@ -2109,6 +2297,54 @@ function ArticleDeleteDialog({ article, deleting, error, onClose, onConfirm }: A
           <button className="article-delete-dialog__cancel" type="button" disabled={deleting} onClick={onClose}>Cancel</button>
           <button className="article-delete-dialog__confirm" type="button" disabled={deleting} onClick={onConfirm}>
             {deleting ? "Deleting..." : "Delete article"}
+          </button>
+        </footer>
+      </section>
+    </div>,
+    document.body
+  );
+}
+
+type ArtifactDeleteDialogProps = {
+  target: ArtifactDeleteTarget;
+  deleting: boolean;
+  error: string;
+  onClose: () => void;
+  onConfirm: () => void;
+};
+
+function ArtifactDeleteDialog({ target, deleting, error, onClose, onConfirm }: ArtifactDeleteDialogProps) {
+  const label = target.kind === "excerpt" ? "excerpt" : "word";
+  const title = target.kind === "excerpt"
+    ? clipText(target.item.selectedText, 120)
+    : target.item.word;
+  const message = target.kind === "excerpt"
+    ? "This permanently deletes the excerpt and its note. The source article remains in Collection."
+    : "This removes the saved word, example sentence, and source reference. The source article remains in Collection.";
+
+  return createPortal(
+    <div
+      className="article-delete-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) {
+          onClose();
+        }
+      }}
+    >
+      <section className="article-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="artifact-delete-dialog-title" aria-describedby="artifact-delete-dialog-description">
+        <header>
+          <div>
+            <h2 id="artifact-delete-dialog-title">Delete {label}?</h2>
+            <p>{title}</p>
+          </div>
+        </header>
+        <p id="artifact-delete-dialog-description" className="article-delete-dialog__message">{message}</p>
+        {error ? <div className="article-delete-dialog__error">{error}</div> : null}
+        <footer>
+          <button className="article-delete-dialog__cancel" type="button" disabled={deleting} onClick={onClose}>Cancel</button>
+          <button className="article-delete-dialog__confirm" type="button" disabled={deleting} onClick={onConfirm}>
+            {deleting ? "Deleting..." : `Delete ${label}`}
           </button>
         </footer>
       </section>
@@ -4515,7 +4751,6 @@ type BrowserPageProps = {
   initialUrl: string;
   revealToolbar?: boolean;
   notice: string;
-  translationSettings: TranslationSettings;
   onHome: () => void;
   onOpenUrl: (input: string) => void;
   onCurrentUrlChange: (url: string, title: string) => void;
@@ -4534,7 +4769,7 @@ type CollectSnapshotEffect = {
   active: boolean;
 };
 
-function BrowserPage({ initialUrl, revealToolbar = false, notice, translationSettings, onHome, onOpenUrl, onCurrentUrlChange, onOpenCollectedArticle, onShowNotice }: BrowserPageProps) {
+function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpenUrl, onCurrentUrlChange, onOpenCollectedArticle, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const collectButtonRef = useRef<HTMLButtonElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
@@ -4544,15 +4779,12 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, translationSet
   const [isLoading, setIsLoading] = useState(true);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>("assistant");
-  const [translationModel, setTranslationModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
-  const [translationAutoEnabled, setTranslationAutoEnabled] = useState(translationSettings.enabled);
   const [translationStatus, setTranslationStatus] = useState("");
   const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
   const [collectedArticleId, setCollectedArticleId] = useState("");
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
   const [collectSnapshotEffect, setCollectSnapshotEffect] = useState<CollectSnapshotEffect | null>(null);
-  const translationBusyRef = useRef(false);
   const collectEffectTimerRef = useRef<number | null>(null);
   const collectEffectMountedRef = useRef(true);
   const browserHandoffRef = useRef(false);
@@ -4673,41 +4905,6 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, translationSet
       void refreshArtifacts();
     });
   }, [currentUrl]);
-
-  useEffect(() => {
-    window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
-      const model = result.model || window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel;
-
-      setTranslationModel(model);
-      window.localStorage.setItem(openAIModelKey, model);
-    });
-  }, []);
-
-  useEffect(() => {
-    setTranslationAutoEnabled(translationSettings.enabled);
-
-    if (!translationSettings.enabled) {
-      void window.knowledgeBrowser?.translation.clear();
-    }
-  }, [translationSettings.enabled]);
-
-  useEffect(() => {
-    if (translationAutoEnabled && !isLoading) {
-      void translateVisibleArea({ silent: true });
-    }
-  }, [translationAutoEnabled, isLoading, currentUrl, translationSettings.targetLanguage, translationModel]);
-
-  useEffect(() => {
-    if (!translationAutoEnabled) {
-      return;
-    }
-
-    const interval = window.setInterval(() => {
-      void translateVisibleArea({ silent: true });
-    }, 1100);
-
-    return () => window.clearInterval(interval);
-  }, [translationAutoEnabled, translationSettings.targetLanguage, translationModel]);
 
   useEffect(() => {
     return () => {
@@ -4848,41 +5045,6 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, translationSet
     }
 
     void collectCurrentArticle();
-  }
-
-  async function translateVisibleArea(options: { silent?: boolean } = {}) {
-    if (translationBusyRef.current) {
-      return;
-    }
-
-    translationBusyRef.current = true;
-
-    if (!options.silent) {
-      setTranslationStatus("Translating visible area...");
-    }
-
-    try {
-      const result = await window.knowledgeBrowser?.translation.translateVisible({
-        targetLanguage: translationSettings.targetLanguage,
-        model: translationModel
-      });
-
-      if (!result || result.collected === 0) {
-        if (!options.silent) {
-          setTranslationStatus("No visible text found.");
-        }
-      } else if (!options.silent) {
-        setTranslationStatus(`Translated ${result.applied} visible blocks.`);
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "";
-      setTranslationAutoEnabled(false);
-      if (!options.silent) {
-        setTranslationStatus(message.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key first." : "Translation failed.");
-      }
-    } finally {
-      translationBusyRef.current = false;
-    }
   }
 
   function restoreThread(thread: AIThread) {

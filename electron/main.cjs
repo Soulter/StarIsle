@@ -2635,8 +2635,74 @@ function installSelectionToolbar() {
       }
 
       #${rootId} .kb-wordbook {
+        width: 86px;
+        overflow: hidden;
+        gap: 6px;
         background: #161719;
         color: #ffffff;
+        transition:
+          width 420ms cubic-bezier(0.16, 1, 0.3, 1),
+          background 180ms ease,
+          color 180ms ease,
+          transform 130ms ease;
+      }
+
+      #${rootId} .kb-wordbook[data-state="saving"] {
+        width: 104px;
+        background: #3a83f7;
+        color: #ffffff;
+      }
+
+      #${rootId} .kb-wordbook[data-state="added"] {
+        width: 72px;
+        background: #eceeeb;
+        color: #30343a;
+      }
+
+      #${rootId} .kb-wordbook:disabled {
+        cursor: default;
+        transform: none;
+      }
+
+      #${rootId} .kb-wordbook-dots {
+        display: none;
+        flex: 0 0 18px;
+        align-items: center;
+        justify-content: space-between;
+        width: 18px;
+        height: 14px;
+      }
+
+      #${rootId} .kb-wordbook[data-state="saving"] .kb-wordbook-dots {
+        display: inline-flex;
+      }
+
+      #${rootId} .kb-wordbook-dots i {
+        width: 4px;
+        height: 4px;
+        border-radius: 999px;
+        background: currentColor;
+        animation: __kb_wordbook_dot_hop 1700ms ease-in-out infinite;
+      }
+
+      #${rootId} .kb-wordbook-dots i:nth-child(2) {
+        animation-delay: 120ms;
+      }
+
+      #${rootId} .kb-wordbook-dots i:nth-child(3) {
+        animation-delay: 240ms;
+      }
+
+      @keyframes __kb_wordbook_dot_hop {
+        0%, 22%, 100% {
+          opacity: 0.62;
+          transform: translateY(1px);
+        }
+
+        9% {
+          opacity: 1;
+          transform: translateY(-3px);
+        }
       }
 
       #${rootId} .kb-selection-status {
@@ -2691,7 +2757,10 @@ function installSelectionToolbar() {
         <div class="kb-selection-actions">
           <button class="kb-selection-excerpt" type="button">✍️ 摘录</button>
           <button class="kb-selection-ask" type="button">✨ 询问</button>
-          <button class="kb-wordbook" type="button">＋ 单词本</button>
+          <button class="kb-wordbook" type="button" data-state="idle">
+            <span class="kb-wordbook-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="kb-wordbook-label">＋ 单词本</span>
+          </button>
         </div>
         <div class="kb-selection-status" aria-live="polite"></div>
       </div>
@@ -2898,28 +2967,43 @@ function installSelectionToolbar() {
       .catch(() => renderDictionaryResult({ installed: false, found: false }, token));
   }
 
+  function setWordbookButtonState(nextState) {
+    if (!wordbookButton) {
+      return;
+    }
+
+    const label = wordbookButton.querySelector(".kb-wordbook-label");
+    wordbookButton.dataset.state = nextState;
+    wordbookButton.disabled = nextState === "saving" || nextState === "added";
+
+    if (label) {
+      label.textContent = nextState === "saving" ? "加入中" : nextState === "added" ? "已加入" : "＋ 单词本";
+    }
+  }
+
   async function saveCurrentWord() {
-    if (!wordbookPayload || !window.__knowledgeSelection?.saveWord) {
+    if (!wordbookPayload || !window.__knowledgeSelection?.saveWord || wordbookButton?.disabled) {
       return;
     }
 
     wakePopover();
-    wordbookButton.textContent = "保存中";
+    setWordbookButtonState("saving");
 
     try {
-      const result = await window.__knowledgeSelection.saveWord(wordbookPayload);
-      status.textContent = result?.duplicate ? "已在单词本" : "已加入单词本";
-      wordbookButton.textContent = "＋ 单词本";
-      root.dataset.state = "sent";
+      await window.__knowledgeSelection.saveWord(wordbookPayload);
+      status.textContent = "";
+      root.dataset.state = "ready";
+      setWordbookButtonState("added");
     } catch {
       status.textContent = "保存失败";
-      wordbookButton.textContent = "＋ 单词本";
       root.dataset.state = "sent";
+      setWordbookButtonState("idle");
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(hidePopover, 1100);
     }
 
     window.clearTimeout(restTimer);
-    window.clearTimeout(hideTimer);
-    hideTimer = window.setTimeout(hidePopover, 1100);
+    scheduleRest();
   }
 
   function getSelectionRect(selection) {
@@ -3068,7 +3152,7 @@ function installSelectionToolbar() {
       wordTerm.textContent = wordbookPayload.word;
       wordPhonetic.textContent = "";
       wordDefinition.textContent = "查词中...";
-      wordbookButton.textContent = "＋ 单词本";
+      setWordbookButtonState("idle");
       lookupCurrentWord();
     } else {
       popover.dataset.mode = "selection";
@@ -3703,7 +3787,7 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
     type: "function",
     function: {
       name: "create_entity",
-      description: "Create one high-signal Entity Markdown record found explicitly in the current article. Entity lookup and merging are intentionally disabled in this version.",
+      description: "Create one high-signal, standalone Entity Markdown record found explicitly in the current article. It must remain understandable outside the article. Entity lookup and merging are intentionally disabled in this version.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -3711,7 +3795,7 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
           title: { type: "string" },
           type: { type: "string", enum: ["concept", "method", "system", "paper", "person", "organization", "dataset", "model", "tool", "other"] },
           aliases: { type: "array", items: { type: "string" }, maxItems: 16 },
-          markdown_body: { type: "string", description: "A concise reusable explanation grounded in the current article." }
+          markdown_body: { type: "string", description: "A concise reusable definition of the entity itself. Begin with its canonical name; never use article-relative phrases such as '本文', '本篇', 'the article', or 'the author'." }
         },
         required: ["title", "type", "aliases", "markdown_body"]
       }
@@ -3957,7 +4041,10 @@ function createIndexAgentSystemPrompt() {
     "Do not add a bibliography, citation numbering, or academic-style references. Mention a related note naturally in the prose using its relative Markdown path.",
     "Extract zero to twelve high-signal entities. Exclude generic nouns, broad themes, section labels, incidental examples, and entities not explicitly supported by the source.",
     "Entity lookup, deduplication, and merging are disabled in this version. Do not search the entity registry. Create records only for explicit high-signal entities in the current article.",
-    "An entity Markdown body is a concise reusable explanation of the entity. A mention role explains only how it functions in the current article.",
+    "An entity Markdown body is a concise reusable explanation of the entity itself. It must make sense when opened alone months later, with no knowledge of the source article.",
+    "Begin an entity body with the entity's canonical name and a direct definition, for example 'Raft 是一个...' or 'Held draft 是一种...'. Never begin with or rely on phrases such as '本文', '本篇', '这篇文章', '该论文', '文中', '作者认为', 'this article', 'this paper', or 'the author'.",
+    "Describe intrinsic identity, purpose, mechanism, or distinguishing properties. Put claims about how the current article uses or discusses the entity only in the entity mention role, not in the reusable entity body.",
+    "Choose the most specific supported entity type. Use 'other' only when concept, method, system, paper, person, organization, dataset, model, and tool are all genuinely inapplicable.",
     "Use tools deliberately, keep reads bounded, write the complete current note and Q&A together with write_current_note, then call submit_index."
   ].join("\n");
 }
@@ -3993,6 +4080,10 @@ function hasRequiredArticleQA(markdown) {
   return /^## 相关问题与回答[ \t]*$/m.test(text) && questionCount >= 3;
 }
 
+function hasArticleRelativeEntityLanguage(markdown) {
+  return /(?:本文|本篇|这篇(?:文章|论文|博客)|该(?:文章|论文|博客)|文中|文章中|论文中|作者(?:认为|主张|提出|介绍|描述)|this (?:article|paper|post)|the (?:article|paper|post|author) (?:argues|claims|proposes|presents|describes|introduces))/i.test(String(markdown || ""));
+}
+
 async function executeIndexAgentTool({ toolCall, state, articleId }) {
   const name = toolCall?.function?.name || "";
   const input = parseToolArguments(toolCall);
@@ -4025,6 +4116,10 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
 
     if (!entity.title || !entity.body) {
       throw new Error("ENTITY_INPUT_INVALID");
+    }
+
+    if (hasArticleRelativeEntityLanguage(entity.body)) {
+      throw new Error("ENTITY_BODY_NOT_STANDALONE: Define the entity by canonical name and intrinsic properties; do not refer to the current article, paper, post, or author.");
     }
 
     state.entities.set(id, entity);
@@ -4897,6 +4992,50 @@ async function deleteArticleAndArtifacts(articleId) {
   }
 
   return { deleted: true, articleId };
+}
+
+async function deleteExcerptArtifact(excerptId) {
+  const store = await readArtifactsStore();
+  const excerpt = store.excerpts.find((item) => item.id === excerptId);
+
+  if (!excerpt) {
+    throw new Error("EXCERPT_MISSING");
+  }
+
+  store.excerpts = store.excerpts.filter((item) => item.id !== excerptId);
+  await writeArtifactsStore(store);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", {
+      articleId: excerpt.articleId,
+      excerptId,
+      deleted: true
+    });
+  }
+
+  return { deleted: true, excerptId, articleId: excerpt.articleId };
+}
+
+async function deleteWordArtifact(wordId) {
+  const store = await readArtifactsStore();
+  const word = store.words.find((item) => item.id === wordId);
+
+  if (!word) {
+    throw new Error("WORD_MISSING");
+  }
+
+  store.words = store.words.filter((item) => item.id !== wordId);
+  await writeArtifactsStore(store);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", {
+      articleId: word.articleId,
+      wordId,
+      deleted: true
+    });
+  }
+
+  return { deleted: true, wordId, articleId: word.articleId };
 }
 
 async function collectCurrentArticleAndGenerateIndex(payload = {}) {
@@ -5865,6 +6004,14 @@ ipcMain.handle("entities:update-title", async (_event, entityId, title) => {
 
 ipcMain.handle("artifacts:delete-article", async (_event, articleId) => {
   return deleteArticleAndArtifacts(truncatePayloadText(articleId, 160));
+});
+
+ipcMain.handle("artifacts:delete-excerpt", async (_event, excerptId) => {
+  return deleteExcerptArtifact(truncatePayloadText(excerptId, 160));
+});
+
+ipcMain.handle("artifacts:delete-word", async (_event, wordId) => {
+  return deleteWordArtifact(truncatePayloadText(wordId, 160));
 });
 
 app.whenReady().then(() => {

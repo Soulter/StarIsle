@@ -427,7 +427,9 @@ declare global {
           entities?: ArticleEntity[];
         }) => Promise<ArticleDetail | null>;
         deleteArticle?: (articleId: string) => Promise<{ deleted: boolean; articleId: string }>;
-        onChanged: (listener: (payload: { articleId?: string; entityId?: string }) => void) => () => void;
+        deleteExcerpt?: (excerptId: string) => Promise<{ deleted: boolean; excerptId: string; articleId: string }>;
+        deleteWord?: (wordId: string) => Promise<{ deleted: boolean; wordId: string; articleId: string }>;
+        onChanged: (listener: (payload: { articleId?: string; entityId?: string; excerptId?: string; wordId?: string; deleted?: boolean }) => void) => () => void;
       };
     };
   }

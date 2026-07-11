@@ -93,6 +93,8 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     setCover: (payload) => ipcRenderer.invoke("artifacts:set-cover", payload),
     updateIndex: (articleId, patch) => ipcRenderer.invoke("artifacts:update-index", articleId, patch),
     deleteArticle: (articleId) => ipcRenderer.invoke("artifacts:delete-article", articleId),
+    deleteExcerpt: (excerptId) => ipcRenderer.invoke("artifacts:delete-excerpt", excerptId),
+    deleteWord: (wordId) => ipcRenderer.invoke("artifacts:delete-word", wordId),
     onChanged: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
       ipcRenderer.on("artifacts:changed", wrapped);
