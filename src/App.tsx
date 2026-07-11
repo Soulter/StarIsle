@@ -2855,6 +2855,195 @@ function parseArticleMarkdownToBlocks(
     .map((block) => addMathNodesToBlock(block, displayMath, inlineMath, articleReferences));
 }
 
+type MathEditorPopoverProps = {
+  anchorRef: RefObject<HTMLElement | null>;
+  latex: string;
+  displayMode: boolean;
+  onChange: (latex: string) => void;
+  onClose: () => void;
+};
+
+function MathEditorPopover({ anchorRef, latex, displayMode, onChange, onClose }: MathEditorPopoverProps) {
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const onCloseRef = useRef(onClose);
+  const [position, setPosition] = useState({ left: 12, top: 12, width: 360 });
+  onCloseRef.current = onClose;
+
+  useLayoutEffect(() => {
+    const updatePosition = () => {
+      const anchor = anchorRef.current;
+      const popover = popoverRef.current;
+
+      if (!anchor || !popover) {
+        return;
+      }
+
+      const anchorBounds = anchor.getBoundingClientRect();
+      const popoverBounds = popover.getBoundingClientRect();
+      const width = Math.min(380, Math.max(280, window.innerWidth - 24));
+      const left = Math.min(
+        Math.max(12, anchorBounds.left + (anchorBounds.width - width) / 2),
+        window.innerWidth - width - 12
+      );
+      const spaceBelow = window.innerHeight - anchorBounds.bottom;
+      const top = spaceBelow >= popoverBounds.height + 20
+        ? anchorBounds.bottom + 8
+        : Math.max(12, anchorBounds.top - popoverBounds.height - 8);
+
+      setPosition({ left, top, width });
+    };
+
+    updatePosition();
+    const frame = window.requestAnimationFrame(updatePosition);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [anchorRef]);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    const inputLength = inputRef.current?.value.length || 0;
+    inputRef.current?.setSelectionRange(inputLength, inputLength);
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+
+      if (!popoverRef.current?.contains(target) && !anchorRef.current?.contains(target)) {
+        onCloseRef.current();
+      }
+    };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+
+    document.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [anchorRef]);
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      className="math-editor-popover"
+      style={{ left: position.left, top: position.top, width: position.width }}
+      role="dialog"
+      aria-label="Edit formula"
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div className="math-editor-popover__header">
+        <span>Formula</span>
+        <button type="button" aria-label="Close formula editor" title="Close" onClick={onClose}>
+          <X size={15} strokeWidth={1.9} />
+        </button>
+      </div>
+      <div
+        className={`math-editor-popover__preview${displayMode ? " math-editor-popover__preview--block" : ""}`}
+        data-empty={latex.trim() ? "false" : "true"}
+      >
+        {latex.trim() ? (
+          <span dangerouslySetInnerHTML={{ __html: renderArticleMath(latex, displayMode) }} />
+        ) : (
+          <span className="math-editor-popover__placeholder">Formula preview</span>
+        )}
+      </div>
+      <textarea
+        ref={inputRef}
+        value={latex}
+        rows={3}
+        spellCheck={false}
+        aria-label="LaTeX formula"
+        placeholder="x^2 + y^2"
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>,
+    document.body
+  );
+}
+
+function InlineMathEditor({ inlineContent, updateInlineContent, editor }: {
+  inlineContent: { props: { latex: string } };
+  updateInlineContent: (update: { type: "inlineMath"; props: { latex: string } }) => void;
+  editor: { isEditable: boolean };
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const latex = inlineContent.props.latex;
+
+  return (
+    <>
+      <button
+        ref={anchorRef}
+        className="article-math article-math--inline article-math-trigger"
+        type="button"
+        data-editable={editor.isEditable ? "true" : "false"}
+        aria-label={editor.isEditable ? "Edit inline formula" : "Inline formula"}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (editor.isEditable) setOpen(true);
+        }}
+        dangerouslySetInnerHTML={{ __html: renderArticleMath(latex, false) }}
+      />
+      {open ? (
+        <MathEditorPopover
+          anchorRef={anchorRef}
+          latex={latex}
+          displayMode={false}
+          onChange={(nextLatex) => updateInlineContent({ type: "inlineMath", props: { latex: nextLatex } })}
+          onClose={() => setOpen(false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function BlockMathEditor({ block, editor }: {
+  block: { id: string; props: { latex: string } };
+  editor: { isEditable: boolean; updateBlock: (id: string, update: { props: { latex: string } }) => unknown };
+}) {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const latex = block.props.latex;
+
+  return (
+    <>
+      <button
+        ref={anchorRef}
+        className="article-math article-math--block article-math-trigger article-math-trigger--block"
+        type="button"
+        data-editable={editor.isEditable ? "true" : "false"}
+        aria-label={editor.isEditable ? "Edit display formula" : "Display formula"}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (editor.isEditable) setOpen(true);
+        }}
+        dangerouslySetInnerHTML={{ __html: renderArticleMath(latex, true) }}
+      />
+      {open ? (
+        <MathEditorPopover
+          anchorRef={anchorRef}
+          latex={latex}
+          displayMode
+          onChange={(nextLatex) => editor.updateBlock(block.id, { props: { latex: nextLatex } })}
+          onClose={() => setOpen(false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
 const InlineMathContent = createReactInlineContentSpec(
   {
     type: "inlineMath",
@@ -2864,12 +3053,7 @@ const InlineMathContent = createReactInlineContentSpec(
     content: "none"
   },
   {
-    render: ({ inlineContent }) => (
-      <span
-        className="article-math article-math--inline"
-        dangerouslySetInnerHTML={{ __html: renderArticleMath(inlineContent.props.latex, false) }}
-      />
-    )
+    render: InlineMathEditor
   }
 );
 
@@ -2923,12 +3107,7 @@ const MathBlock = createReactBlockSpec(
     content: "none"
   },
   {
-    render: ({ block }) => (
-      <div
-        className="article-math article-math--block"
-        dangerouslySetInnerHTML={{ __html: renderArticleMath(block.props.latex, true) }}
-      />
-    )
+    render: BlockMathEditor
   }
 );
 
