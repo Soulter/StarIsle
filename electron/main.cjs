@@ -6,7 +6,7 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const { createLibraryRepository } = require("./library-repository.cjs");
+const { createLibraryRepository, normalizeEntityIdentity } = require("./library-repository.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -1985,6 +1985,28 @@ function createKnowledgeGraphSnapshot(store) {
     nodes.push({
       ...entityNode,
       articleCount: entityNode.articleIds.length
+    });
+  }
+
+  for (const relation of Array.isArray(store.entityRelations) ? store.entityRelations : []) {
+    const source = `entity:${truncatePayloadText(relation?.sourceEntityId, 160)}`;
+    const target = `entity:${truncatePayloadText(relation?.targetEntityId, 160)}`;
+
+    if (!entityNodes.has(source) || !entityNodes.has(target) || source === target) {
+      continue;
+    }
+
+    const edgeKey = `${source}:${relation.type || "related"}:${target}`;
+    if (edgeKeys.has(edgeKey)) continue;
+    edgeKeys.add(edgeKey);
+    edges.push({
+      id: truncatePayloadText(relation.id, 180) || `entity-relation:${hashText(edgeKey)}`,
+      source,
+      target,
+      kind: "entity-relation",
+      relationType: truncatePayloadText(relation.type, 80) || "related",
+      label: truncatePayloadText(relation.description, 240),
+      strength: Math.max(0, Math.min(1, Number(relation.strength) || 0.5))
     });
   }
 
@@ -5570,18 +5592,58 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
   {
     type: "function",
     function: {
-      name: "create_entity",
-      description: "Create one high-signal, standalone Entity Markdown record found explicitly in the current article. It must remain understandable outside the article. Entity lookup and merging are intentionally disabled in this version.",
+      name: "find_entities",
+      description: "Find possible existing matches for a batch of proposed entities. Call once after selecting high-signal entities and before create_entities. Similar candidates are suggestions, not proof: reuse only when identity is genuinely the same.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
-          title: { type: "string" },
-          type: { type: "string", enum: ["concept", "method", "system", "paper", "person", "organization", "dataset", "model", "tool", "other"] },
-          aliases: { type: "array", items: { type: "string" }, maxItems: 16 },
-          markdown_body: { type: "string", description: "A concise reusable definition of the entity itself. Begin with its canonical name; never use article-relative phrases such as '本文', '本篇', 'the article', or 'the author'." }
+          queries: {
+            type: "array",
+            maxItems: 12,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                title: { type: "string" },
+                aliases: { type: "array", items: { type: "string" }, maxItems: 16 }
+              },
+              required: ["title", "aliases"]
+            }
+          }
         },
-        required: ["title", "type", "aliases", "markdown_body"]
+        required: ["queries"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_entities",
+      description: "Create or reuse a batch of high-signal entities in one call. Supply reuse_entity_id only for an exact identity match returned by find_entities. Reused entity Markdown remains unchanged; this run only adds an article mention and any new alias.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          entities: {
+            type: "array",
+            maxItems: 12,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                client_id: { type: "string", description: "Short unique identifier used only within this tool call." },
+                title: { type: "string" },
+                type: { type: "string", enum: ["concept", "method", "system", "paper", "person", "organization", "dataset", "model", "tool", "other"] },
+                aliases: { type: "array", items: { type: "string" }, maxItems: 16 },
+                markdown_body: { type: "string", description: "A concise reusable definition for a new entity. Begin with its canonical name and never use article-relative phrases." },
+                reuse_entity_id: { type: "string", description: "Existing canonical entity ID from find_entities when, and only when, it is the same entity." }
+              },
+              required: ["client_id", "title", "type", "aliases", "markdown_body"]
+            }
+          }
+        },
+        required: ["entities"]
       }
     }
   },
@@ -5621,7 +5683,7 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
     type: "function",
     function: {
       name: "submit_index",
-      description: "Finish indexing after both note.md and qa.md are written. Include only high-signal entity mentions created during this run.",
+      description: "Finish indexing after note.md, qa.md, and entity staging are complete. Include high-signal mentions and only explicit, source-supported relations between mentioned entities.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -5639,9 +5701,25 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
               },
               required: ["entity_id", "role", "importance"]
             }
+          },
+          entity_relations: {
+            type: "array",
+            maxItems: 24,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                source_entity_id: { type: "string" },
+                target_entity_id: { type: "string" },
+                type: { type: "string", enum: ["related", "uses", "extends", "contrasts", "part_of", "instance_of", "developed_by", "evaluated_on"] },
+                description: { type: "string", description: "A short source-grounded description of the relation." },
+                strength: { type: "number", minimum: 0, maximum: 1 }
+              },
+              required: ["source_entity_id", "target_entity_id", "type", "description", "strength"]
+            }
           }
         },
-        required: ["entity_mentions"]
+        required: ["entity_mentions", "entity_relations"]
       }
     }
   }
@@ -5915,11 +5993,14 @@ function createIndexAgentSystemPrompt() {
     "Cross-article links are optional. Include at most two, only when a previously indexed article directly extends, contrasts with, depends on, or materially clarifies the current one.",
     "Do not add a bibliography, citation numbering, or academic-style references. Mention a related note naturally in the prose using its relative Markdown path.",
     "Extract zero to twelve high-signal entities. Exclude generic nouns, broad themes, section labels, incidental examples, and entities not explicitly supported by the source.",
-    "Entity lookup, deduplication, and merging are disabled in this version. Do not search the entity registry. Create records only for explicit high-signal entities in the current article.",
+    "After selecting all proposed entities, call find_entities once with the full batch of canonical titles and established aliases. Treat its scores as retrieval hints, not authority. Reuse a candidate only when it denotes exactly the same real concept, method, system, work, person, organization, dataset, model, or tool; related or similarly named entities must remain separate.",
+    "Then call create_entities once for the full batch. Use reuse_entity_id for confirmed identity matches. Include established original-language, translated, expanded-name, acronym, and spelling aliases when they are genuinely names for the same entity.",
+    "Do not rewrite or expand an existing entity body during indexing. Existing entity Markdown is shared library knowledge and remains unchanged when reused.",
     "An entity Markdown body is a concise reusable explanation of the entity itself. It must make sense when opened alone months later, with no knowledge of the source article.",
     "Begin an entity body with the entity's canonical name and a direct definition, for example 'Raft 是一个...' or 'Held draft 是一种...'. Never begin with or rely on phrases such as '本文', '本篇', '这篇文章', '该论文', '文中', '作者认为', 'this article', 'this paper', or 'the author'.",
     "Describe intrinsic identity, purpose, mechanism, or distinguishing properties. Put claims about how the current article uses or discusses the entity only in the entity mention role, not in the reusable entity body.",
     "Choose the most specific supported entity type. Use 'other' only when concept, method, system, paper, person, organization, dataset, model, and tool are all genuinely inapplicable.",
+    "In submit_index, add only direct, useful, source-supported relations between entities mentioned by this article. Do not connect every co-occurring pair. Prefer a specific relation type over 'related' when the source supports it, and leave entity_relations empty when no meaningful relation is explicit.",
     "Use tools deliberately, keep reads bounded, write the complete current note and Q&A together with write_current_note, then call submit_index."
   ].join("\n");
 }
@@ -5955,6 +6036,24 @@ function hasRequiredArticleQA(markdown) {
   return /^## 相关问题与回答[ \t]*$/m.test(text) && questionCount >= 3;
 }
 
+function uniqueEntityAliases(values, canonicalTitle = "") {
+  const seen = new Set([normalizeEntityIdentity(canonicalTitle)].filter(Boolean));
+  return (Array.isArray(values) ? values : [])
+    .map((value) => truncatePayloadText(value, 160).trim())
+    .filter((value) => {
+      const key = normalizeEntityIdentity(value);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 16);
+}
+
+function resolveAgentEntityId(state, value) {
+  const reference = truncatePayloadText(value, 160).trim();
+  return state.entityClientIds.get(reference) || reference;
+}
+
 async function executeIndexAgentTool({ toolCall, state, articleId }) {
   const name = toolCall?.function?.name || "";
   const input = parseToolArguments(toolCall);
@@ -5984,22 +6083,81 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
     return cropCurrentArticleImage(articleId, input, state.imageCrops);
   }
 
-  if (name === "create_entity") {
-    const id = createId("entity");
-    const entity = {
-      id,
-      title: truncatePayloadText(input.title, 160),
-      type: normalizeEntityType(input.type),
-      aliases: (Array.isArray(input.aliases) ? input.aliases : []).map((alias) => truncatePayloadText(alias, 160)).filter(Boolean).slice(0, 16),
-      body: truncatePayloadText(input.markdown_body, 12000)
-    };
+  if (name === "find_entities") {
+    const queries = (Array.isArray(input.queries) ? input.queries : [])
+      .map((query) => ({
+        title: truncatePayloadText(query?.title, 160),
+        aliases: uniqueEntityAliases(query?.aliases, query?.title)
+      }))
+      .filter((query) => query.title)
+      .slice(0, 12);
+    return getLibraryRepository().findEntityCandidates(queries, 5);
+  }
 
-    if (!entity.title || !entity.body) {
-      throw new Error("ENTITY_INPUT_INVALID");
+  if (name === "create_entities") {
+    const repository = getLibraryRepository();
+    const existingEntities = await repository.readEntities();
+    const results = [];
+
+    for (const rawEntity of (Array.isArray(input.entities) ? input.entities : []).slice(0, 12)) {
+      const clientId = truncatePayloadText(rawEntity?.client_id, 80).trim();
+      const title = truncatePayloadText(rawEntity?.title, 160).trim();
+      const aliases = uniqueEntityAliases(rawEntity?.aliases, title);
+      const body = truncatePayloadText(rawEntity?.markdown_body, 12000).trim();
+
+      if (!clientId || !title || !body || state.entityClientIds.has(clientId)) {
+        throw new Error("ENTITY_INPUT_INVALID");
+      }
+
+      let reused = null;
+      const requestedReuseId = truncatePayloadText(rawEntity?.reuse_entity_id, 160).trim();
+      if (requestedReuseId) {
+        reused = repository.resolveEntity(existingEntities, requestedReuseId);
+        if (!reused) throw new Error(`ENTITY_REUSE_NOT_FOUND:${requestedReuseId}`);
+      } else {
+        const [match] = await repository.findEntityCandidates([{ title, aliases }], 1);
+        const exactCandidate = match?.candidates?.find((candidate) => candidate.score === 1);
+        if (exactCandidate) reused = repository.resolveEntity(existingEntities, exactCandidate.id);
+      }
+
+      if (!reused) {
+        const identityKeys = new Set([title, ...aliases].map(normalizeEntityIdentity).filter(Boolean));
+        reused = Array.from(state.entities.values()).find((candidate) => (
+          [candidate.title, ...(candidate.aliases || [])]
+            .map(normalizeEntityIdentity)
+            .some((key) => identityKeys.has(key))
+        )) || null;
+      }
+
+      if (reused) {
+        const staged = state.entities.get(reused.id) || {
+          id: reused.id,
+          title: reused.title,
+          type: reused.type,
+          aliases: reused.aliases || [],
+          reused: true
+        };
+        staged.aliases = uniqueEntityAliases([...(staged.aliases || []), title, ...aliases], staged.title);
+        state.entities.set(staged.id, staged);
+        state.entityClientIds.set(clientId, staged.id);
+        results.push({ clientId, entityId: staged.id, title: staged.title, type: staged.type, action: "reused" });
+        continue;
+      }
+
+      const id = createId("entity");
+      const entity = {
+        id,
+        title,
+        type: normalizeEntityType(rawEntity.type),
+        aliases,
+        body
+      };
+      state.entities.set(id, entity);
+      state.entityClientIds.set(clientId, id);
+      results.push({ clientId, entityId: id, title: entity.title, type: entity.type, action: "created" });
     }
 
-    state.entities.set(id, entity);
-    return { staged: true, entityId: id, title: entity.title, type: entity.type };
+    return { staged: results.length, entities: results };
   }
 
   if (name === "write_current_note") {
@@ -6080,14 +6238,34 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
 
     state.entityMentions = (Array.isArray(input.entity_mentions) ? input.entity_mentions : [])
       .map((mention) => ({
-        entityId: truncatePayloadText(mention.entity_id, 160),
+        entityId: resolveAgentEntityId(state, mention.entity_id),
         role: truncatePayloadText(mention.role, 600),
         importance: Math.max(0, Math.min(1, Number(mention.importance) || 0))
       }))
-      .filter((mention) => mention.entityId && mention.role)
+      .filter((mention) => mention.entityId && mention.role && state.entities.has(mention.entityId))
       .slice(0, 12);
+    const mentionedEntityIds = new Set(state.entityMentions.map((mention) => mention.entityId));
+    const relationTypes = new Set(["related", "uses", "extends", "contrasts", "part_of", "instance_of", "developed_by", "evaluated_on"]);
+    state.entityRelations = (Array.isArray(input.entity_relations) ? input.entity_relations : [])
+      .map((relation) => ({
+        sourceEntityId: resolveAgentEntityId(state, relation.source_entity_id),
+        targetEntityId: resolveAgentEntityId(state, relation.target_entity_id),
+        type: relationTypes.has(relation.type) ? relation.type : "related",
+        description: truncatePayloadText(relation.description, 480),
+        strength: Math.max(0, Math.min(1, Number(relation.strength) || 0.5))
+      }))
+      .filter((relation) => (
+        relation.sourceEntityId !== relation.targetEntityId &&
+        mentionedEntityIds.has(relation.sourceEntityId) &&
+        mentionedEntityIds.has(relation.targetEntityId)
+      ))
+      .slice(0, 24);
     state.submitted = true;
-    return { accepted: true, entityMentionCount: state.entityMentions.length };
+    return {
+      accepted: true,
+      entityMentionCount: state.entityMentions.length,
+      entityRelationCount: state.entityRelations.length
+    };
   }
 
   throw new Error(`AGENT_TOOL_UNKNOWN:${name}`);
@@ -6166,7 +6344,9 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
     noteMarkdown: "",
     qaMarkdown: "",
     entities: new Map(),
+    entityClientIds: new Map(),
     entityMentions: [],
+    entityRelations: [],
     submitted: false,
     filesRead: [],
     searches: [],
@@ -6186,7 +6366,7 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
     `Source image manifest: ${imageManifest?.path || "none"} (${imageManifest?.count || 0} cached images)`,
     `Current note file: articles/${article.id}/note.md`,
     `Current Q&A file: articles/${article.id}/qa.md`,
-    "Begin by reading the source and then the image manifest when it contains images. Inspect only images that may carry important evidence or structure. Do not search or merge existing entities. Use grep on old article notes only when it may reveal a genuinely strong relation."
+    "Begin by reading the source and then the image manifest when it contains images. Inspect only images that may carry important evidence or structure. After choosing high-signal entities, use one batched find_entities call before one batched create_entities call. Use grep on old article notes only when it may reveal a genuinely strong relation."
   ].join("\n");
   const messages = [
     { role: "system", content: systemMessage },
@@ -6365,7 +6545,9 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
     const materializedEntities = new Map();
 
     for (const staged of state.entities.values()) {
-      const entity = await repository.upsertEntity(staged);
+      const entity = await repository.upsertEntity(staged.reused
+        ? { id: staged.id, aliases: staged.aliases }
+        : staged);
       materializedEntities.set(entity.id, entity);
     }
 
@@ -6386,6 +6568,8 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
         importance: mention.importance
       };
     });
+    const entityRelations = await repository.upsertEntityRelations(state.entityRelations, article.id);
+    artifactsCache = null;
 
     await repository.appendIndexingLog({
       trajectoryId,
@@ -6397,7 +6581,8 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
       toolCalls: state.toolCalls,
       filesRead: state.filesRead,
       searches: state.searches,
-      entityIds: indexEntities.map((entity) => entity.id)
+      entityIds: indexEntities.map((entity) => entity.id),
+      relationIds: entityRelations.map((relation) => relation.id)
     });
 
     finalizeAtifTrajectory(trajectory, "ready");

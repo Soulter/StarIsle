@@ -15,6 +15,17 @@ const ENTITY_TYPES = new Set([
   "other"
 ]);
 
+const ENTITY_RELATION_TYPES = new Set([
+  "related",
+  "uses",
+  "extends",
+  "contrasts",
+  "part_of",
+  "instance_of",
+  "developed_by",
+  "evaluated_on"
+]);
+
 function createId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
@@ -26,6 +37,86 @@ function safeId(value, prefix) {
 
 function normalizeEntityType(value) {
   return ENTITY_TYPES.has(value) ? value : "other";
+}
+
+function normalizeEntityRelationType(value) {
+  return ENTITY_RELATION_TYPES.has(value) ? value : "related";
+}
+
+function normalizeEntityIdentity(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .toLocaleLowerCase("en-US")
+    .replace(/[^\p{L}\p{N}+#]+/gu, "");
+}
+
+function entityIdentityTerms(entity) {
+  return uniqueStrings([entity?.title, ...(entity?.aliases || [])])
+    .map((value) => ({ value, key: normalizeEntityIdentity(value) }))
+    .filter((term) => term.key);
+}
+
+function bigrams(value) {
+  const characters = Array.from(value);
+
+  if (characters.length < 2) {
+    return new Set(characters);
+  }
+
+  const result = new Set();
+  for (let index = 0; index < characters.length - 1; index += 1) {
+    result.add(`${characters[index]}${characters[index + 1]}`);
+  }
+  return result;
+}
+
+function diceCoefficient(left, right) {
+  if (!left || !right) return 0;
+  if (left === right) return 1;
+  const leftPairs = bigrams(left);
+  const rightPairs = bigrams(right);
+  let overlap = 0;
+
+  for (const pair of leftPairs) {
+    if (rightPairs.has(pair)) overlap += 1;
+  }
+
+  return (2 * overlap) / Math.max(1, leftPairs.size + rightPairs.size);
+}
+
+function scoreEntitySimilarity(query, entity) {
+  const queryTerms = entityIdentityTerms(query);
+  const entityTerms = entityIdentityTerms(entity);
+  let bestScore = 0;
+  let reason = "fuzzy";
+
+  for (const queryTerm of queryTerms) {
+    for (const entityTerm of entityTerms) {
+      if (queryTerm.key === entityTerm.key) {
+        return {
+          score: 1,
+          reason: queryTerm.value === entityTerm.value ? "exact" : "normalized-exact"
+        };
+      }
+
+      const shorterLength = Math.min(queryTerm.key.length, entityTerm.key.length);
+      const longerLength = Math.max(queryTerm.key.length, entityTerm.key.length);
+      const containmentScore = shorterLength >= 4 && (
+        queryTerm.key.includes(entityTerm.key) || entityTerm.key.includes(queryTerm.key)
+      )
+        ? 0.72 + 0.18 * (shorterLength / longerLength)
+        : 0;
+      const fuzzyScore = diceCoefficient(queryTerm.key, entityTerm.key) * 0.88;
+      const score = Math.max(containmentScore, fuzzyScore);
+
+      if (score > bestScore) {
+        bestScore = score;
+        reason = containmentScore >= fuzzyScore ? "contained-name" : "similar-name";
+      }
+    }
+  }
+
+  return { score: bestScore, reason };
 }
 
 function uniqueStrings(values) {
@@ -214,7 +305,8 @@ function createEmptyStore() {
     excerpts: [],
     aiThreads: [],
     articleSourceTexts: [],
-    articleIndexes: []
+    articleIndexes: [],
+    entityRelations: []
   };
 }
 
@@ -331,6 +423,102 @@ function createLibraryRepository(getRootPath) {
     return entities;
   }
 
+  async function findEntityCandidates(queries, limit = 5) {
+    const entities = await readEntities();
+    const resolvedEntities = Array.from(entities.values())
+      .map((entity) => resolveEntity(entities, entity.id))
+      .filter((entity, index, values) => entity && values.findIndex((item) => item.id === entity.id) === index);
+    const boundedLimit = Math.min(8, Math.max(1, Number(limit) || 5));
+
+    return (Array.isArray(queries) ? queries : []).slice(0, 24).map((query) => {
+      const normalizedQuery = {
+        title: String(query?.title || "").trim(),
+        aliases: uniqueStrings(query?.aliases)
+      };
+      const candidates = resolvedEntities
+        .map((entity) => ({ entity, ...scoreEntitySimilarity(normalizedQuery, entity) }))
+        .filter((candidate) => candidate.score >= 0.34)
+        .sort((left, right) => right.score - left.score || left.entity.title.localeCompare(right.entity.title))
+        .slice(0, boundedLimit)
+        .map(({ entity, score, reason }) => ({
+          id: entity.id,
+          title: entity.title,
+          type: entity.type,
+          aliases: entity.aliases,
+          description: entity.description,
+          score: Number(score.toFixed(3)),
+          reason
+        }));
+
+      return { query: normalizedQuery, candidates };
+    });
+  }
+
+  async function readEntityRelations() {
+    await ensureLibrary();
+    const data = await readJson(path.join(getRoot(), "relations.json"), { version: 1, relations: [] });
+    return (Array.isArray(data?.relations) ? data.relations : [])
+      .map((relation) => ({
+        id: safeId(relation.id, "relation"),
+        sourceEntityId: safeId(relation.sourceEntityId, "entity"),
+        targetEntityId: safeId(relation.targetEntityId, "entity"),
+        type: normalizeEntityRelationType(relation.type),
+        description: String(relation.description || "").trim(),
+        strength: Math.max(0, Math.min(1, Number(relation.strength) || 0.5)),
+        articleIds: uniqueStrings(relation.articleIds).map((articleId) => safeId(articleId, "article")),
+        createdAt: String(relation.createdAt || new Date().toISOString()),
+        updatedAt: String(relation.updatedAt || relation.createdAt || new Date().toISOString())
+      }))
+      .filter((relation) => relation.sourceEntityId !== relation.targetEntityId);
+  }
+
+  async function upsertEntityRelations(inputs, articleId) {
+    const entities = await readEntities();
+    const relations = await readEntityRelations();
+    const now = new Date().toISOString();
+    const sourceArticleId = safeId(articleId, "article");
+    const changedRelations = [];
+
+    for (const input of Array.isArray(inputs) ? inputs : []) {
+      const source = resolveEntity(entities, safeId(input.sourceEntityId, "entity"));
+      const target = resolveEntity(entities, safeId(input.targetEntityId, "entity"));
+
+      if (!source || !target || source.id === target.id) continue;
+      const type = normalizeEntityRelationType(input.type);
+      const existing = relations.find((relation) => (
+        relation.sourceEntityId === source.id &&
+        relation.targetEntityId === target.id &&
+        relation.type === type
+      ));
+
+      if (existing) {
+        existing.articleIds = uniqueStrings([...existing.articleIds, sourceArticleId]);
+        existing.description = String(input.description || existing.description || "").trim();
+        existing.strength = Math.max(existing.strength, Math.max(0, Math.min(1, Number(input.strength) || 0.5)));
+        existing.updatedAt = now;
+        changedRelations.push(existing);
+        continue;
+      }
+
+      const relation = {
+        id: `relation_${hashText(`${source.id}\n${type}\n${target.id}`).slice(0, 20)}`,
+        sourceEntityId: source.id,
+        targetEntityId: target.id,
+        type,
+        description: String(input.description || "").trim(),
+        strength: Math.max(0, Math.min(1, Number(input.strength) || 0.5)),
+        articleIds: [sourceArticleId],
+        createdAt: now,
+        updatedAt: now
+      };
+      relations.push(relation);
+      changedRelations.push(relation);
+    }
+
+    await atomicWriteJson(path.join(getRoot(), "relations.json"), { version: 1, relations });
+    return changedRelations;
+  }
+
   function resolveEntity(entities, entityId) {
     let entity = entities.get(entityId);
     const seen = new Set();
@@ -414,6 +602,7 @@ function createLibraryRepository(getRootPath) {
     await ensureLibrary();
     const store = createEmptyStore();
     const entities = await readEntities();
+    store.entityRelations = await readEntityRelations();
     let articleIds = [];
 
     try {
@@ -621,6 +810,14 @@ function createLibraryRepository(getRootPath) {
 
   async function removeArticle(articleId) {
     await fs.rm(getArticleDir(articleId), { recursive: true, force: true });
+    const relations = await readEntityRelations();
+    const nextRelations = relations
+      .map((relation) => ({
+        ...relation,
+        articleIds: relation.articleIds.filter((candidateId) => candidateId !== safeId(articleId, "article"))
+      }))
+      .filter((relation) => relation.articleIds.length > 0);
+    await atomicWriteJson(path.join(getRoot(), "relations.json"), { version: 1, relations: nextRelations });
   }
 
   async function writeArticleNote(articleId, markdown) {
@@ -709,7 +906,10 @@ function createLibraryRepository(getRootPath) {
     getArticleDir,
     ensureLibrary,
     readEntities,
+    findEntityCandidates,
     resolveEntity,
+    readEntityRelations,
+    upsertEntityRelations,
     readStore,
     writeStore,
     upsertEntity,
@@ -731,5 +931,7 @@ module.exports = {
   createLibraryRepository,
   parseFrontmatter,
   serializeEntityMarkdown,
-  firstParagraph
+  firstParagraph,
+  normalizeEntityIdentity,
+  scoreEntitySimilarity
 };

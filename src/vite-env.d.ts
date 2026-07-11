@@ -234,6 +234,10 @@ declare global {
     id: string;
     source: string;
     target: string;
+    kind?: "entity-relation";
+    relationType?: string;
+    label?: string;
+    strength?: number;
   };
 
   type KnowledgeGraph = {

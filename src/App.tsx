@@ -4035,6 +4035,8 @@ type KnowledgeGraphEdgeAttributes = {
   [key: string]: unknown;
   color: string;
   size: number;
+  kind?: "entity-relation";
+  relationType?: string;
   zIndex?: number;
 };
 
@@ -4135,8 +4137,10 @@ function buildKnowledgeGraph(data: KnowledgeGraph) {
     }
 
     graph.addUndirectedEdgeWithKey(edge.id, edge.source, edge.target, {
-      color: "#d9dcde",
-      size: 0.8,
+      color: edge.kind === "entity-relation" ? "#b9c7d1" : "#d9dcde",
+      size: edge.kind === "entity-relation" ? 1.15 : 0.8,
+      kind: edge.kind,
+      relationType: edge.relationType,
       zIndex: 0
     });
   });
