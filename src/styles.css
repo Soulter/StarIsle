@@ -191,7 +191,7 @@ button {
   position: relative;
   display: grid;
   place-items: center;
-  padding: 80px 48px 64px calc(var(--sidebar-width) + 48px);
+  padding: 0;
   overflow: hidden;
   background-color: #f5f6f4;
 }
@@ -345,13 +345,17 @@ button {
 }
 
 .home-page__center {
-  position: relative;
+  position: absolute;
+  top: 50%;
+  right: 0;
+  left: var(--sidebar-width);
   z-index: 2;
   display: grid;
   gap: 24px;
-  width: min(640px, calc(100vw - 440px));
-  min-width: 520px;
-  transform: translateY(-34px);
+  width: min(640px, calc(100% - var(--sidebar-width) - 96px));
+  min-width: 0;
+  margin-inline: auto;
+  transform: translateY(calc(-50% - 34px));
   -webkit-app-region: no-drag;
 }
 
@@ -506,10 +510,14 @@ button {
   display: flex;
   justify-content: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   margin-top: -8px;
 }
 
 .recent-link {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 320px;
   height: 34px;
   padding: 0 12px;
