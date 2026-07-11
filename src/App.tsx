@@ -61,7 +61,7 @@ import "@blocknote/mantine/style.css";
 import "@react-sigma/core/lib/style.css";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
-import { normalizeInputToUrl } from "./lib/url";
+import { normalizeInputToUrl, restoreOriginalPageUrl } from "./lib/url";
 
 type ReadRoute = { name: "home" } | { name: "browser"; url: string; revealToolbar?: boolean };
 type CollectionRoute = { name: "collection"; articleId?: string; sourcePreviewUrl?: string };
@@ -75,6 +75,8 @@ type RecentItem = {
   url: string;
   host: string;
   title: string;
+  visitedAt: number;
+  documentType: "web" | "pdf";
 };
 
 type HomeWallpaper = {
@@ -94,6 +96,8 @@ const defaultOpenAIModel = "gpt-5.4-mini";
 const defaultTargetLanguage = "Simplified Chinese";
 const openAIModelKey = "starisle:openai-model";
 const translationSettingsKey = "starisle:translation-settings";
+const recentHistoryKey = "starisle:recent-history";
+const recentHistoryLimit = 100;
 const fallbackBingDailyImageUrl = "https://bingw.jasonzeng.dev/?resolution=1920x1080&index=0";
 const fallbackBingDailyMetadataUrl = "https://bingw.jasonzeng.dev/?resolution=1920x1080&index=0&format=json";
 const legacyHomeWallpaperEnabledKey = "starisle:home-wallpaper-enabled";
@@ -176,6 +180,58 @@ const assistantStreamdownPlugins = {
   math: createMathPlugin({ singleDollarTextMath: true })
 };
 
+function inferRecentDocumentType(url: string): "web" | "pdf" {
+  try {
+    const parsed = new URL(url);
+    return /\.pdf$/i.test(parsed.pathname)
+      || /\/pdf(?:\/|$)/i.test(parsed.pathname)
+      || parsed.searchParams.get("format")?.toLowerCase() === "pdf"
+      ? "pdf"
+      : "web";
+  } catch {
+    return "web";
+  }
+}
+
+function loadRecentHistory(): RecentItem[] {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(recentHistoryKey) || "[]");
+
+    if (!Array.isArray(saved)) {
+      return [];
+    }
+
+    const seen = new Set<string>();
+    return saved.flatMap((item): RecentItem[] => {
+      const url = restoreOriginalPageUrl(String(item?.url || ""));
+
+      if (!url || seen.has(url)) {
+        return [];
+      }
+
+      seen.add(url);
+      const parsed = new URL(url);
+      return [{
+        url,
+        host: parsed.host,
+        title: String(item?.title || "").trim() || parsed.host,
+        visitedAt: Number(item?.visitedAt) || Date.now(),
+        documentType: item?.documentType === "pdf" ? "pdf" : inferRecentDocumentType(url)
+      }];
+    }).slice(0, recentHistoryLimit);
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentHistory(items: RecentItem[]) {
+  try {
+    window.localStorage.setItem(recentHistoryKey, JSON.stringify(items.slice(0, recentHistoryLimit)));
+  } catch {
+    // Keep the in-memory history available when persistent storage is unavailable.
+  }
+}
+
 function getTargetLanguageOptions(currentLanguage: string) {
   if (!currentLanguage || targetLanguageOptions.some((option) => option.value === currentLanguage)) {
     return targetLanguageOptions;
@@ -198,6 +254,23 @@ function formatTimestamp(value?: number) {
     hour: "2-digit",
     minute: "2-digit"
   }).format(new Date(value));
+}
+
+function formatRecentAge(value: number, now = Date.now()) {
+  const elapsed = Math.max(0, now - value);
+  const minutes = Math.floor(elapsed / 60_000);
+
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d`;
+  if (days < 30) return `${Math.floor(days / 7)}w`;
+  if (days < 365) return `${Math.floor(days / 30)}mo`;
+  return `${Math.floor(days / 365)}y`;
 }
 
 function clipText(value = "", maxLength = 220) {
@@ -619,7 +692,7 @@ function normalizeFallbackWallpaper(data: {
 function App() {
   const [route, setRoute] = useState<AppRoute>({ name: "home" });
   const [lastReadRoute, setLastReadRoute] = useState<ReadRoute>({ name: "home" });
-  const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
+  const [recentItems, setRecentItems] = useState<RecentItem[]>(loadRecentHistory);
   const [notice, setNotice] = useState("");
   const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
   const [translationSettings, setTranslationSettings] = useState(getInitialTranslationSettings);
@@ -759,11 +832,12 @@ function App() {
     }
   }, [route]);
 
-  function rememberRecentPage(url: string, pageTitle = "") {
+  function rememberRecentPage(url: string, pageTitle = "", documentType?: "web" | "pdf") {
     let parsedUrl: URL;
+    const originalUrl = restoreOriginalPageUrl(url);
 
     try {
-      parsedUrl = new URL(url);
+      parsedUrl = new URL(originalUrl);
     } catch {
       return;
     }
@@ -777,14 +851,23 @@ function App() {
     const title = normalizedTitle && normalizedTitle !== url ? normalizedTitle : host;
 
     setRecentItems((items) => {
-      const existing = items.find((item) => item.url === url);
-      const withoutDuplicate = items.filter((item) => item.url !== url);
-      return [{ url, host, title: normalizedTitle ? title : existing?.title || title }, ...withoutDuplicate].slice(0, 3);
+      const existing = items.find((item) => item.url === originalUrl);
+      const withoutDuplicate = items.filter((item) => item.url !== originalUrl);
+      const nextItems = [{
+        url: originalUrl,
+        host,
+        title: normalizedTitle ? title : existing?.title || title,
+        visitedAt: Date.now(),
+        documentType: documentType || existing?.documentType || inferRecentDocumentType(originalUrl)
+      }, ...withoutDuplicate].slice(0, recentHistoryLimit);
+      persistRecentHistory(nextItems);
+      return nextItems;
     });
   }
 
   function openUrl(rawInput: string) {
-    const nextUrl = normalizeInputToUrl(rawInput);
+    const normalizedInput = normalizeInputToUrl(rawInput);
+    const nextUrl = normalizedInput ? restoreOriginalPageUrl(normalizedInput) : "";
 
     if (!nextUrl) {
       setNotice("AI features coming soon. Paste a URL to open it now.");
@@ -827,9 +910,10 @@ function App() {
           revealToolbar={route.revealToolbar === true}
           onHome={goHome}
           onOpenUrl={openUrl}
-          onCurrentUrlChange={(url, title) => {
-            setLastReadRoute({ name: "browser", url });
-            rememberRecentPage(url, title);
+          onCurrentUrlChange={(url, title, documentType) => {
+            const originalUrl = restoreOriginalPageUrl(url) || url;
+            setLastReadRoute({ name: "browser", url: originalUrl });
+            rememberRecentPage(originalUrl, title, documentType);
           }}
           onOpenCollectedArticle={(articleId, sourcePreviewUrl) => setRoute({ name: "collection", articleId, sourcePreviewUrl })}
           onShowNotice={setNotice}
@@ -938,6 +1022,8 @@ const homeWelcomeQuestions = [
 function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpaperSettingsChange }: HomePageProps) {
   const [inputValue, setInputValue] = useState("");
   const [wallpaper, setWallpaper] = useState<HomeWallpaper | null>(null);
+  const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
+  const [historyClock, setHistoryClock] = useState(Date.now);
   const [welcomeQuestion] = useState(() => homeWelcomeQuestions[Math.floor(Math.random() * homeWelcomeQuestions.length)]);
   const inputRef = useRef<HTMLInputElement>(null);
   const wallpaperUrl = wallpaperSettings.enabled
@@ -1044,6 +1130,13 @@ function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpap
     return () => window.removeEventListener("keydown", handleGlobalShortcut);
   }, []);
 
+  useEffect(() => {
+    if (recentItems.length === 0) return;
+
+    const timer = window.setInterval(() => setHistoryClock(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [recentItems.length]);
+
   function handleSubmit(value: string) {
     if (!value.trim()) {
       return;
@@ -1117,22 +1210,96 @@ function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpap
         </div>
 
         {recentItems.length > 0 ? (
-          <div className="recent-strip" aria-label="Recent">
-            {recentItems.map((item) => (
+          <div className="recent-history-preview" aria-label="Recent">
+            {recentItems.slice(0, 3).map((item) => (
               <button
-                className="recent-link"
+                className="recent-history-row"
                 key={item.url}
                 type="button"
                 onClick={() => onOpenUrl(item.url)}
                 title={item.url}
               >
-                {item.title || item.host}
+                <span className="recent-history-row__icon" data-document-type={item.documentType} aria-hidden="true">
+                  {item.documentType === "pdf" ? <FileText size={14} strokeWidth={1.9} /> : <Globe2 size={14} strokeWidth={1.9} />}
+                </span>
+                <span className="recent-history-row__title">{item.title || item.host}</span>
+                <span className="recent-history-row__host">{item.host}</span>
+                <time className="recent-history-row__time" dateTime={new Date(item.visitedAt).toISOString()}>
+                  {formatRecentAge(item.visitedAt, historyClock)}
+                </time>
               </button>
             ))}
+            <button className="recent-history-more" type="button" onClick={() => setHistoryDialogOpen(true)}>
+              <span>Recent histories</span>
+              <ChevronRight size={14} strokeWidth={1.9} />
+            </button>
           </div>
         ) : null}
       </div>
+
+      {historyDialogOpen ? (
+        <RecentHistoryDialog
+          items={recentItems}
+          onClose={() => setHistoryDialogOpen(false)}
+          onOpen={(url) => {
+            setHistoryDialogOpen(false);
+            onOpenUrl(url);
+          }}
+        />
+      ) : null}
     </section>
+  );
+}
+
+function RecentHistoryDialog({ items, onClose, onOpen }: {
+  items: RecentItem[];
+  onClose: () => void;
+  onOpen: (url: string) => void;
+}) {
+  useEffect(() => {
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      className="recent-history-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.currentTarget === event.target) onClose();
+      }}
+    >
+      <section className="recent-history-dialog" role="dialog" aria-modal="true" aria-labelledby="recent-history-dialog-title">
+        <header className="recent-history-dialog__header">
+          <div>
+            <h2 id="recent-history-dialog-title">Recent Histories</h2>
+            <p>{items.length} {items.length === 1 ? "page" : "pages"}</p>
+          </div>
+          <button className="icon-button" type="button" aria-label="Close recent histories" title="Close" onClick={onClose}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+        <div className="recent-history-dialog__list">
+          {items.map((item) => (
+            <button key={item.url} type="button" title={item.url} onClick={() => onOpen(item.url)}>
+              <span className="recent-history-dialog__icon" data-document-type={item.documentType} aria-hidden="true">
+                {item.documentType === "pdf" ? <FileText size={16} strokeWidth={1.9} /> : <Globe2 size={16} strokeWidth={1.9} />}
+              </span>
+              <span className="recent-history-dialog__content">
+                <strong>{item.title || item.host}</strong>
+                <small>{item.url}</small>
+              </span>
+              <time>{formatTimestamp(item.visitedAt)}</time>
+            </button>
+          ))}
+        </div>
+      </section>
+    </div>,
+    document.body
   );
 }
 
@@ -5088,7 +5255,7 @@ type BrowserPageProps = {
   notice: string;
   onHome: () => void;
   onOpenUrl: (input: string) => void;
-  onCurrentUrlChange: (url: string, title: string) => void;
+  onCurrentUrlChange: (url: string, title: string, documentType: "web" | "pdf") => void;
   onOpenCollectedArticle: (articleId: string, sourcePreviewUrl: string) => void;
   onShowNotice: (message: string) => void;
 };
@@ -5279,12 +5446,13 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   useEffect(() => {
     return window.knowledgeBrowser?.browser.onState((state) => {
       if (state.url) {
-        setCurrentUrl(state.url);
+        const originalUrl = restoreOriginalPageUrl(state.url) || initialUrl;
+        setCurrentUrl(originalUrl);
         setCurrentTitle(state.title || "");
-        setAddressInput(state.url);
+        setAddressInput(originalUrl);
         setArtifactsSnapshot(null);
-        onCurrentUrlChange(state.url, state.title || "");
-        void refreshArtifacts(state.url);
+        onCurrentUrlChange(originalUrl, state.title || "", state.documentType || inferRecentDocumentType(originalUrl));
+        void refreshArtifacts(originalUrl);
       }
 
       setCanGoBack(state.canGoBack);

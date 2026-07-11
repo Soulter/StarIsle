@@ -323,7 +323,13 @@ function getPdfViewerUrl(documentId, sourceUrl) {
 function isPdfViewerUrl(value) {
   try {
     const url = new URL(value);
-    return (isDev && url.origin === new URL(process.env.VITE_DEV_SERVER_URL).origin && url.pathname.endsWith("/pdf.html"))
+    const isLoopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+    const isLocalDevelopmentViewer = isDev
+      && isLoopback
+      && url.pathname.endsWith("/pdf.html")
+      && Boolean(url.searchParams.get("document"))
+      && Boolean(url.searchParams.get("source"));
+    return isLocalDevelopmentViewer
       || (!isDev && url.protocol === `${PDF_PROTOCOL}:` && url.hostname === "app" && url.pathname.endsWith("/pdf.html"));
   } catch {
     return false;

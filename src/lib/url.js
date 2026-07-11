@@ -23,3 +23,28 @@ export function normalizeInputToUrl(input) {
 
   return null;
 }
+
+export function restoreOriginalPageUrl(value) {
+  try {
+    const parsed = new URL(value);
+    const source = parsed.searchParams.get("source");
+    const isPdfViewer = parsed.pathname.endsWith("/pdf.html") && (
+      parsed.protocol === "starisle-pdf:"
+      || parsed.hostname === "127.0.0.1"
+      || parsed.hostname === "localhost"
+      || parsed.hostname === "[::1]"
+    );
+
+    if (isPdfViewer && source) {
+      const sourceUrl = new URL(source);
+
+      if (sourceUrl.protocol === "http:" || sourceUrl.protocol === "https:") {
+        return sourceUrl.toString();
+      }
+    }
+
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : "";
+  } catch {
+    return "";
+  }
+}
