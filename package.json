@@ -29,6 +29,7 @@
     "@streamdown/cjk": "^1.0.3",
     "@streamdown/math": "^1.0.2",
     "d3-force": "^3.0.0",
+    "franc-min": "^6.2.0",
     "graphology": "^0.26.0",
     "katex": "^0.17.0",
     "lucide-react": "^1.23.0",

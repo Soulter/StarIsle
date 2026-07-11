@@ -77,6 +77,8 @@ const articleFaviconDownloads = new Set();
 const articleCoverSelections = new Set();
 const articleIndexTasks = new Map();
 const selectionTranslationCache = new Map();
+const translationLanguageDecisions = new Map();
+let francDetectorPromise = null;
 
 function normalizeBoundsDimension(value) {
   return Math.max(0, Math.floor(value));
@@ -2697,6 +2699,7 @@ function createBrowserView() {
     setTimeout(() => void syncBrowserHighlights(), 1200);
   });
   browserView.webContents.on("did-navigate", (_event, url) => {
+    translationLanguageDecisions.clear();
     if (!isPdfViewerUrl(url)) {
       activeBrowserDocument = { kind: "web", sourceUrl: url };
     }
@@ -2704,6 +2707,7 @@ function createBrowserView() {
     void syncBrowserHighlights();
   });
   browserView.webContents.on("did-navigate-in-page", () => {
+    translationLanguageDecisions.clear();
     sendBrowserState();
     void syncBrowserHighlights();
   });
@@ -4646,6 +4650,97 @@ function collectChatCompletionText(response) {
   }
 
   return "";
+}
+
+function languageDescriptor(value) {
+  const raw = String(value || "").trim().replace(/_/g, "-");
+  const lower = raw.toLowerCase();
+  let display = raw;
+
+  if (/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(raw)) {
+    try {
+      const baseLanguage = new Intl.Locale(raw).language;
+      display = new Intl.DisplayNames(["en"], { type: "language" }).of(baseLanguage) || raw;
+    } catch {
+      display = raw;
+    }
+  }
+
+  const combined = `${lower} ${String(display).toLowerCase()}`;
+  const chineseVariant = /(?:zh-(?:tw|hk|mo)|hant|traditional)/.test(combined)
+    ? "traditional"
+    : /(?:zh-(?:cn|sg)|hans|simplified)/.test(combined)
+      ? "simplified"
+      : "";
+  const normalized = String(display)
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b(?:simplified|traditional|latin america|spain|brazil|portugal)\b/g, " ")
+    .replace(/[^a-z]+/g, " ")
+    .trim();
+  const aliases = {
+    "mandarin chinese": "chinese",
+    mandarin: "chinese",
+    farsi: "persian",
+    "modern greek": "greek"
+  };
+
+  return {
+    base: aliases[normalized] || normalized,
+    variant: chineseVariant
+  };
+}
+
+function languagesMatch(sourceLanguage, targetLanguage) {
+  const source = languageDescriptor(sourceLanguage);
+  const target = languageDescriptor(targetLanguage);
+
+  if (!source.base || !target.base || source.base !== target.base) {
+    return false;
+  }
+
+  if (source.base === "chinese" && source.variant && target.variant) {
+    return source.variant === target.variant;
+  }
+
+  return true;
+}
+
+async function getFrancDetector() {
+  if (!francDetectorPromise) {
+    francDetectorPromise = import("franc-min").then((module) => module.franc);
+  }
+
+  return francDetectorPromise;
+}
+
+async function detectPageLanguage({ declaredLanguage, sample }) {
+  const declared = String(declaredLanguage || "").split(/[;,]/)[0].trim();
+
+  if (declared && declared.toLowerCase() !== "auto") {
+    return { language: declared, method: "declared" };
+  }
+
+  const text = String(sample || "").replace(/\s+/g, " ").trim();
+
+  if (text.length < 80) {
+    return { language: "", method: "insufficient" };
+  }
+
+  const franc = await getFrancDetector();
+  const detected = franc(text, { minLength: 60 });
+  return {
+    language: detected === "und" ? "" : detected,
+    method: detected === "und" ? "undetermined" : "local"
+  };
+}
+
+function cacheTranslationLanguageDecision(key, decision) {
+  translationLanguageDecisions.set(key, decision);
+
+  if (translationLanguageDecisions.size > 120) {
+    translationLanguageDecisions.delete(translationLanguageDecisions.keys().next().value);
+  }
 }
 
 async function translateBlocksWithOpenAI({ blocks, targetLanguage, model }) {
@@ -6958,6 +7053,20 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     return { collected: 0, translated: 0, applied: 0 };
   }
 
+  const targetLanguage = truncatePayloadText(options.targetLanguage, 120) || "Simplified Chinese";
+  const decisionKey = `${normalizeArticleUrl(getCurrentBrowserSourceUrl())}\n${targetLanguage.toLowerCase()}`;
+  const cachedDecision = translationLanguageDecisions.get(decisionKey);
+
+  if (cachedDecision?.sameLanguage) {
+    return {
+      collected: 0,
+      translated: 0,
+      applied: 0,
+      skipped: "same-language",
+      sourceLanguage: cachedDecision.sourceLanguage
+    };
+  }
+
   const blocks = await browserView.webContents.executeJavaScript(
     `(${collectVisibleTranslatableBlocks.toString()})(6)`,
     true
@@ -6970,6 +7079,38 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     };
   }
 
+  if (!cachedDecision) {
+    const declaredLanguage = await browserView.webContents.executeJavaScript(
+      `document.documentElement.lang || document.querySelector('meta[http-equiv="content-language" i]')?.content || ''`,
+      true
+    );
+    const detection = await detectPageLanguage({
+      declaredLanguage,
+      sample: blocks.map((block) => block.text).join("\n").slice(0, 12000)
+    });
+    const sameLanguage = Boolean(detection.language) && languagesMatch(detection.language, targetLanguage);
+    const decision = {
+      sameLanguage,
+      sourceLanguage: detection.language,
+      method: detection.method
+    };
+    cacheTranslationLanguageDecision(decisionKey, decision);
+
+    if (sameLanguage) {
+      await browserView.webContents.executeJavaScript(
+        `(${clearVisibleTranslations.toString()})()`,
+        true
+      );
+      return {
+        collected: blocks.length,
+        translated: 0,
+        applied: 0,
+        skipped: "same-language",
+        sourceLanguage: detection.language
+      };
+    }
+  }
+
   const sourceIds = blocks.map((block) => block.id);
 
   await browserView.webContents.executeJavaScript(
@@ -6980,7 +7121,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
   try {
     const translated = await translateBlocksWithOpenAI({
       blocks,
-      targetLanguage: options.targetLanguage || "Simplified Chinese",
+      targetLanguage,
       model: options.model || await getOpenAIModel()
     });
 
