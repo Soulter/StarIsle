@@ -1,10 +1,13 @@
-import { defineConfig } from "vite";
+import { defaultClientConditions, defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "node:path";
 
 export default defineConfig({
   base: "./",
   plugins: [react()],
+  resolve: {
+    conditions: [...defaultClientConditions, "onnxruntime-web-use-extern-wasm"]
+  },
   build: {
     rollupOptions: {
       input: {

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net, dialog, session } = require("electron");
+const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net, dialog, session, nativeImage } = require("electron");
 const crypto = require("node:crypto");
 const nodeFs = require("node:fs");
 const fs = require("node:fs/promises");
@@ -20,11 +20,42 @@ const ARTICLE_IMAGE_PROTOCOL = "kb-image";
 const PDF_PROTOCOL = "kb-pdf";
 const MAX_PDF_BYTES = 250 * 1024 * 1024;
 const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_INDEX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_WEB_INDEX_IMAGES = 24;
+const MAX_PDF_INDEX_PAGES = 24;
 const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
 const MAX_ARTICLE_COVER_CANDIDATES = 72;
 const ARTICLE_COVER_DOWNLOAD_CONCURRENCY = 12;
 const MAX_ARTICLE_INDEX_AGENT_ROUNDS = 32;
 const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
+const BROWSER_SCROLLBAR_CSS = `
+  * {
+    scrollbar-color: rgba(62, 68, 76, 0.22) transparent !important;
+    scrollbar-width: thin !important;
+  }
+  *::-webkit-scrollbar {
+    width: 10px !important;
+    height: 10px !important;
+  }
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner {
+    background: transparent !important;
+  }
+  *::-webkit-scrollbar-thumb {
+    min-width: 32px !important;
+    min-height: 32px !important;
+    border: 3px solid transparent !important;
+    border-radius: 999px !important;
+    background: rgba(62, 68, 76, 0.22) !important;
+    background-clip: content-box !important;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(62, 68, 76, 0.4) !important;
+  }
+  *::-webkit-scrollbar-thumb:active {
+    background-color: rgba(62, 68, 76, 0.52) !important;
+  }
+`;
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -57,6 +88,7 @@ let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let toolbarHeight = TOOLBAR_HEIGHT;
 let browserBoundsOverride = null;
 let browserBoundsAnimationTimer = null;
+let browserScrollbarCssKey = "";
 let settingsCache = null;
 let dictionaryCache = null;
 let artifactsCache = null;
@@ -2344,6 +2376,91 @@ function collectBrowserReadableText() {
   };
 }
 
+function collectBrowserContentImageCandidates() {
+  function normalizeText(value) {
+    return String(value || "").replace(/\s+/g, " ").trim();
+  }
+
+  function resolveUrl(value) {
+    try {
+      const url = new URL(String(value || "").trim(), document.baseURI);
+      return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function largestSrcsetUrl(value) {
+    return String(value || "")
+      .split(",")
+      .map((entry) => {
+        const [url, descriptor = "1x"] = entry.trim().split(/\s+/);
+        return { url, score: Number.parseFloat(descriptor) || 1 };
+      })
+      .filter((entry) => entry.url)
+      .sort((left, right) => right.score - left.score)[0]?.url || "";
+  }
+
+  function rootScore(element) {
+    const textLength = normalizeText(element.innerText || element.textContent || "").length;
+    const tag = element.tagName.toLowerCase();
+    return textLength + (tag === "article" ? 1200 : 0) + (tag === "main" || element.getAttribute("role") === "main" ? 700 : 0);
+  }
+
+  const root = Array.from(document.querySelectorAll("article, main, [role='main'], body"))
+    .filter((element) => element instanceof HTMLElement)
+    .sort((left, right) => rootScore(right) - rootScore(left))[0] || document.body;
+  const sequence = Array.from(root.querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, figcaption, img, picture"));
+  const candidates = [];
+  const seen = new Set();
+
+  for (let index = 0; index < sequence.length; index += 1) {
+    const element = sequence[index];
+    const image = element instanceof HTMLImageElement ? element : element.querySelector?.("img");
+
+    if (!(image instanceof HTMLImageElement) || image.closest("nav, header, footer, aside, button, [aria-hidden='true']")) {
+      continue;
+    }
+
+    const style = window.getComputedStyle(image);
+    const rect = image.getBoundingClientRect();
+    const width = image.naturalWidth || Number(image.getAttribute("width")) || Math.round(rect.width);
+    const height = image.naturalHeight || Number(image.getAttribute("height")) || Math.round(rect.height);
+    const source = resolveUrl(image.currentSrc || largestSrcsetUrl(image.getAttribute("srcset")) || image.getAttribute("src"));
+    const ratio = width > 0 && height > 0 ? width / height : 1;
+
+    if (!source || seen.has(source) || style.display === "none" || style.visibility === "hidden" || width < 180 || height < 100 || ratio > 8 || ratio < 0.12) {
+      continue;
+    }
+
+    const nearbyText = (direction) => {
+      for (let offset = 1; offset <= 10; offset += 1) {
+        const neighbor = sequence[index + direction * offset];
+        if (!neighbor) break;
+        if (neighbor instanceof HTMLImageElement || neighbor.querySelector?.("img")) continue;
+        const text = normalizeText(neighbor.innerText || neighbor.textContent || "");
+        if (text.length >= 12) return text.slice(0, 900);
+      }
+      return "";
+    };
+    const figure = image.closest("figure");
+    const caption = normalizeText(figure?.querySelector("figcaption")?.textContent || image.getAttribute("title"));
+    seen.add(source);
+    candidates.push({
+      url: source,
+      width,
+      height,
+      alt: normalizeText(image.alt),
+      caption,
+      before: nearbyText(-1),
+      after: nearbyText(1),
+      order: index
+    });
+  }
+
+  return candidates.slice(0, 48);
+}
+
 async function fetchArticleHtml(url) {
   const headers = {
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -2397,6 +2514,242 @@ async function extractArticleReadableText(article) {
 
   const html = await fetchArticleHtml(article.url);
   return extractReadableTextFromHtml(html, article);
+}
+
+function extractContentImageCandidatesFromHtml(html, articleUrl) {
+  const source = String(html || "");
+  const tags = Array.from(source.matchAll(/<img\b[^>]*>/gi));
+  const candidates = [];
+  const seen = new Set();
+
+  for (const match of tags) {
+    const tag = match[0];
+    const rawUrl = getLargestSrcsetUrl(getHtmlAttribute(tag, "srcset")) ||
+      getHtmlAttribute(tag, "src") ||
+      getHtmlAttribute(tag, "data-src") ||
+      getHtmlAttribute(tag, "data-lazy-src");
+    let url = "";
+    try {
+      const resolved = new URL(rawUrl, articleUrl);
+      url = resolved.protocol === "http:" || resolved.protocol === "https:" ? resolved.href : "";
+    } catch {
+      url = "";
+    }
+    const width = Number.parseInt(getHtmlAttribute(tag, "width"), 10) || 0;
+    const height = Number.parseInt(getHtmlAttribute(tag, "height"), 10) || 0;
+
+    if (!url || seen.has(url) || (width && width < 180) || (height && height < 100)) continue;
+    seen.add(url);
+    const offset = match.index || 0;
+    const before = stripHtmlTags(source.slice(Math.max(0, offset - 2400), offset)).slice(-900);
+    const after = stripHtmlTags(source.slice(offset + tag.length, offset + tag.length + 2400)).slice(0, 900);
+    candidates.push({
+      url,
+      width,
+      height,
+      alt: getHtmlAttribute(tag, "alt"),
+      caption: getHtmlAttribute(tag, "title"),
+      before,
+      after,
+      order: offset
+    });
+  }
+
+  return candidates.slice(0, 48);
+}
+
+function cleanImageManifestText(value, maxLength = 900) {
+  return String(value || "")
+    .replace(/\s+/g, " ")
+    .replace(/`/g, "'")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function createIndexImageManifest(article, assets, documentType) {
+  const lines = [
+    "# Source image manifest",
+    "",
+    `Article: ${article.title || "Untitled"}`,
+    `Document type: ${documentType}`,
+    `Images: ${assets.length}`,
+    "",
+    "Each image is stored locally. Read an image path with read_file to inspect its pixels. Context is descriptive evidence only; verify claims against source.txt.",
+    ""
+  ];
+
+  for (const asset of assets) {
+    lines.push(`## ${asset.id}`);
+    lines.push("");
+    lines.push(`- File: \`${asset.libraryPath}\``);
+    lines.push(`- Note path: \`${asset.notePath}\``);
+    lines.push(`- Kind: ${asset.kind}`);
+    if (asset.page) lines.push(`- PDF page: ${asset.page}`);
+    if (Number.isFinite(asset.score)) lines.push(`- Detector confidence: ${Number(asset.score).toFixed(3)}`);
+    if (Array.isArray(asset.bbox)) lines.push(`- Normalized bbox: ${asset.bbox.map((value) => Number(value).toFixed(4)).join(", ")}`);
+    if (asset.width && asset.height) lines.push(`- Dimensions: ${asset.width} x ${asset.height}`);
+    if (asset.sourceUrl) lines.push(`- Original URL: ${asset.sourceUrl}`);
+    if (asset.alt) lines.push(`- Alt: ${cleanImageManifestText(asset.alt)}`);
+    if (asset.caption) lines.push(`- Caption: ${cleanImageManifestText(asset.caption)}`);
+    if (asset.before) lines.push(`- Text before: ${cleanImageManifestText(asset.before)}`);
+    if (asset.after) lines.push(`- Text after: ${cleanImageManifestText(asset.after)}`);
+    if (asset.pageText) lines.push(`- Page text excerpt: ${cleanImageManifestText(asset.pageText, 1600)}`);
+    lines.push("");
+  }
+
+  return `${lines.join("\n").trim()}\n`;
+}
+
+async function writeIndexImageAssets(article, assets, documentType) {
+  const repository = getLibraryRepository();
+  const articleDir = repository.getArticleDir(article.id);
+  const imagesDir = path.join(articleDir, "images");
+  await fs.mkdir(imagesDir, { recursive: true });
+  const manifest = createIndexImageManifest(article, assets, documentType);
+  await fs.writeFile(path.join(imagesDir, "manifest.md"), manifest, "utf8");
+  return {
+    count: assets.length,
+    path: `articles/${article.id}/images/manifest.md`,
+    assets
+  };
+}
+
+async function downloadWebIndexImage(article, candidate, ordinal) {
+  try {
+    const response = await fetchImageWithBrowserSession(candidate.url, article.url);
+    if (!response.ok) return null;
+    const contentType = String(response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    let extension = extensionFromImageType(contentType, candidate.url);
+    if (!extension || extension === "svg") return null;
+    const declaredLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_INDEX_IMAGE_BYTES) return null;
+    const arrayBuffer = await response.arrayBuffer();
+    if (!arrayBuffer.byteLength || arrayBuffer.byteLength > MAX_INDEX_IMAGE_BYTES) return null;
+    let outputBuffer = Buffer.from(arrayBuffer);
+    const decoded = nativeImage.createFromBuffer(outputBuffer);
+    if (decoded.isEmpty()) return null;
+    const decodedSize = decoded.getSize();
+    if (decodedSize.width < 180 || decodedSize.height < 100 || decodedSize.width / decodedSize.height > 8 || decodedSize.width / decodedSize.height < 0.12) return null;
+    if (extension === "avif") {
+      outputBuffer = decoded.toPNG();
+      extension = "png";
+    }
+    const fileName = `image-${String(ordinal + 1).padStart(2, "0")}-${hashText(candidate.url).slice(0, 12)}.${extension}`;
+    const relativePath = `articles/${article.id}/images/${fileName}`;
+    await fs.writeFile(getLibraryRepository().resolveLibraryPath(relativePath), outputBuffer);
+    return {
+      id: `image-${String(ordinal + 1).padStart(2, "0")}`,
+      kind: "web-image",
+      libraryPath: relativePath,
+      notePath: `images/${fileName}`,
+      sourceUrl: candidate.url,
+      width: decodedSize.width,
+      height: decodedSize.height,
+      alt: candidate.alt || "",
+      caption: candidate.caption || "",
+      before: candidate.before || "",
+      after: candidate.after || ""
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function captureWebIndexImages(article) {
+  let candidates = [];
+
+  if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
+    candidates = await browserView.webContents.executeJavaScript(`(${collectBrowserContentImageCandidates.toString()})()`, true).catch(() => []);
+  }
+
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    const html = await fetchArticleHtml(article.url);
+    candidates = extractContentImageCandidatesFromHtml(html, article.url);
+  }
+
+  const selected = candidates
+    .filter((candidate) => candidate?.url)
+    .sort((left, right) => Number(left.order) - Number(right.order))
+    .slice(0, MAX_WEB_INDEX_IMAGES);
+  const assets = [];
+
+  for (let index = 0; index < selected.length; index += 4) {
+    const batch = await Promise.all(selected.slice(index, index + 4).map((candidate, batchIndex) => (
+      downloadWebIndexImage(article, candidate, index + batchIndex)
+    )));
+    assets.push(...batch.filter(Boolean));
+  }
+
+  return assets;
+}
+
+async function capturePdfIndexImages(article) {
+  if (!isCurrentBrowserUrl(article.url) || !browserView || browserView.webContents.isDestroyed()) {
+    return [];
+  }
+
+  const pages = await browserView.webContents.executeJavaScript(
+    `window.__starislePdf?.captureIndexPages?.(${MAX_PDF_INDEX_PAGES}) || []`,
+    true
+  ).catch(() => []);
+  const assets = [];
+
+  const pageOrdinals = new Map();
+
+  for (const page of Array.isArray(pages) ? pages : []) {
+    const match = String(page?.dataUrl || "").match(/^data:image\/(jpeg|png|webp);base64,(.+)$/i);
+    if (!match) continue;
+    const buffer = Buffer.from(match[2], "base64");
+    if (!buffer.length || buffer.length > MAX_INDEX_IMAGE_BYTES) continue;
+    const extension = match[1].toLowerCase() === "jpeg" ? "jpg" : match[1].toLowerCase();
+    const pageNumber = Math.max(1, Number(page.page) || 1);
+    const pageOrdinal = (pageOrdinals.get(pageNumber) || 0) + 1;
+    pageOrdinals.set(pageNumber, pageOrdinal);
+    const assetLabel = safeImageCropLabel(page.label || (page.kind === "pdf-layout-crop" ? "figure" : "preview"));
+    const assetId = `page-${String(pageNumber).padStart(3, "0")}-${assetLabel}-${String(pageOrdinal).padStart(2, "0")}`;
+    const fileName = `${assetId}.${extension}`;
+    const relativePath = `articles/${article.id}/images/${fileName}`;
+    await fs.writeFile(getLibraryRepository().resolveLibraryPath(relativePath), buffer);
+    assets.push({
+      id: assetId,
+      kind: page.kind === "pdf-layout-crop" ? "pdf-layout-crop" : "pdf-page-preview",
+      page: pageNumber,
+      libraryPath: relativePath,
+      notePath: `images/${fileName}`,
+      width: Number(page.width) || 0,
+      height: Number(page.height) || 0,
+      score: Number(page.score),
+      bbox: Array.isArray(page.bbox) ? page.bbox.slice(0, 4).map(Number) : null,
+      caption: page.caption || "",
+      before: page.before || "",
+      after: page.after || "",
+      pageText: page.text || ""
+    });
+  }
+
+  return assets;
+}
+
+async function captureArticleIndexImages(article) {
+  const articleDir = getLibraryRepository().getArticleDir(article.id);
+  const imagesDir = path.join(articleDir, "images");
+  const manifestPath = path.join(imagesDir, "manifest.md");
+  await fs.mkdir(imagesDir, { recursive: true });
+  const isPdf = article.documentType === "pdf" || (activeBrowserDocument.kind === "pdf" && isCurrentBrowserUrl(article.url));
+  const assets = isPdf ? await capturePdfIndexImages(article) : await captureWebIndexImages(article);
+
+  if (assets.length === 0) {
+    const existingManifest = await fs.readFile(manifestPath, "utf8").catch(() => "");
+    if (existingManifest) {
+      return {
+        count: (existingManifest.match(/^##\s+/gm) || []).length,
+        path: `articles/${article.id}/images/manifest.md`,
+        assets: []
+      };
+    }
+  }
+
+  return writeIndexImageAssets(article, assets, isPdf ? "pdf" : "web");
 }
 
 function sanitizeArticlePayload(payload = {}) {
@@ -2668,6 +3021,21 @@ function sendBrowserState() {
   });
 }
 
+async function installBrowserScrollbarStyles() {
+  if (!browserView || browserView.webContents.isDestroyed()) return;
+  const contents = browserView.webContents;
+  const previousKey = browserScrollbarCssKey;
+  browserScrollbarCssKey = "";
+
+  if (previousKey) {
+    await contents.removeInsertedCSS(previousKey).catch(() => undefined);
+  }
+
+  if (!contents.isDestroyed()) {
+    browserScrollbarCssKey = await contents.insertCSS(BROWSER_SCROLLBAR_CSS, { cssOrigin: "user" });
+  }
+}
+
 function createBrowserView() {
   if (!mainWindow) {
     return null;
@@ -2721,6 +3089,7 @@ function createBrowserView() {
     sendBrowserState();
   });
   browserView.webContents.on("dom-ready", () => {
+    void installBrowserScrollbarStyles();
     void installSelectionToolbarInBrowser().then(() => syncBrowserHighlights());
     void syncBrowserPreviewCloseButton();
   });
@@ -5165,7 +5534,7 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read up to 800 lines of UTF-8 content from a Library-relative file. Returns plain text followed by a human-readable line range and truncation notice.",
+      description: "Read a Library-relative UTF-8 file or image. Text reads return up to 800 lines. Image reads attach the actual pixels to the next model message and return path, format, byte size, and dimensions.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -5175,6 +5544,26 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
           end_line: { type: "integer", minimum: 1 }
         },
         required: ["path"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "crop_image",
+      description: "Crop a current-article image using normalized 0-1 coordinates. Use this to isolate a useful figure, chart, table, or diagram from a PDF page preview before placing it in note.md.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          source_path: { type: "string", description: "Library-relative source image path under the current article's images directory." },
+          x: { type: "number", minimum: 0, maximum: 1 },
+          y: { type: "number", minimum: 0, maximum: 1 },
+          width: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+          height: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+          label: { type: "string", description: "Short file label such as architecture or results-table." }
+        },
+        required: ["source_path", "x", "y", "width", "height"]
       }
     }
   },
@@ -5397,6 +5786,48 @@ async function grepLibraryWithRipgrep(input = {}) {
 async function readLibraryFileForAgent({ path: relativePath, start_line: startLine = 1, end_line: endLine }) {
   const repository = getLibraryRepository();
   const filePath = repository.resolveLibraryPath(relativePath);
+  const extension = path.extname(filePath).slice(1).toLowerCase();
+  const imageMimeByExtension = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp",
+    gif: "image/gif"
+  };
+
+  if (imageMimeByExtension[extension]) {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile() || stat.size > MAX_INDEX_IMAGE_BYTES) {
+      throw new Error("IMAGE_FILE_TOO_LARGE");
+    }
+    const buffer = await fs.readFile(filePath);
+    const image = nativeImage.createFromBuffer(buffer);
+    if (image.isEmpty()) {
+      throw new Error("IMAGE_FILE_INVALID");
+    }
+    const size = image.getSize();
+    const maxVisionEdge = 1600;
+    const resizeScale = Math.min(1, maxVisionEdge / Math.max(size.width, size.height));
+    const visionImage = resizeScale < 1
+      ? image.resize({
+          width: Math.max(1, Math.round(size.width * resizeScale)),
+          height: Math.max(1, Math.round(size.height * resizeScale)),
+          quality: "best"
+        })
+      : image;
+    const visionSize = visionImage.getSize();
+    const visionBuffer = visionImage.toJPEG(82);
+    const normalizedPath = path.relative(repository.getRoot(), filePath);
+    return {
+      path: normalizedPath,
+      output: `[Image attached from ${normalizedPath}; source ${size.width} x ${size.height}, ${stat.size.toLocaleString()} bytes; vision payload ${visionSize.width} x ${visionSize.height}, JPEG ${visionBuffer.length.toLocaleString()} bytes.]`,
+      imageInput: {
+        path: normalizedPath,
+        dataUrl: `data:image/jpeg;base64,${visionBuffer.toString("base64")}`
+      }
+    };
+  }
+
   const raw = await fs.readFile(filePath, "utf8");
   const lines = raw.split("\n");
   const start = Math.max(1, Number(startLine) || 1);
@@ -5414,12 +5845,61 @@ async function readLibraryFileForAgent({ path: relativePath, start_line: startLi
   };
 }
 
+function safeImageCropLabel(value) {
+  return String(value || "crop")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || "crop";
+}
+
+async function cropCurrentArticleImage(articleId, input, cropOrdinal) {
+  const repository = getLibraryRepository();
+  const sourcePath = repository.resolveLibraryPath(input.source_path);
+  const imagesDir = path.resolve(path.join(repository.getArticleDir(articleId), "images"));
+
+  if (!sourcePath.startsWith(`${imagesDir}${path.sep}`)) {
+    throw new Error("IMAGE_CROP_SOURCE_INVALID");
+  }
+
+  const source = nativeImage.createFromPath(sourcePath);
+  if (source.isEmpty()) throw new Error("IMAGE_CROP_SOURCE_UNREADABLE");
+  const size = source.getSize();
+  const x = Math.max(0, Math.min(0.99, Number(input.x) || 0));
+  const y = Math.max(0, Math.min(0.99, Number(input.y) || 0));
+  const width = Math.max(0.01, Math.min(1 - x, Number(input.width) || 1 - x));
+  const height = Math.max(0.01, Math.min(1 - y, Number(input.height) || 1 - y));
+  const bounds = {
+    x: Math.floor(size.width * x),
+    y: Math.floor(size.height * y),
+    width: Math.max(1, Math.floor(size.width * width)),
+    height: Math.max(1, Math.floor(size.height * height))
+  };
+  const cropped = source.crop(bounds);
+  if (cropped.isEmpty()) throw new Error("IMAGE_CROP_EMPTY");
+  const fileName = `crop-${String(cropOrdinal).padStart(2, "0")}-${safeImageCropLabel(input.label)}.png`;
+  const outputPath = path.join(imagesDir, fileName);
+  await fs.writeFile(outputPath, cropped.toPNG());
+  const outputSize = cropped.getSize();
+  return {
+    path: `articles/${articleId}/images/${fileName}`,
+    notePath: `images/${fileName}`,
+    width: outputSize.width,
+    height: outputSize.height,
+    message: "Crop saved. Read the returned path to verify it before inserting the note path into note.md."
+  };
+}
+
 function createIndexAgentSystemPrompt() {
   return [
     "You are StarIsle's indexing agent. You turn one collected web article into a faithful, reusable Markdown knowledge note inside a file-native personal library.",
     "The current source.txt is the factual authority for this article. Never invent, infer as fact, or import claims that are absent from it.",
+    "The current images/manifest.md preserves source images in reading order with nearby text. Read it after source.txt when present. Use read_file on an image path only when its caption, placement, or nearby text suggests that it carries important structure, quantitative evidence, a method diagram, a result, or an explanation that source.txt alone cannot preserve.",
+    "Image pixels are source evidence, but image interpretation must remain conservative. Do not invent labels, values, causal claims, or relationships that are not legible in the image or supported by source.txt.",
+    "You may place a useful cached image in note.md with standard Markdown such as ![concise caption](images/image-03.webp). Use the exact Note path from the manifest. Images must support the surrounding explanation; never insert logos, avatars, decorative photography, ads, generic hero art, or redundant screenshots.",
+    "PDF assets marked pdf-layout-crop were produced by a local document-layout detector and already isolate a figure, chart, table, or algorithm. Inspect a relevant crop with read_file before inserting it. Assets marked pdf-page-preview are detector fallbacks; use crop_image to isolate the useful region before insertion. Do not put a full PDF page preview in note.md unless the full-page layout itself is essential.",
     "A heading or title must remain a heading or title in meaning. Never replace it with a summary of the section below it.",
-    "Read the current source file before writing. You may use grep to find and read a small number of genuinely related article notes.",
+    "Read the current source file before writing. Inspect only a small number of high-value images; visual access is selective, not a requirement to open every asset. You may use grep to find and read a small number of genuinely related article notes.",
     "Old article notes are read-only context. Never attempt to rewrite them. Only write the current note, current Q&A, and stage entities touched by this article.",
     "Never output an H1 heading. The highest allowed Markdown heading is H2 (##), because the application already displays the article title.",
     "Every note must start with the exact heading '## 一段话总结', followed by one substantial natural paragraph. The paragraph may contain multiple sentences; it must not be reduced to a one-sentence slogan or split into a list.",
@@ -5475,10 +5955,6 @@ function hasRequiredArticleQA(markdown) {
   return /^## 相关问题与回答[ \t]*$/m.test(text) && questionCount >= 3;
 }
 
-function hasArticleRelativeEntityLanguage(markdown) {
-  return /(?:本文|本篇|这篇(?:文章|论文|博客)|该(?:文章|论文|博客)|文中|文章中|论文中|作者(?:认为|主张|提出|介绍|描述)|this (?:article|paper|post)|the (?:article|paper|post|author) (?:argues|claims|proposes|presents|describes|introduces))/i.test(String(markdown || ""));
-}
-
 async function executeIndexAgentTool({ toolCall, state, articleId }) {
   const name = toolCall?.function?.name || "";
   const input = parseToolArguments(toolCall);
@@ -5496,7 +5972,16 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
       state.filesRead.push(result.path);
     }
 
+    if (result.imageInput) {
+      state.pendingVisionInputs.push(result.imageInput);
+    }
+
     return result.output;
+  }
+
+  if (name === "crop_image") {
+    state.imageCrops += 1;
+    return cropCurrentArticleImage(articleId, input, state.imageCrops);
   }
 
   if (name === "create_entity") {
@@ -5511,10 +5996,6 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
 
     if (!entity.title || !entity.body) {
       throw new Error("ENTITY_INPUT_INVALID");
-    }
-
-    if (hasArticleRelativeEntityLanguage(entity.body)) {
-      throw new Error("ENTITY_BODY_NOT_STANDALONE: Define the entity by canonical name and intrinsic properties; do not refer to the current article, paper, post, or author.");
     }
 
     state.entities.set(id, entity);
@@ -5671,7 +6152,7 @@ function finalizeAtifTrajectory(trajectory, status, error = "") {
   };
 }
 
-async function runArticleIndexAgent({ article, sourceText }) {
+async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
   const startedAt = Date.now();
   const repository = getLibraryRepository();
   const translationSettings = await getTranslationSettings();
@@ -5689,6 +6170,8 @@ async function runArticleIndexAgent({ article, sourceText }) {
     submitted: false,
     filesRead: [],
     searches: [],
+    pendingVisionInputs: [],
+    imageCrops: 0,
     toolCalls: 0,
     model: ""
   };
@@ -5700,9 +6183,10 @@ async function runArticleIndexAgent({ article, sourceText }) {
     `Document type: ${documentType === "paper" ? "academic-paper" : documentType}`,
     `Knowledge note target language: ${translationSettings.targetLanguage}`,
     `Current source file: ${currentSourcePath}`,
+    `Source image manifest: ${imageManifest?.path || "none"} (${imageManifest?.count || 0} cached images)`,
     `Current note file: articles/${article.id}/note.md`,
     `Current Q&A file: articles/${article.id}/qa.md`,
-    "Begin by reading the source. Do not search or merge existing entities. Use grep on old article notes only when it may reveal a genuinely strong relation."
+    "Begin by reading the source and then the image manifest when it contains images. Inspect only images that may carry important evidence or structure. Do not search or merge existing entities. Use grep on old article notes only when it may reveal a genuinely strong relation."
   ].join("\n");
   const messages = [
     { role: "system", content: systemMessage },
@@ -5744,10 +6228,36 @@ async function runArticleIndexAgent({ article, sourceText }) {
 
   try {
     for (let round = 0; round < MAX_ARTICLE_INDEX_AGENT_ROUNDS && !state.submitted; round += 1) {
-      const completion = await callOpenAIChatCompletion({
-        messages,
-        tools: ARTICLE_INDEX_AGENT_TOOLS
-      });
+      let completion;
+
+      try {
+        completion = await callOpenAIChatCompletion({
+          messages,
+          tools: ARTICLE_INDEX_AGENT_TOOLS
+        });
+      } catch (error) {
+        const lastMessage = messages.at(-1);
+        const isVisionMessage = lastMessage?.role === "user" && Array.isArray(lastMessage.content) && lastMessage.content.some((item) => item?.type === "image_url");
+        const message = error instanceof Error ? error.message : "";
+
+        if (!isVisionMessage || !/OPENAI_REQUEST_FAILED:(?:400|422):/.test(message)) {
+          throw error;
+        }
+
+        messages[messages.length - 1] = {
+          role: "user",
+          content: "This endpoint rejected image input. Continue indexing from source.txt and images/manifest.md metadata without pixel inspection. Do not claim to have seen image contents."
+        };
+        appendAtifStep(trajectory, {
+          source: "system",
+          message: "Vision input was rejected by the configured endpoint; indexing continued with textual image metadata.",
+          extra: { event: "vision-fallback", round: round + 1 }
+        });
+        completion = await callOpenAIChatCompletion({
+          messages,
+          tools: ARTICLE_INDEX_AGENT_TOOLS
+        });
+      }
       state.model = completion.model;
       trajectory.agent.model_name = completion.model;
       const assistantMessage = completion.message;
@@ -5785,6 +6295,27 @@ async function runArticleIndexAgent({ article, sourceText }) {
           observationResults.push({
             source_call_id: toolCall.id,
             content: boundedOutput
+          });
+        }
+
+        if (state.pendingVisionInputs.length > 0) {
+          const requestedImages = state.pendingVisionInputs.splice(0);
+          messages.push({
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "These are the images requested through read_file. Inspect them as source evidence, then continue indexing with tools. Do not finish with a plain chat response."
+              },
+              ...requestedImages.map((imageInput) => ({
+                type: "image_url",
+                image_url: { url: imageInput.dataUrl, detail: "high" }
+              }))
+            ]
+          });
+          observationResults.push({
+            source_call_id: "vision-inputs",
+            content: `[Attached ${requestedImages.length} image(s): ${requestedImages.map((item) => item.path).join(", ")}]`
           });
         }
       }
@@ -6035,6 +6566,7 @@ async function runArticleIndex(articleId) {
   }
 
   let sourceText = null;
+  let imageManifest = null;
 
   try {
     const extracted = await extractArticleReadableText(article);
@@ -6057,6 +6589,18 @@ async function runArticleIndex(articleId) {
     });
     await writeArtifactsStore(store);
 
+    imageManifest = await captureArticleIndexImages(currentArticle).catch(async () => {
+      const manifestPath = path.join(getLibraryRepository().getArticleDir(currentArticle.id), "images", "manifest.md");
+      const existingManifest = await fs.readFile(manifestPath, "utf8").catch(() => "");
+      return existingManifest
+        ? {
+            count: (existingManifest.match(/^##\s+/gm) || []).length,
+            path: `articles/${currentArticle.id}/images/manifest.md`,
+            assets: []
+          }
+        : writeIndexImageAssets(currentArticle, [], currentArticle.documentType === "pdf" ? "pdf" : "web");
+    });
+
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("artifacts:changed", { articleId });
     }
@@ -6075,7 +6619,7 @@ async function runArticleIndex(articleId) {
       throw new Error("ARTICLE_TEXT_TOO_SHORT");
     }
 
-    const generated = await runArticleIndexAgent({ article, sourceText });
+    const generated = await runArticleIndexAgent({ article, sourceText, imageManifest });
 
     store = await readArtifactsStore();
     updateArticleIndexRecord(store, articleId, {
@@ -6519,6 +7063,7 @@ function createMainWindow() {
     browserVisible = false;
     browserObscured = false;
     browserBoundsOverride = null;
+    browserScrollbarCssKey = "";
   });
 
   if (isDev) {
@@ -6533,6 +7078,19 @@ function registerArticleImageProtocol() {
     try {
       const requestUrl = new URL(request.url);
       const fileName = decodeURIComponent(requestUrl.pathname.replace(/^\/+/, ""));
+
+      if (requestUrl.hostname === "library") {
+        const root = path.resolve(getLibraryRepository().getRoot());
+        const assetPath = path.resolve(path.join(root, fileName));
+        const extension = path.extname(assetPath).slice(1).toLowerCase();
+
+        if (!fileName || !assetPath.startsWith(`${root}${path.sep}`) || !WALLPAPER_IMAGE_EXTENSIONS.has(extension) || !(await pathExists(assetPath))) {
+          return new Response("Not found", { status: 404 });
+        }
+
+        return net.fetch(pathToFileURL(assetPath).toString());
+      }
+
       const directoryByHost = {
         article: getArticleImagesDir(),
         favicon: getArticleFaviconsDir(),

@@ -2721,6 +2721,7 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
                 <section className="article-detail-section article-detail-section--document">
                   <ArticleBlockEditor
                     key={`${article.id}-document`}
+                    articleId={article.id}
                     markdown={normalizeArticleDocumentMarkdown(index.markdown || "")}
                     articles={articles}
                     onCommit={(markdown) => onUpdateIndex({ markdown })}
@@ -2732,6 +2733,7 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
                   <CollapsibleDetail title="Questions & Answers">
                     <ArticleBlockEditor
                       key={`${article.id}-qa`}
+                      articleId={article.id}
                       markdown={index.qaMarkdown}
                       articles={articles}
                       onCommit={(qaMarkdown) => onUpdateIndex({ qaMarkdown })}
@@ -3002,11 +3004,23 @@ function addMathNodesToBlock(
 function parseArticleMarkdownToBlocks(
   editor: { tryParseMarkdownToBlocks: (markdown: string) => Record<string, any>[] },
   markdown: string,
-  articleReferences: Map<string, Article>
+  articleReferences: Map<string, Article>,
+  articleId = ""
 ) {
   const displayMath = new Map<string, string>();
   const inlineMath = new Map<string, string>();
-  const withoutDisplayMath = String(markdown || "").replace(/\$\$([\s\S]+?)\$\$/g, (_match, latex: string) => {
+  const withResolvedImages = String(markdown || "").replace(
+    /(!\[[^\]]*\]\()((?:\.\/)?images\/[^)\s]+)(\))/g,
+    (_match, prefix: string, imagePath: string, suffix: string) => {
+      if (!articleId) return `${prefix}${imagePath}${suffix}`;
+      const normalizedPath = imagePath.replace(/^\.\//, "");
+      const encodedPath = ["articles", articleId, ...normalizedPath.split("/")]
+        .map((segment) => encodeURIComponent(segment))
+        .join("/");
+      return `${prefix}kb-image://library/${encodedPath}${suffix}`;
+    }
+  );
+  const withoutDisplayMath = withResolvedImages.replace(/\$\$([\s\S]+?)\$\$/g, (_match, latex: string) => {
     const placeholder = `STARISLEDISPLAYMATH${displayMath.size}TOKEN`;
     displayMath.set(placeholder, latex.trim());
     return `\n\n${placeholder}\n\n`;
@@ -3292,6 +3306,7 @@ const articleEditorSchema = BlockNoteSchema.create({
 });
 
 type ArticleBlockEditorProps = {
+  articleId?: string;
   markdown: string;
   articles?: Article[];
   onCommit: (markdown: string) => void | Promise<void>;
@@ -3369,10 +3384,25 @@ function serializeArticleTable(content: Record<string, any>) {
     .join("\n");
 }
 
-function serializeArticleBlock(block: Record<string, any>, depth = 0): string {
+function serializeArticleImageUrl(value: string, articleId = "") {
+  if (!articleId) return value;
+
+  try {
+    const url = new URL(value);
+    const expectedPrefix = `/articles/${articleId}/`;
+    const pathname = decodeURIComponent(url.pathname);
+    return url.protocol === "kb-image:" && url.hostname === "library" && pathname.startsWith(expectedPrefix)
+      ? pathname.slice(expectedPrefix.length)
+      : value;
+  } catch {
+    return value;
+  }
+}
+
+function serializeArticleBlock(block: Record<string, any>, depth = 0, articleId = ""): string {
   const content = serializeArticleInlineContent(block.content);
   const children = Array.isArray(block.children)
-    ? block.children.map((child: Record<string, any>) => serializeArticleBlock(child, depth + 1)).filter(Boolean)
+    ? block.children.map((child: Record<string, any>) => serializeArticleBlock(child, depth + 1, articleId)).filter(Boolean)
     : [];
   let own = "";
 
@@ -3406,6 +3436,12 @@ function serializeArticleBlock(block: Record<string, any>, depth = 0): string {
     case "table":
       own = serializeArticleTable(block.content);
       break;
+    case "image": {
+      const imageUrl = serializeArticleImageUrl(String(block.props?.url || ""), articleId).replace(/\)/g, "\\)");
+      const caption = String(block.props?.caption || block.props?.name || "").replace(/\]/g, "\\]");
+      own = imageUrl ? `![${caption}](${imageUrl})` : "";
+      break;
+    }
     case "paragraph":
       own = content;
       break;
@@ -3422,13 +3458,13 @@ function serializeArticleBlock(block: Record<string, any>, depth = 0): string {
   return own ? `${own}\n${nested}` : nested;
 }
 
-function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[]) {
+function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[], articleId = "") {
   const listTypes = new Set(["bulletListItem", "numberedListItem", "checkListItem"]);
   let markdown = "";
   let previousType = "";
 
   for (const block of blocks) {
-    const serialized = serializeArticleBlock(block);
+    const serialized = serializeArticleBlock(block, 0, articleId);
 
     if (!serialized.trim()) {
       continue;
@@ -3444,7 +3480,7 @@ function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[]
     .trim();
 }
 
-function ArticleBlockEditor({ markdown, articles = [], onCommit, onOpenArticle, editable = true }: ArticleBlockEditorProps) {
+function ArticleBlockEditor({ articleId = "", markdown, articles = [], onCommit, onOpenArticle, editable = true }: ArticleBlockEditorProps) {
   const editor = useCreateBlockNote({ schema: articleEditorSchema });
   const articleReferences = useMemo(() => new Map(articles.map((article) => [article.id, article])), [articles]);
   const hydratedRef = useRef(false);
@@ -3453,7 +3489,7 @@ function ArticleBlockEditor({ markdown, articles = [], onCommit, onOpenArticle, 
 
   useEffect(() => {
     hydratedRef.current = false;
-    const blocks = parseArticleMarkdownToBlocks(editor, markdown, articleReferences);
+    const blocks = parseArticleMarkdownToBlocks(editor, markdown, articleReferences, articleId);
 
     if (blocks.length > 0) {
       editor.replaceBlocks(editor.document, blocks as typeof editor.document);
@@ -3486,7 +3522,7 @@ function ArticleBlockEditor({ markdown, articles = [], onCommit, onOpenArticle, 
     }
 
     lastSavedDocumentRef.current = serializedDocument;
-    void onCommit(serializeArticleBlocksToMarkdown(editor.document as unknown as Record<string, any>[]));
+    void onCommit(serializeArticleBlocksToMarkdown(editor.document as unknown as Record<string, any>[], articleId));
   }
 
   function scheduleSave() {
@@ -6001,7 +6037,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
                 <div ref={assistantConversationRef} className="assistant-conversation" aria-live="polite">
                   {!activeThread && !assistantRun ? (
                     <div className="assistant-empty">
-                      <Sparkles size={18} strokeWidth={1.7} />
+                      <span className="assistant-empty__mark" aria-hidden="true">⛰️</span>
                       <strong>Ask about this page</strong>
                       <p>Select text to attach an annotation, or ask about anything in the article.</p>
                     </div>

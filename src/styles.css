@@ -2,6 +2,9 @@
 
 :root {
   --sidebar-width: 184px;
+  --scrollbar-thumb: rgba(62, 68, 76, 0.22);
+  --scrollbar-thumb-hover: rgba(62, 68, 76, 0.4);
+  --scrollbar-thumb-active: rgba(62, 68, 76, 0.52);
   color: #202124;
   background: #ffffff;
   font-family:
@@ -20,6 +23,35 @@
 
 * {
   box-sizing: border-box;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+  scrollbar-width: thin;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  min-width: 32px;
+  min-height: 32px;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-active);
 }
 
 html,
@@ -3669,6 +3701,12 @@ button {
   padding: 2px 0;
 }
 
+.notion-markdown-editor .bn-block-content[data-content-type="image"] img {
+  max-height: min(720px, 72vh);
+  border-radius: 12px;
+  object-fit: contain;
+}
+
 .markdown-view {
   display: grid;
   gap: 8px;
@@ -4406,9 +4444,10 @@ button {
   text-align: center;
 }
 
-.assistant-empty svg {
+.assistant-empty__mark {
   margin-bottom: 10px;
-  color: #3a83f7;
+  font-size: 20px;
+  line-height: 1;
 }
 
 .assistant-empty strong {

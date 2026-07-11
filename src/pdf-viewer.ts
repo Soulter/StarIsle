@@ -42,6 +42,37 @@ type PdfNavigationSnapshot = {
   fitWidth: boolean;
 };
 
+type PdfIndexPagePreview = {
+  page: number;
+  width: number;
+  height: number;
+  text: string;
+  dataUrl: string;
+  kind?: "pdf-layout-crop" | "pdf-page-preview";
+  label?: string;
+  score?: number;
+  caption?: string;
+  bbox?: [number, number, number, number];
+  before?: string;
+  after?: string;
+};
+
+type PdfLayoutDetection = {
+  classId: number;
+  label: string;
+  score: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+};
+
+type PdfLayoutWorkerResult = {
+  id: number;
+  detections?: PdfLayoutDetection[];
+  error?: string;
+};
+
 declare global {
   interface Window {
     __knowledgeSelection?: {
@@ -54,6 +85,7 @@ declare global {
       getSelectionContext: (exact: string) => PdfSelectionContext | null;
       extractText: () => Promise<PdfExtractedDocument>;
       captureCover: () => Promise<string>;
+      captureIndexPages: (maxPages?: number) => Promise<PdfIndexPagePreview[]>;
       getLocation: () => { page: number; scrollRatio: number; scale: number };
     };
   }
@@ -94,6 +126,30 @@ let gestureScale = 0;
 let gestureEndTimer = 0;
 let previousContainerWidth = pagesContainer.clientWidth;
 let basePageCssWidth = 816;
+let layoutRequestId = 0;
+const layoutRequests = new Map<number, {
+  resolve: (detections: PdfLayoutDetection[]) => void;
+  reject: (error: Error) => void;
+}>();
+const layoutWorker = new Worker(new URL("./pdf-layout-worker.ts", import.meta.url), { type: "module" });
+const layoutModelUrl = new URL("./models/pp-doclayout-s.onnx", window.location.href).href;
+const layoutWasmUrl = new URL("./models/ort-wasm-simd-threaded.wasm", window.location.href).href;
+
+layoutWorker.addEventListener("message", (event: MessageEvent<PdfLayoutWorkerResult>) => {
+  const result = event.data;
+  const pending = layoutRequests.get(result.id);
+  if (!pending) return;
+  layoutRequests.delete(result.id);
+  if (result.error) pending.reject(new Error(result.error));
+  else pending.resolve(result.detections || []);
+});
+
+layoutWorker.addEventListener("error", (event) => {
+  for (const pending of layoutRequests.values()) {
+    pending.reject(new Error(event.message || "LAYOUT_WORKER_FAILED"));
+  }
+  layoutRequests.clear();
+});
 
 linkService.setViewer(pdfViewer);
 
@@ -271,6 +327,252 @@ async function captureCover() {
   return canvas.toDataURL("image/png");
 }
 
+function detectPageLayout(canvas: HTMLCanvasElement) {
+  const id = ++layoutRequestId;
+
+  return createImageBitmap(canvas).then((bitmap) => new Promise<PdfLayoutDetection[]>((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      layoutRequests.delete(id);
+      bitmap.close();
+      reject(new Error("LAYOUT_DETECTION_TIMEOUT"));
+    }, 30000);
+    layoutRequests.set(id, {
+      resolve: (detections) => {
+        window.clearTimeout(timeout);
+        resolve(detections);
+      },
+      reject: (error) => {
+        window.clearTimeout(timeout);
+        reject(error);
+      }
+    });
+    layoutWorker.postMessage({
+      id,
+      type: "detect",
+      bitmap,
+      sourceWidth: canvas.width,
+      sourceHeight: canvas.height,
+      modelUrl: layoutModelUrl,
+      wasmUrl: layoutWasmUrl
+    }, [bitmap]);
+  }));
+}
+
+function detectionArea(box: PdfLayoutDetection) {
+  return Math.max(0, box.x2 - box.x1) * Math.max(0, box.y2 - box.y1);
+}
+
+function intersectionArea(left: PdfLayoutDetection, right: PdfLayoutDetection) {
+  return Math.max(0, Math.min(left.x2, right.x2) - Math.max(left.x1, right.x1)) *
+    Math.max(0, Math.min(left.y2, right.y2) - Math.max(left.y1, right.y1));
+}
+
+function horizontalOverlap(left: PdfLayoutDetection, right: PdfLayoutDetection) {
+  const overlap = Math.max(0, Math.min(left.x2, right.x2) - Math.max(left.x1, right.x1));
+  return overlap / Math.max(1, Math.min(left.x2 - left.x1, right.x2 - right.x1));
+}
+
+function deduplicateLayoutDetections(detections: PdfLayoutDetection[]) {
+  const primaryLabels = new Set(["image", "table", "algorithm", "chart"]);
+  const thresholds: Record<string, number> = {
+    image: 0.42,
+    table: 0.48,
+    algorithm: 0.5,
+    chart: 0.42
+  };
+
+  return detections
+    .filter((detection) => primaryLabels.has(detection.label) && detection.score >= (thresholds[detection.label] || 0.5))
+    .sort((left, right) => right.score - left.score || detectionArea(right) - detectionArea(left))
+    .filter((candidate, index, all) => all.slice(0, index).every((kept) => {
+      const intersection = intersectionArea(candidate, kept);
+      const union = detectionArea(candidate) + detectionArea(kept) - intersection;
+      const containment = intersection / Math.max(1, Math.min(detectionArea(candidate), detectionArea(kept)));
+      return intersection / Math.max(1, union) < 0.45 && containment < 0.76;
+    }))
+    .slice(0, 6);
+}
+
+function findCaptionDetection(target: PdfLayoutDetection, detections: PdfLayoutDetection[], pageHeight: number) {
+  const compatibleLabels = target.label === "table"
+    ? new Set(["table_title"])
+    : target.label === "algorithm"
+      ? new Set(["paragraph_title", "figure_title"])
+      : new Set(["figure_title", "chart_title"]);
+
+  return detections
+    .filter((candidate) => compatibleLabels.has(candidate.label) && candidate.score >= 0.35 && horizontalOverlap(target, candidate) >= 0.28)
+    .map((candidate) => {
+      const verticalGap = candidate.y1 > target.y2
+        ? candidate.y1 - target.y2
+        : target.y1 > candidate.y2
+          ? target.y1 - candidate.y2
+          : 0;
+      return { candidate, verticalGap };
+    })
+    .filter(({ verticalGap }) => verticalGap <= pageHeight * 0.09)
+    .sort((left, right) => left.verticalGap - right.verticalGap || right.candidate.score - left.candidate.score)[0]?.candidate || null;
+}
+
+async function captionTextForBounds(page: PDFPageProxy, viewport: ReturnType<PDFPageProxy["getViewport"]>, bounds: PdfLayoutDetection) {
+  const textContent = await page.getTextContent({ includeMarkedContent: true });
+  const fragments: { x: number; y: number; text: string }[] = [];
+
+  for (const item of textContent.items) {
+    if (!("str" in item) || !item.str.trim()) continue;
+    const [x, baselineY] = viewport.convertToViewportPoint(item.transform[4], item.transform[5]);
+    const width = Math.abs(item.width * viewport.scale);
+    const height = Math.max(2, Math.abs(item.height * viewport.scale));
+    const centerX = x + width / 2;
+    const centerY = baselineY - height / 2;
+    if (centerX >= bounds.x1 && centerX <= bounds.x2 && centerY >= bounds.y1 && centerY <= bounds.y2) {
+      fragments.push({ x, y: centerY, text: item.str.trim() });
+    }
+  }
+
+  return normalizeText(fragments
+    .sort((left, right) => Math.abs(left.y - right.y) > 4 ? left.y - right.y : left.x - right.x)
+    .map((item) => item.text)
+    .join(" "));
+}
+
+function cropDetectedRegion(
+  canvas: HTMLCanvasElement,
+  detection: PdfLayoutDetection,
+  caption: PdfLayoutDetection | null
+) {
+  const padding = Math.max(12, Math.round(Math.min(canvas.width, canvas.height) * 0.012));
+  const x1 = Math.max(0, Math.floor(Math.min(detection.x1, caption?.x1 ?? detection.x1) - padding));
+  const y1 = Math.max(0, Math.floor(Math.min(detection.y1, caption?.y1 ?? detection.y1) - padding));
+  const x2 = Math.min(canvas.width, Math.ceil(Math.max(detection.x2, caption?.x2 ?? detection.x2) + padding));
+  const y2 = Math.min(canvas.height, Math.ceil(Math.max(detection.y2, caption?.y2 ?? detection.y2) + padding));
+  const width = Math.max(1, x2 - x1);
+  const height = Math.max(1, y2 - y1);
+  const cropped = document.createElement("canvas");
+  cropped.width = width;
+  cropped.height = height;
+  const context = cropped.getContext("2d", { alpha: false });
+  if (!context) return null;
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, width, height);
+  context.drawImage(canvas, x1, y1, width, height, 0, 0, width, height);
+  return {
+    canvas: cropped,
+    bbox: [
+      x1 / canvas.width,
+      y1 / canvas.height,
+      x2 / canvas.width,
+      y2 / canvas.height
+    ] as [number, number, number, number]
+  };
+}
+
+async function captureIndexPages(maxPages = 24): Promise<PdfIndexPagePreview[]> {
+  if (!pdfDocument) return [];
+  const limit = Math.min(pdfDocument.numPages, Math.max(1, Math.floor(maxPages)));
+  const previews: PdfIndexPagePreview[] = [];
+  const pageNumbers = Array.from({ length: pdfDocument.numPages }, (_value, index) => index + 1);
+  let selectedPages = pageNumbers;
+
+  if (pageNumbers.length > limit) {
+    const visualPattern = /\b(?:fig(?:ure)?|table|algorithm|architecture|diagram|overview|visuali[sz]ation|result|ablation|comparison|pipeline)\b/gi;
+    const scoredPages = await Promise.all(pageNumbers.map(async (pageNumber) => {
+      const text = await loadPageText(pageNumber);
+      return { pageNumber, score: (text.match(visualPattern) || []).length };
+    }));
+    const selected = new Set<number>([1, pdfDocument.numPages]);
+
+    for (const candidate of scoredPages.sort((left, right) => right.score - left.score || left.pageNumber - right.pageNumber)) {
+      if (selected.size >= limit || candidate.score === 0) break;
+      selected.add(candidate.pageNumber);
+    }
+
+    for (let index = 0; selected.size < limit && index < limit; index += 1) {
+      const evenlySpacedPage = Math.round(1 + (pdfDocument.numPages - 1) * (index / Math.max(1, limit - 1)));
+      selected.add(evenlySpacedPage);
+    }
+
+    for (const pageNumber of pageNumbers) {
+      if (selected.size >= limit) break;
+      selected.add(pageNumber);
+    }
+
+    selectedPages = Array.from(selected).sort((left, right) => left - right).slice(0, limit);
+  }
+
+  let detectorUnavailable = false;
+
+  for (const pageNumber of selectedPages) {
+    if (previews.length >= 48) break;
+    const page = await pdfDocument.getPage(pageNumber);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const scale = Math.min(2, Math.max(0.75, 1400 / baseViewport.width));
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context) continue;
+    await page.render({ canvas, canvasContext: context, viewport }).promise;
+    const fullPageText = await loadPageText(pageNumber, page);
+    const pageText = fullPageText.slice(0, 1800);
+    let detections: PdfLayoutDetection[] = [];
+
+    if (!detectorUnavailable) {
+      try {
+        detections = await detectPageLayout(canvas);
+      } catch (error) {
+        detectorUnavailable = true;
+        console.warn("PDF layout detector unavailable; falling back to page previews.", error);
+      }
+    }
+
+    const primaryDetections = detectorUnavailable ? [] : deduplicateLayoutDetections(detections);
+
+    for (const detection of primaryDetections) {
+      if (previews.length >= 48) break;
+      const captionDetection = findCaptionDetection(detection, detections, canvas.height);
+      const crop = cropDetectedRegion(canvas, detection, captionDetection);
+      if (!crop || crop.canvas.width < 100 || crop.canvas.height < 70) continue;
+      const caption = captionDetection
+        ? await captionTextForBounds(page, viewport, captionDetection)
+        : "";
+      const captionIndex = caption ? fullPageText.toLocaleLowerCase().indexOf(caption.toLocaleLowerCase().slice(0, 80)) : -1;
+      const before = captionIndex >= 0 ? fullPageText.slice(Math.max(0, captionIndex - 700), captionIndex) : "";
+      const after = captionIndex >= 0 ? fullPageText.slice(captionIndex + caption.length, captionIndex + caption.length + 700) : "";
+      previews.push({
+        page: pageNumber,
+        width: crop.canvas.width,
+        height: crop.canvas.height,
+        text: pageText,
+        kind: "pdf-layout-crop",
+        label: detection.label,
+        score: detection.score,
+        caption,
+        bbox: crop.bbox,
+        before,
+        after,
+        dataUrl: crop.canvas.toDataURL("image/jpeg", 0.9)
+      });
+    }
+
+    const hasStrongVisualReference = /\b(?:fig(?:ure)?|table|algorithm)\s*[.:#-]?\s*\d+/i.test(pageText);
+    if (primaryDetections.length === 0 && (detectorUnavailable || hasStrongVisualReference)) {
+      previews.push({
+        page: pageNumber,
+        width: canvas.width,
+        height: canvas.height,
+        text: pageText,
+        kind: "pdf-page-preview",
+        dataUrl: canvas.toDataURL("image/jpeg", 0.82)
+      });
+    }
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+  }
+
+  return previews;
+}
+
 function zoomOrigin(clientX = pagesContainer.clientWidth / 2, clientY = pagesContainer.clientHeight / 2) {
   const rect = pagesContainer.getBoundingClientRect();
   return [clientX || rect.left + rect.width / 2, clientY || rect.top + rect.height / 2];
@@ -326,6 +628,7 @@ async function initialize() {
       getSelectionContext,
       extractText,
       captureCover,
+      captureIndexPages,
       getLocation: () => ({
         page: activePage,
         scrollRatio: pagesContainer.scrollHeight > pagesContainer.clientHeight
