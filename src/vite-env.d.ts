@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 
 declare global {
+  type HighlightColor = "yellow" | "green" | "blue" | "pink" | "purple";
+
   type BrowserState = {
     url: string;
     title: string;
@@ -22,11 +24,46 @@ declare global {
     input: string;
     url: string;
     title: string;
+    selector: TextQuoteSelector;
+    highlightColor?: HighlightColor;
     excerpt?: ExcerptItem;
     thread?: AIThread;
     pending?: boolean;
+    draft?: boolean;
     error?: boolean;
     createdAt: number;
+  };
+
+  type AssistantAnnotation = {
+    id: string;
+    text: string;
+    comment?: string;
+    url: string;
+    title: string;
+    selector: TextQuoteSelector;
+    createdAt: number;
+  };
+
+  type AssistantToolActivity = {
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+    status: "running" | "completed" | "error";
+    result?: string;
+  };
+
+  type AssistantActivity = {
+    reasoning?: string;
+    tools?: AssistantToolActivity[];
+  };
+
+  type AssistantAgentEvent = {
+    runId: string;
+    type: "start" | "reasoning-delta" | "tool-start" | "tool-result" | "content-delta" | "content-reset" | "done" | "error";
+    delta?: string;
+    tool?: AssistantToolActivity;
+    thread?: AIThread;
+    error?: string;
   };
 
   type Article = {
@@ -94,6 +131,7 @@ declare global {
     contextBefore?: string;
     contextAfter?: string;
     textQuoteSelector?: TextQuoteSelector;
+    highlightColor?: HighlightColor;
     article?: Article | null;
     createdAt: number;
   };
@@ -102,6 +140,8 @@ declare global {
     id: string;
     role: "user" | "assistant";
     content: string;
+    annotations?: AssistantAnnotation[];
+    activity?: AssistantActivity;
     createdAt: number;
   };
 
@@ -365,6 +405,7 @@ declare global {
         } | null>;
         playCollectFlash: () => Promise<void>;
         setPanelOpen: (open: boolean) => Promise<void>;
+        setObscured: (obscured: boolean) => Promise<void>;
         setLayout: (layout: { sidebarWidth: number; toolbarHeight: number }) => Promise<void>;
         setBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => Promise<void>;
         animateBounds: (bounds: { x: number; y: number; width: number; height: number }, duration?: number) => Promise<void>;
@@ -410,6 +451,17 @@ declare global {
       selection: {
         onAction: (listener: (payload: SelectionAction) => void) => () => void;
       };
+      assistant: {
+        send: (payload: {
+          runId: string;
+          threadId?: string;
+          url: string;
+          title: string;
+          question: string;
+          annotations: AssistantAnnotation[];
+        }) => Promise<{ runId: string }>;
+        onEvent: (listener: (event: AssistantAgentEvent) => void) => () => void;
+      };
       wordbook: {
         onSaved: (listener: (payload: WordbookEntry) => void) => () => void;
       };
@@ -438,8 +490,10 @@ declare global {
           entities?: ArticleEntity[];
         }) => Promise<ArticleDetail | null>;
         deleteArticle?: (articleId: string) => Promise<{ deleted: boolean; articleId: string }>;
+        updateExcerptColor?: (excerptId: string, highlightColor: HighlightColor) => Promise<ExcerptItem>;
         deleteExcerpt?: (excerptId: string) => Promise<{ deleted: boolean; excerptId: string; articleId: string }>;
         deleteWord?: (wordId: string) => Promise<{ deleted: boolean; wordId: string; articleId: string }>;
+        onExcerptFocus?: (listener: (excerptId: string) => void) => () => void;
         onChanged: (listener: (payload: { articleId?: string; entityId?: string; excerptId?: string; wordId?: string; deleted?: boolean }) => void) => () => void;
       };
     };

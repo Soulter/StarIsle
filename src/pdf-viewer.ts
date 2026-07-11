@@ -38,7 +38,9 @@ declare global {
   interface Window {
     __knowledgeSelection?: {
       onToolsPanelChanged?: (listener: (open: boolean) => void) => () => void;
+      requestHighlights?: () => void;
     };
+    __starisleReapplyHighlights?: () => boolean;
     __starislePdf?: {
       sourceUrl: string;
       getSelectionContext: (exact: string) => PdfSelectionContext | null;
@@ -279,12 +281,19 @@ async function initialize() {
 eventBus.on("pagesinit", () => {
   fitToWidth();
   status.textContent = "";
+  window.__knowledgeSelection?.requestHighlights?.();
 });
 
 eventBus.on("pagerendered", (event: { pageNumber: number }) => {
   void loadPageText(event.pageNumber);
+  window.__starisleReapplyHighlights?.();
   if (event.pageNumber !== 1 || document.documentElement.dataset.pdfLoaded === "true") return;
   document.documentElement.dataset.pdfLoaded = "true";
+  window.__knowledgeSelection?.requestHighlights?.();
+});
+
+eventBus.on("textlayerrendered", () => {
+  window.__starisleReapplyHighlights?.();
 });
 
 eventBus.on("pagechanging", (event: { pageNumber: number }) => {

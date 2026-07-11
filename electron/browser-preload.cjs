@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("__knowledgeSelection", {
   saveWord: (payload) => ipcRenderer.invoke("wordbook:save", payload),
   translateText: (payload) => ipcRenderer.invoke("translation:translate-selection", payload),
   updateTranslationPanel: (payload) => ipcRenderer.send("translation:panel-event", payload),
+  focusExcerpt: (excerptId) => ipcRenderer.send("excerpt:focus", excerptId),
+  requestHighlights: () => ipcRenderer.send("highlights:request"),
   onTranslationPanelClosed: (listener) => {
     const wrapped = () => listener();
     ipcRenderer.on("translation:panel-closed", wrapped);
@@ -21,3 +23,14 @@ contextBridge.exposeInMainWorld("__knowledgeSelection", {
     return () => ipcRenderer.removeListener("browser:tools-panel-changed", wrapped);
   }
 });
+
+function requestCurrentHighlights() {
+  ipcRenderer.send("highlights:request");
+}
+
+window.addEventListener("DOMContentLoaded", requestCurrentHighlights, { once: true });
+window.addEventListener("load", () => {
+  requestCurrentHighlights();
+  window.setTimeout(requestCurrentHighlights, 360);
+  window.setTimeout(requestCurrentHighlights, 1200);
+}, { once: true });

@@ -51,6 +51,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow = null;
 let browserView = null;
 let browserVisible = false;
+let browserObscured = false;
 let aiPanelOpen = false;
 let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 let toolbarHeight = TOOLBAR_HEIGHT;
@@ -63,6 +64,12 @@ let libraryRepository = null;
 let libraryWatcher = null;
 let libraryRefreshTimer = null;
 let activeBrowserDocument = { kind: "web", sourceUrl: "" };
+
+function syncBrowserVisibility() {
+  if (browserView && !browserView.webContents.isDestroyed()) {
+    browserView.setVisible(browserVisible && !browserObscured);
+  }
+}
 const pdfDocuments = new Map();
 const pdfOpenTasks = new Map();
 const articleImageDownloads = new Set();
@@ -111,7 +118,7 @@ function animateBrowserBounds(targetBounds, duration = 520) {
   }
 
   browserVisible = true;
-  browserView.setVisible(true);
+  syncBrowserVisibility();
   stopBrowserBoundsAnimation();
   const start = browserView.getBounds();
   const startedAt = performance.now();
@@ -131,6 +138,83 @@ function animateBrowserBounds(targetBounds, duration = 520) {
 
     const progress = Math.min(1, (performance.now() - startedAt) / animationDuration);
     const eased = 1 - Math.pow(1 - progress, 4);
+    const interpolate = (from, to) => Math.round(from + (to - from) * eased);
+    browserView.setBounds({
+      x: interpolate(start.x, target.x),
+      y: interpolate(start.y, target.y),
+      width: interpolate(start.width, target.width),
+      height: interpolate(start.height, target.height)
+    });
+
+    if (progress < 1) {
+      browserBoundsAnimationTimer = setTimeout(tick, 16);
+    } else {
+      browserBoundsAnimationTimer = null;
+      browserView.setBounds(target);
+    }
+  };
+
+  tick();
+}
+
+function collectionPanelEase(progress) {
+  const x1 = 0.22;
+  const y1 = 0.72;
+  const x2 = 0;
+  const y2 = 1;
+  const coordinate = (t, p1, p2) => {
+    const inverse = 1 - t;
+    return 3 * inverse * inverse * t * p1 + 3 * inverse * t * t * p2 + t * t * t;
+  };
+  let low = 0;
+  let high = 1;
+  let t = progress;
+
+  for (let index = 0; index < 12; index += 1) {
+    if (coordinate(t, x1, x2) < progress) low = t;
+    else high = t;
+    t = (low + high) / 2;
+  }
+
+  return coordinate(t, y1, y2);
+}
+
+function getDefaultBrowserBounds(panelOpen = aiPanelOpen) {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const [width, height] = mainWindow.getContentSize();
+  const panelWidth = panelOpen ? AI_PANEL_WIDTH : 0;
+  return {
+    x: sidebarWidth,
+    y: toolbarHeight,
+    width: normalizeBoundsDimension(width - sidebarWidth - panelWidth),
+    height: normalizeBoundsDimension(height - toolbarHeight)
+  };
+}
+
+function animateToolsPanelBounds(duration = 420) {
+  if (!browserView || browserView.webContents.isDestroyed() || browserBoundsOverride) {
+    updateBrowserBounds();
+    return;
+  }
+
+  const target = getDefaultBrowserBounds();
+  if (!target) return;
+  const start = browserView.getBounds();
+  if (start.x === target.x && start.y === target.y && start.width === target.width && start.height === target.height) {
+    browserView.setBounds(target);
+    return;
+  }
+
+  stopBrowserBoundsAnimation();
+  const startedAt = performance.now();
+  const tick = () => {
+    if (!browserView || browserView.webContents.isDestroyed()) {
+      browserBoundsAnimationTimer = null;
+      return;
+    }
+
+    const progress = Math.min(1, (performance.now() - startedAt) / duration);
+    const eased = collectionPanelEase(progress);
     const interpolate = (from, to) => Math.round(from + (to - from) * eased);
     browserView.setBounds({
       x: interpolate(start.x, target.x),
@@ -189,6 +273,8 @@ async function startLibraryWatcher() {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("artifacts:changed", { external: true });
       }
+
+      void syncBrowserHighlights();
     }, 180);
   });
 }
@@ -312,7 +398,7 @@ async function openPdfInBrowser(sourceUrl) {
       documentId: document.id
     };
     browserVisible = true;
-    view.setVisible(true);
+    syncBrowserVisibility();
     updateBrowserBounds();
     const viewerUrl = getPdfViewerUrl(document.id, normalizedUrl);
 
@@ -2552,14 +2638,8 @@ function updateBrowserBounds() {
     return;
   }
 
-  const panelWidth = aiPanelOpen ? AI_PANEL_WIDTH : 0;
-
-  browserView.setBounds({
-    x: sidebarWidth,
-    y: toolbarHeight,
-    width: normalizeBoundsDimension(width - sidebarWidth - panelWidth),
-    height: normalizeBoundsDimension(height - toolbarHeight)
-  });
+  const target = getDefaultBrowserBounds();
+  if (target) browserView.setBounds(target);
 }
 
 function sendBrowserState() {
@@ -2612,21 +2692,26 @@ function createBrowserView() {
   browserView.webContents.on("did-start-loading", sendBrowserState);
   browserView.webContents.on("did-stop-loading", () => {
     sendBrowserState();
+    void syncBrowserHighlights();
+    setTimeout(() => void syncBrowserHighlights(), 360);
+    setTimeout(() => void syncBrowserHighlights(), 1200);
   });
   browserView.webContents.on("did-navigate", (_event, url) => {
     if (!isPdfViewerUrl(url)) {
       activeBrowserDocument = { kind: "web", sourceUrl: url };
     }
     sendBrowserState();
+    void syncBrowserHighlights();
   });
   browserView.webContents.on("did-navigate-in-page", () => {
     sendBrowserState();
+    void syncBrowserHighlights();
   });
   browserView.webContents.on("page-title-updated", () => {
     sendBrowserState();
   });
   browserView.webContents.on("dom-ready", () => {
-    void installSelectionToolbarInBrowser();
+    void installSelectionToolbarInBrowser().then(() => syncBrowserHighlights());
     void syncBrowserPreviewCloseButton();
   });
 
@@ -2648,6 +2733,46 @@ async function installSelectionToolbarInBrowser() {
     );
   } catch {
     // Some pages block script execution during early navigations; the next DOM-ready will retry.
+  }
+}
+
+async function syncBrowserHighlights() {
+  if (!browserView || browserView.webContents.isDestroyed()) {
+    return;
+  }
+
+  const currentUrl = normalizeArticleUrl(getCurrentBrowserSourceUrl());
+
+  if (!currentUrl) {
+    return;
+  }
+
+  try {
+    const store = await readArtifactsStore();
+    const highlights = store.excerpts
+      .filter((item) => normalizeArticleUrl(item.sourceUrl) === currentUrl)
+      .map((item) => ({
+        id: item.id,
+        color: normalizeHighlightColor(item.highlightColor),
+        selector: item.textQuoteSelector || {
+          exact: item.selectedText,
+          prefix: item.contextBefore || "",
+          suffix: item.contextAfter || ""
+        }
+      }));
+
+    await browserView.webContents.executeJavaScript(
+      `window.__starisleSetHighlights?.(${JSON.stringify(highlights)})`,
+      true
+    );
+    browserView.webContents.invalidate();
+    setTimeout(() => {
+      if (browserView && !browserView.webContents.isDestroyed()) {
+        browserView.webContents.invalidate();
+      }
+    }, 120);
+  } catch {
+    // The current document may be navigating or may not support text highlights.
   }
 }
 
@@ -2783,6 +2908,9 @@ function installSelectionToolbar() {
   let wordDefinition = null;
   let wordbookButton = null;
   let translateButton = null;
+  let highlightColorButton = null;
+  let highlightMenu = null;
+  let highlightColor = "yellow";
   let selectionText = "";
   let wordbookPayload = null;
   let selectionTimer = 0;
@@ -2793,10 +2921,337 @@ function installSelectionToolbar() {
   let isSelectingWithPointer = false;
   let translationRequestToken = 0;
   let translationPanelActive = false;
+  let savedHighlights = [];
+  let highlightApplyTimer = 0;
+  let highlightObserver = null;
+  let highlightRangeMetadata = new Map();
+  let hoveredHighlightId = "";
+  let pointerFrame = 0;
+  let pendingPointer = null;
+  let highlightPaintVersion = 0;
 
   function normalizeText(text) {
     return String(text || "").replace(/\s+/g, " ").trim();
   }
+
+  function highlightName(color) {
+    const normalized = ["yellow", "green", "blue", "pink", "purple"].includes(color) ? color : "yellow";
+    return `starisle-${normalized}`;
+  }
+
+  function textBlock(node) {
+    if (!node) {
+      return null;
+    }
+
+    return node.parentElement?.closest?.("p,li,blockquote,pre,h1,h2,h3,h4,h5,h6,td,th,figcaption,article,section,div") || node.parentElement;
+  }
+
+  function canIndexTextNode(node) {
+    const parent = node.parentElement;
+
+    if (!parent || !node.nodeValue || !node.nodeValue.trim()) {
+      return false;
+    }
+
+    return !parent.closest([
+      "script",
+      "style",
+      "noscript",
+      "textarea",
+      "input",
+      "select",
+      "option",
+      "button",
+      "[contenteditable='true']",
+      `#${rootId}`,
+      "#__starisle_preview_close"
+    ].join(","));
+  }
+
+  function buildTextIndex(container, pdfPage = false) {
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => canIndexTextNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
+    });
+    const positions = [];
+    let normalized = "";
+    let previousNode = null;
+    let node = walker.nextNode();
+
+    while (node) {
+      const raw = node.nodeValue || "";
+      const needsBoundary = normalized
+        && !normalized.endsWith(" ")
+        && !/^\s/.test(raw)
+        && (pdfPage || textBlock(previousNode) !== textBlock(node));
+
+      if (needsBoundary) {
+        normalized += " ";
+        positions.push({ node, offset: 0 });
+      }
+
+      for (let offset = 0; offset < raw.length; offset += 1) {
+        const character = raw[offset];
+
+        if (/\s/.test(character)) {
+          if (normalized && !normalized.endsWith(" ")) {
+            normalized += " ";
+            positions.push({ node, offset });
+          }
+        } else {
+          normalized += character;
+          positions.push({ node, offset });
+        }
+      }
+
+      previousNode = node;
+      node = walker.nextNode();
+    }
+
+    return { text: normalized.trimEnd(), positions };
+  }
+
+  function commonSuffixLength(left, right, limit = 180) {
+    let matched = 0;
+
+    while (
+      matched < limit
+      && matched < left.length
+      && matched < right.length
+      && left[left.length - matched - 1].toLocaleLowerCase() === right[right.length - matched - 1].toLocaleLowerCase()
+    ) {
+      matched += 1;
+    }
+
+    return matched;
+  }
+
+  function commonPrefixLength(left, right, limit = 180) {
+    let matched = 0;
+
+    while (
+      matched < limit
+      && matched < left.length
+      && matched < right.length
+      && left[matched].toLocaleLowerCase() === right[matched].toLocaleLowerCase()
+    ) {
+      matched += 1;
+    }
+
+    return matched;
+  }
+
+  function findQuoteRange(item) {
+    const selector = item?.selector || {};
+    const exact = normalizeText(selector.exact);
+
+    if (!exact) {
+      return null;
+    }
+
+    const pageNumber = Number(selector.page);
+    const pdfPage = Number.isInteger(pageNumber) && pageNumber > 0;
+    const container = pdfPage
+      ? document.querySelector(`.pdfViewer .page[data-page-number="${pageNumber}"] .textLayer`)
+        || document.querySelector(`.pdfViewer .page[data-page-number="${pageNumber}"]`)
+      : document.body;
+
+    if (!container) {
+      return null;
+    }
+
+    const index = buildTextIndex(container, pdfPage);
+    const haystack = index.text.toLocaleLowerCase();
+    const needle = exact.toLocaleLowerCase();
+    const prefix = normalizeText(selector.prefix);
+    const suffix = normalizeText(selector.suffix);
+    let bestStart = -1;
+    let bestScore = -1;
+    let searchFrom = 0;
+
+    while (searchFrom <= haystack.length - needle.length) {
+      const start = haystack.indexOf(needle, searchFrom);
+
+      if (start < 0) {
+        break;
+      }
+
+      const before = index.text.slice(Math.max(0, start - prefix.length - 20), start);
+      const after = index.text.slice(start + exact.length, start + exact.length + suffix.length + 20);
+      const score = commonSuffixLength(before, prefix) + commonPrefixLength(after, suffix);
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = start;
+      }
+
+      searchFrom = start + Math.max(1, needle.length);
+    }
+
+    if (bestStart < 0) {
+      return null;
+    }
+
+    const first = index.positions[bestStart];
+    const last = index.positions[bestStart + exact.length - 1];
+
+    if (!first || !last) {
+      return null;
+    }
+
+    const range = document.createRange();
+    range.setStart(first.node, Math.min(first.offset, first.node.nodeValue?.length || 0));
+    range.setEnd(last.node, Math.min(last.offset + 1, last.node.nodeValue?.length || 0));
+    return range;
+  }
+
+  function applySavedHighlights() {
+    window.clearTimeout(highlightApplyTimer);
+
+    if (!globalThis.CSS?.highlights || typeof globalThis.Highlight !== "function") {
+      return false;
+    }
+
+    const groups = new Map();
+    highlightRangeMetadata = new Map();
+    clearHighlightHover();
+
+    for (const color of ["yellow", "green", "blue", "pink", "purple"]) {
+      CSS.highlights.delete(highlightName(color));
+      groups.set(color, new Highlight());
+    }
+
+    for (const item of savedHighlights) {
+      const range = findQuoteRange(item);
+
+      if (range) {
+        const color = ["yellow", "green", "blue", "pink", "purple"].includes(item.color) ? item.color : "yellow";
+        groups.get(color).add(range);
+        highlightRangeMetadata.set(range, { id: item.id, color });
+      }
+    }
+
+    const paintVersion = ++highlightPaintVersion;
+    const commitGroups = () => {
+      if (paintVersion !== highlightPaintVersion) {
+        return;
+      }
+
+      for (const [color, group] of groups) {
+        const name = highlightName(color);
+        CSS.highlights.delete(name);
+        if (group.size > 0) CSS.highlights.set(name, group);
+      }
+    };
+
+    commitGroups();
+    window.requestAnimationFrame(() => {
+      commitGroups();
+      window.requestAnimationFrame(commitGroups);
+    });
+
+    return true;
+  }
+
+  function clearHighlightHover() {
+    if (!globalThis.CSS?.highlights) {
+      return;
+    }
+
+    for (const color of ["yellow", "green", "blue", "pink", "purple"]) {
+      CSS.highlights.delete(`starisle-hover-${color}`);
+    }
+    hoveredHighlightId = "";
+  }
+
+  function highlightAtPoint(x, y) {
+    if (typeof globalThis.CSS?.highlights?.highlightsFromPoint !== "function") {
+      return null;
+    }
+
+    const hits = CSS.highlights.highlightsFromPoint(x, y);
+
+    for (const hit of hits) {
+      for (const range of hit.ranges || []) {
+        const metadata = highlightRangeMetadata.get(range);
+
+        if (metadata) {
+          return { ...metadata, range };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function updateHighlightHover(x, y) {
+    const hit = highlightAtPoint(x, y);
+
+    if (!hit) {
+      clearHighlightHover();
+      return;
+    }
+
+    if (hoveredHighlightId === hit.id) {
+      return;
+    }
+
+    clearHighlightHover();
+    hoveredHighlightId = hit.id;
+    CSS.highlights.set(`starisle-hover-${hit.color}`, new Highlight(hit.range));
+  }
+
+  function scheduleHighlightApply(delay = 120) {
+    window.clearTimeout(highlightApplyTimer);
+    highlightApplyTimer = window.setTimeout(applySavedHighlights, delay);
+  }
+
+  window.__starisleSetHighlights = (items) => {
+    savedHighlights = Array.isArray(items) ? items : [];
+
+    if (!highlightObserver) {
+      highlightObserver = new MutationObserver(() => {
+        if (savedHighlights.length) {
+          scheduleHighlightApply(180);
+        }
+      });
+      highlightObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
+
+    scheduleHighlightApply(0);
+    return true;
+  };
+  window.__starisleReapplyHighlights = () => {
+    scheduleHighlightApply(0);
+    return true;
+  };
+
+  document.addEventListener("pointermove", (event) => {
+    pendingPointer = { x: event.clientX, y: event.clientY };
+
+    if (pointerFrame) {
+      return;
+    }
+
+    pointerFrame = window.requestAnimationFrame(() => {
+      pointerFrame = 0;
+      if (pendingPointer) updateHighlightHover(pendingPointer.x, pendingPointer.y);
+    });
+  }, true);
+  document.addEventListener("pointerleave", clearHighlightHover, true);
+  document.addEventListener("scroll", clearHighlightHover, true);
+  document.addEventListener("click", (event) => {
+    const hit = highlightAtPoint(event.clientX, event.clientY);
+    const selection = window.getSelection();
+
+    if (!hit || (selection && !selection.isCollapsed)) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    window.__knowledgeSelection?.focusExcerpt?.(hit.id);
+  }, true);
 
   function clamp(value, min, max) {
     return Math.min(Math.max(value, min), max);
@@ -2825,6 +3280,17 @@ function installSelectionToolbar() {
         transform: translate3d(0, 0, 0);
         transition: opacity 220ms ease;
       }
+
+      ::highlight(starisle-yellow) { background: rgba(255, 218, 76, 0.46); }
+      ::highlight(starisle-green) { background: rgba(92, 205, 137, 0.34); }
+      ::highlight(starisle-blue) { background: rgba(74, 151, 255, 0.31); }
+      ::highlight(starisle-pink) { background: rgba(255, 113, 164, 0.31); }
+      ::highlight(starisle-purple) { background: rgba(164, 118, 246, 0.3); }
+      ::highlight(starisle-hover-yellow) { background: rgba(255, 205, 28, 0.68); }
+      ::highlight(starisle-hover-green) { background: rgba(69, 190, 117, 0.56); }
+      ::highlight(starisle-hover-blue) { background: rgba(57, 137, 245, 0.5); }
+      ::highlight(starisle-hover-pink) { background: rgba(242, 91, 145, 0.5); }
+      ::highlight(starisle-hover-purple) { background: rgba(145, 94, 232, 0.48); }
 
       #${rootId}[data-visible="true"] {
         display: block;
@@ -2912,6 +3378,7 @@ function installSelectionToolbar() {
       #${rootId}[data-mode="selection"] .kb-word-panel,
       #${rootId}[data-mode="selection"] .kb-wordbook,
       #${rootId}[data-mode="word"] .kb-selection-input,
+      #${rootId}[data-mode="word"] .kb-highlight-picker,
       #${rootId}[data-mode="word"] .kb-selection-excerpt,
       #${rootId}[data-mode="word"] .kb-selection-ask,
       #${rootId}[data-mode="word"] .kb-selection-translate {
@@ -2962,6 +3429,73 @@ function installSelectionToolbar() {
         gap: 6px;
       }
 
+      #${rootId} .kb-highlight-picker {
+        position: relative;
+        display: inline-flex;
+        flex: 0 0 auto;
+      }
+
+      #${rootId} .kb-highlight-color {
+        width: 38px;
+        padding: 0;
+        border: 1px solid rgba(23, 27, 32, 0.07);
+        background: #f6f6f4;
+      }
+
+      #${rootId} .kb-highlight-color::before,
+      #${rootId} .kb-highlight-menu button::before {
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: var(--kb-highlight-swatch, #ffd94c);
+        box-shadow: inset 0 0 0 1px rgba(28, 32, 36, 0.06);
+        content: "";
+      }
+
+      #${rootId} [data-color="yellow"] { --kb-highlight-swatch: #ffd94c; }
+      #${rootId} [data-color="green"] { --kb-highlight-swatch: #69cf91; }
+      #${rootId} [data-color="blue"] { --kb-highlight-swatch: #67a8ff; }
+      #${rootId} [data-color="pink"] { --kb-highlight-swatch: #f58db1; }
+      #${rootId} [data-color="purple"] { --kb-highlight-swatch: #b58cf2; }
+
+      #${rootId} .kb-highlight-menu {
+        position: absolute;
+        right: 0;
+        bottom: calc(100% + 8px);
+        display: flex;
+        gap: 4px;
+        padding: 6px;
+        border: 1px solid rgba(23, 27, 32, 0.07);
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.98);
+        box-shadow: 0 10px 30px rgba(20, 26, 34, 0.13);
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(5px) scale(0.94);
+        transform-origin: bottom right;
+        transition:
+          opacity 150ms ease,
+          transform 260ms cubic-bezier(0.16, 1, 0.3, 1);
+      }
+
+      #${rootId} .kb-highlight-menu[data-open="true"] {
+        opacity: 1;
+        pointer-events: auto;
+        transform: translateY(0) scale(1);
+      }
+
+      #${rootId} .kb-highlight-menu button {
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        border-radius: 12px;
+        background: transparent;
+      }
+
+      #${rootId} .kb-highlight-menu button[aria-selected="true"] {
+        background: #efefec;
+      }
+
       #${rootId} button {
         all: unset;
         box-sizing: border-box;
@@ -2990,8 +3524,8 @@ function installSelectionToolbar() {
       }
 
       #${rootId} .kb-selection-ask {
-        background: #161719;
-        color: #ffffff;
+        background: #f0f0ee;
+        color: #1f2023;
       }
 
       #${rootId} .kb-wordbook {
@@ -3113,8 +3647,18 @@ function installSelectionToolbar() {
           </div>
           <div class="kb-word-definition">查词中...</div>
         </div>
-        <input class="kb-selection-input" type="text" placeholder="写摘录笔记，或输入问题" />
+        <input class="kb-selection-input" type="text" placeholder="为这段添加备注（可选）" />
         <div class="kb-selection-actions">
+          <span class="kb-highlight-picker">
+            <button class="kb-highlight-color" type="button" data-color="yellow" aria-label="高亮颜色" title="高亮颜色"></button>
+            <span class="kb-highlight-menu" data-open="false" role="listbox" aria-label="选择高亮颜色">
+              <button type="button" data-color="yellow" role="option" aria-label="黄色" aria-selected="true"></button>
+              <button type="button" data-color="green" role="option" aria-label="绿色" aria-selected="false"></button>
+              <button type="button" data-color="blue" role="option" aria-label="蓝色" aria-selected="false"></button>
+              <button type="button" data-color="pink" role="option" aria-label="粉色" aria-selected="false"></button>
+              <button type="button" data-color="purple" role="option" aria-label="紫色" aria-selected="false"></button>
+            </span>
+          </span>
           <button class="kb-selection-excerpt" type="button">✍️ 摘录</button>
           <button class="kb-selection-ask" type="button">✨ 询问</button>
           <button class="kb-selection-translate" type="button" data-state="idle">翻译</button>
@@ -3134,6 +3678,8 @@ function installSelectionToolbar() {
     wordDefinition = root.querySelector(".kb-word-definition");
     wordbookButton = root.querySelector(".kb-wordbook");
     translateButton = root.querySelector(".kb-selection-translate");
+    highlightColorButton = root.querySelector(".kb-highlight-color");
+    highlightMenu = root.querySelector(".kb-highlight-menu");
 
     root.addEventListener("mousedown", (event) => {
       event.stopPropagation();
@@ -3147,6 +3693,19 @@ function installSelectionToolbar() {
     root.querySelector(".kb-selection-ask").addEventListener("click", () => submitAction("ask"));
     translateButton.addEventListener("click", () => translateCurrentSelection(selectionText, true));
     wordbookButton.addEventListener("click", saveCurrentWord);
+    highlightColorButton.addEventListener("click", () => {
+      highlightMenu.dataset.open = highlightMenu.dataset.open === "true" ? "false" : "true";
+    });
+    highlightMenu.querySelectorAll("button[data-color]").forEach((button) => {
+      button.addEventListener("click", () => {
+        highlightColor = button.dataset.color || "yellow";
+        highlightColorButton.dataset.color = highlightColor;
+        highlightMenu.querySelectorAll("button[data-color]").forEach((candidate) => {
+          candidate.setAttribute("aria-selected", String(candidate === button));
+        });
+        highlightMenu.dataset.open = "false";
+      });
+    });
 
     input.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
@@ -3523,6 +4082,7 @@ function installSelectionToolbar() {
     root.dataset.state = "idle";
     root.dataset.resting = "false";
     wordbookPayload = null;
+    if (highlightMenu) highlightMenu.dataset.open = "false";
   }
 
   function wakePopover() {
@@ -3618,6 +4178,7 @@ function installSelectionToolbar() {
       url: pdfContext?.url || window.location.href,
       title: pdfContext?.title || document.title,
       selector: buildSelectionPayload(window.getSelection(), selectionText),
+      highlightColor,
       createdAt: Date.now()
     };
 
@@ -3747,6 +4308,7 @@ function installSelectionToolbar() {
     hidePopover();
   });
 
+  ensureStyle();
   return true;
 }
 
@@ -4298,6 +4860,184 @@ async function callOpenAIChatCompletion({ messages, tools = [] }) {
     usage: data?.usage || null
   };
 }
+
+function collectStreamingText(value) {
+  if (typeof value === "string") {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => typeof item === "string" ? item : item?.text || item?.content || "").join("");
+  }
+
+  return "";
+}
+
+async function streamOpenAIChatCompletion({ messages, tools = [], onDelta = () => undefined }) {
+  const apiKey = await getOpenAIKey();
+
+  if (!apiKey) {
+    throw new Error("OPENAI_KEY_MISSING");
+  }
+
+  const apiBase = await getOpenAIBase();
+  const model = await getOpenAIModel();
+  const response = await fetch(`${apiBase}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      stream: true,
+      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {})
+    })
+  });
+
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`OPENAI_REQUEST_FAILED:${response.status}:${detail.slice(0, 500)}`);
+  }
+
+  if (!response.body) {
+    throw new Error("OPENAI_STREAM_UNAVAILABLE");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const toolCallParts = new Map();
+  let buffer = "";
+  let content = "";
+  let reasoningContent = "";
+  let finishReason = "";
+  let usage = null;
+
+  function consumeLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+
+    let chunk;
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      return;
+    }
+
+    usage = chunk?.usage || usage;
+    const choice = chunk?.choices?.[0];
+    const delta = choice?.delta || {};
+    finishReason = choice?.finish_reason || finishReason;
+    const contentDelta = collectStreamingText(delta.content);
+    const reasoningDelta = collectStreamingText(delta.reasoning_content ?? delta.reasoning);
+
+    if (contentDelta) {
+      content += contentDelta;
+      onDelta({ type: "content", delta: contentDelta });
+    }
+
+    if (reasoningDelta) {
+      reasoningContent += reasoningDelta;
+      onDelta({ type: "reasoning", delta: reasoningDelta });
+    }
+
+    for (const part of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+      const index = Number.isInteger(part.index) ? part.index : toolCallParts.size;
+      const current = toolCallParts.get(index) || {
+        id: "",
+        type: "function",
+        function: { name: "", arguments: "" }
+      };
+      if (part.id) current.id = part.id;
+      if (part.type) current.type = part.type;
+      if (part.function?.name) current.function.name += part.function.name;
+      if (part.function?.arguments) current.function.arguments += part.function.arguments;
+      toolCallParts.set(index, current);
+    }
+  }
+
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || "";
+    lines.forEach(consumeLine);
+    if (done) break;
+  }
+
+  if (buffer.trim()) consumeLine(buffer);
+  const toolCalls = Array.from(toolCallParts.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, toolCall], index) => ({
+      ...toolCall,
+      id: toolCall.id || `call_${Date.now()}_${index}`
+    }));
+
+  return {
+    model,
+    message: {
+      role: "assistant",
+      content,
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
+    },
+    reasoningContent,
+    finishReason,
+    usage
+  };
+}
+
+const READING_ASSISTANT_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "report_progress",
+      description: "Share one concise, user-visible sentence about the current reasoning approach or next reading step. Never provide hidden chain-of-thought.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          summary: { type: "string" }
+        },
+        required: ["summary"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_source",
+      description: "Read a bounded line range from the current article's raw source.txt. Use this to understand the article beyond the selected annotation.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          start_line: { type: "integer", minimum: 1 },
+          end_line: { type: "integer", minimum: 1 }
+        }
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_source",
+      description: "Search the current article's raw source.txt for a literal term or phrase and return bounded path:line matches.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: { type: "string" },
+          case_sensitive: { type: "boolean" },
+          max_results: { type: "integer", minimum: 1, maximum: 40 }
+        },
+        required: ["query"]
+      }
+    }
+  }
+];
 
 const ARTICLE_INDEX_AGENT_TOOLS = [
   {
@@ -5540,6 +6280,7 @@ async function deleteArticleAndArtifacts(articleId) {
   await writeArtifactsStore(store);
   await getLibraryRepository().removeArticle(articleId);
   await removeArticleCachedFiles(articleId);
+  void syncBrowserHighlights();
 
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("artifacts:changed", { articleId, deleted: true });
@@ -5558,6 +6299,7 @@ async function deleteExcerptArtifact(excerptId) {
 
   store.excerpts = store.excerpts.filter((item) => item.id !== excerptId);
   await writeArtifactsStore(store);
+  void syncBrowserHighlights();
 
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("artifacts:changed", {
@@ -5568,6 +6310,28 @@ async function deleteExcerptArtifact(excerptId) {
   }
 
   return { deleted: true, excerptId, articleId: excerpt.articleId };
+}
+
+async function updateExcerptHighlightColor(excerptId, highlightColor) {
+  const store = await readArtifactsStore();
+  const excerpt = store.excerpts.find((item) => item.id === excerptId);
+
+  if (!excerpt) {
+    throw new Error("EXCERPT_MISSING");
+  }
+
+  excerpt.highlightColor = normalizeHighlightColor(highlightColor);
+  await writeArtifactsStore(store);
+  void syncBrowserHighlights();
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", {
+      articleId: excerpt.articleId,
+      excerptId
+    });
+  }
+
+  return withArticle(store, excerpt);
 }
 
 async function deleteWordArtifact(wordId) {
@@ -5652,6 +6416,7 @@ function createMainWindow() {
     mainWindow = null;
     browserView = null;
     browserVisible = false;
+    browserObscured = false;
     browserBoundsOverride = null;
   });
 
@@ -5700,7 +6465,7 @@ ipcMain.handle("browser:open", async (_event, url) => {
   }
 
   browserVisible = true;
-  view.setVisible(true);
+  syncBrowserVisibility();
   updateBrowserBounds();
 
   if (activeBrowserDocument.kind === "pdf" && normalizeArticleUrl(activeBrowserDocument.sourceUrl) === normalizeArticleUrl(url)) {
@@ -5725,10 +6490,12 @@ ipcMain.handle("browser:open", async (_event, url) => {
 ipcMain.handle("browser:hide", () => {
   stopBrowserBoundsAnimation();
   browserVisible = false;
+  syncBrowserVisibility();
+});
 
-  if (browserView) {
-    browserView.setVisible(false);
-  }
+ipcMain.handle("browser:set-obscured", (_event, obscured) => {
+  browserObscured = Boolean(obscured);
+  syncBrowserVisibility();
 });
 
 ipcMain.handle("browser:capture-snapshot", async (_event, target = {}) => {
@@ -5888,7 +6655,7 @@ ipcMain.handle("browser:set-panel-open", (_event, open) => {
     }
   }
 
-  updateBrowserBounds();
+  animateToolsPanelBounds(420);
 });
 
 ipcMain.handle("browser:set-layout", (_event, layout) => {
@@ -5970,7 +6737,7 @@ ipcMain.on("browser:set-bounds-frame", (event, bounds) => {
   stopBrowserBoundsAnimation();
   browserVisible = true;
   browserBoundsOverride = nextBounds;
-  browserView.setVisible(true);
+  syncBrowserVisibility();
   browserView.setBounds(nextBounds);
 
   if (previewWasEnabled !== Boolean(browserBoundsOverride)) {
@@ -6260,6 +7027,11 @@ function truncatePayloadText(value, maxLength) {
   return String(value || "").replace(/\s+/g, " ").trim().slice(0, maxLength);
 }
 
+function normalizeHighlightColor(value) {
+  const color = String(value || "").toLowerCase();
+  return ["yellow", "green", "blue", "pink", "purple"].includes(color) ? color : "yellow";
+}
+
 function sanitizeSelectionAction(payload) {
   const action = payload?.action === "ask" || payload?.action === "excerpt" ? payload.action : "";
   const text = truncatePayloadText(payload?.text, 8000);
@@ -6282,6 +7054,7 @@ function sanitizeSelectionAction(payload) {
       suffix: truncatePayloadText(payload?.selector?.suffix, 500),
       ...(Number.isInteger(Number(payload?.selector?.page)) ? { page: Number(payload.selector.page) } : {})
     },
+    highlightColor: normalizeHighlightColor(payload?.highlightColor),
     createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
   };
 }
@@ -6316,47 +7089,298 @@ function sanitizeWordbookPayload(payload) {
   };
 }
 
-async function answerSelectionQuestion({ article, selectedText, question }) {
-  const apiKey = await getOpenAIKey();
+function emitAssistantEvent(runId, type, payload = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send("assistant:event", { runId, type, ...payload });
+}
 
-  if (!apiKey) {
-    return `（Mock）${question || "解释这段内容"}：这段内容的重点是 ${selectedText.slice(0, 120)}${selectedText.length > 120 ? "..." : ""}`;
+function sanitizeAssistantRequest(payload = {}) {
+  const runId = truncatePayloadText(payload.runId, 160).replace(/[^a-zA-Z0-9_-]/g, "");
+  const question = truncatePayloadText(payload.question, 8000);
+  const annotations = (Array.isArray(payload.annotations) ? payload.annotations : [])
+    .map((item) => ({
+      id: truncatePayloadText(item?.id, 160) || createId("annotation"),
+      text: truncatePayloadText(item?.text, 8000),
+      comment: truncatePayloadText(item?.comment, 2000),
+      url: truncatePayloadText(item?.url, 2000),
+      title: truncatePayloadText(item?.title, 240),
+      selector: {
+        exact: truncatePayloadText(item?.selector?.exact || item?.text, 8000),
+        prefix: truncatePayloadText(item?.selector?.prefix, 500),
+        suffix: truncatePayloadText(item?.selector?.suffix, 500),
+        ...(Number.isInteger(Number(item?.selector?.page)) ? { page: Number(item.selector.page) } : {})
+      },
+      createdAt: Number.isFinite(Number(item?.createdAt)) ? Number(item.createdAt) : Date.now()
+    }))
+    .filter((item) => item.text)
+    .slice(0, 12);
+
+  if (!runId || (!question && annotations.length === 0)) {
+    return null;
   }
 
-  const apiBase = await getOpenAIBase();
-  const model = await getOpenAIModel();
-  const response = await fetch(`${apiBase}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        {
-          role: "system",
-          content: "你是一个阅读助手。回答要清晰、简洁。如果用户问的是解释，请先解释这段话的意思，再说明它在上下文中可能承担的作用。"
-        },
-        {
-          role: "user",
-          content: [
-            `文章标题：${article?.title || ""}`,
-            `文章 URL：${article?.url || ""}`,
-            `用户选中的内容：${selectedText}`,
-            `用户的问题：${question}`
-          ].join("\n\n")
-        }
-      ]
-    })
+  return {
+    runId,
+    threadId: truncatePayloadText(payload.threadId, 160),
+    url: truncatePayloadText(payload.url, 2000),
+    title: truncatePayloadText(payload.title, 240),
+    question: question || "请结合这些标注解释相关内容。",
+    annotations
+  };
+}
+
+async function ensureReadingAssistantSource(request) {
+  const article = await createOrUpdateArticleForArtifact(request.url, {
+    title: request.title,
+    siteName: getSiteName(request.url),
+    documentType: activeBrowserDocument.kind === "pdf" ? "pdf" : "web"
   });
 
-  if (!response.ok) {
-    return "AI 请求失败，但这次询问已经保存。";
+  if (!article) {
+    throw new Error("ARTICLE_MISSING");
   }
 
-  const data = await response.json();
-  return collectChatCompletionText(data) || "AI 没有返回内容，但这次询问已经保存。";
+  let store = await readArtifactsStore();
+  let sourceText = findArticleSourceText(store, article.id);
+
+  if (!sourceText?.readableText || sourceText.textLength < 80) {
+    const extracted = await extractArticleReadableText(article);
+    store = await readArtifactsStore();
+    const currentArticle = findArticle(store, article.id) || article;
+    sourceText = saveArticleSourceTextRecord(store, currentArticle, extracted);
+    await writeArtifactsStore(store);
+  }
+
+  if (!sourceText?.readableText) {
+    throw new Error("ARTICLE_SOURCE_UNAVAILABLE");
+  }
+
+  return { article, sourceText };
+}
+
+function createReadingAssistantPrompt(targetLanguage) {
+  return [
+    "You are StarIsle's reading assistant, an agent grounded in the currently open article.",
+    "The raw source.txt is the factual authority. Use read_source and search_source to inspect it before answering; do not rely only on annotations or article metadata.",
+    "Annotations are user-provided references. A comment attached to an annotation is the user's note about that quotation, not a claim from the source.",
+    "Use report_progress for short user-visible updates about what you are checking. Never expose private chain-of-thought or token-by-token hidden reasoning.",
+    "On tool-call turns, emit tool calls without conversational filler. After gathering enough evidence, answer directly in polished Markdown without an H1.",
+    "Be faithful to the source. Distinguish explicit claims, your synthesis, and uncertainty. Never invent facts, quotations, experiments, numbers, or citations.",
+    `Answer in ${targetLanguage}, while preserving established technical terms, model names, paper titles, APIs, acronyms, and code in their clearer original language.`
+  ].join("\n");
+}
+
+async function executeReadingAssistantTool({ toolCall, articleId, runId }) {
+  const name = toolCall?.function?.name || "";
+  const input = parseToolArguments(toolCall);
+  const sourcePath = `articles/${articleId}/source.txt`;
+
+  if (name === "report_progress") {
+    const summary = truncatePayloadText(input.summary, 600);
+    if (summary) emitAssistantEvent(runId, "reasoning-delta", { delta: `${summary}\n` });
+    return summary || "Progress noted.";
+  }
+
+  if (name === "read_source") {
+    const result = await readLibraryFileForAgent({
+      path: sourcePath,
+      start_line: Number(input.start_line) || 1,
+      end_line: Number(input.end_line) || undefined
+    });
+    return result.output;
+  }
+
+  if (name === "search_source") {
+    const query = truncatePayloadText(input.query, 300);
+    if (!query) throw new Error("SEARCH_QUERY_EMPTY");
+    const result = await grepLibraryWithRipgrep({
+      pattern: query,
+      path: sourcePath,
+      fixed_strings: true,
+      case_sensitive: Boolean(input.case_sensitive),
+      max_results: Math.min(40, Math.max(1, Number(input.max_results) || 20))
+    });
+    return result.output;
+  }
+
+  throw new Error(`ASSISTANT_TOOL_UNKNOWN:${name}`);
+}
+
+async function persistReadingAssistantThread({ request, article, answer, reasoning, tools }) {
+  const store = await readArtifactsStore();
+  const existing = request.threadId
+    ? store.aiThreads.find((item) => item.id === request.threadId && item.articleId === article.id)
+    : null;
+  const now = Date.now();
+  const userMessage = {
+    id: createId("msg"),
+    role: "user",
+    content: request.question,
+    annotations: request.annotations,
+    createdAt: now
+  };
+  const assistantMessage = {
+    id: createId("msg"),
+    role: "assistant",
+    content: answer,
+    activity: {
+      reasoning,
+      tools
+    },
+    createdAt: Date.now()
+  };
+
+  if (existing) {
+    existing.messages.push(userMessage, assistantMessage);
+    existing.updatedAt = Date.now();
+    existing.selectedText = request.annotations.map((item) => item.text).join("\n\n") || existing.selectedText || "";
+    existing.sourceTitle = request.title || existing.sourceTitle || article.title;
+    await writeArtifactsStore(store);
+    return withArticle(store, existing);
+  }
+
+  const thread = {
+    id: createId("thread"),
+    articleId: article.id,
+    selectedText: request.annotations.map((item) => item.text).join("\n\n"),
+    sourceUrl: request.url,
+    sourceTitle: request.title || article.title,
+    title: request.question,
+    messages: [userMessage, assistantMessage],
+    saved: false,
+    createdAt: now,
+    updatedAt: Date.now()
+  };
+  store.aiThreads.unshift(thread);
+  await writeArtifactsStore(store);
+  return withArticle(store, thread);
+}
+
+async function runReadingAssistantAgent(request) {
+  const { article } = await ensureReadingAssistantSource(request);
+  const translationSettings = await getTranslationSettings();
+  const store = await readArtifactsStore();
+  const existingThread = request.threadId
+    ? store.aiThreads.find((item) => item.id === request.threadId && item.articleId === article.id)
+    : null;
+  const annotationText = request.annotations.length > 0
+    ? request.annotations.map((item, index) => [
+        `Annotation ${index + 1}: ${item.text}`,
+        item.comment ? `User comment: ${item.comment}` : ""
+      ].filter(Boolean).join("\n")).join("\n\n")
+    : "No annotations attached.";
+  const messages = [
+    { role: "system", content: createReadingAssistantPrompt(translationSettings.targetLanguage) },
+    ...(existingThread?.messages || []).slice(-12).map((message) => ({
+      role: message.role,
+      content: message.content
+    })),
+    {
+      role: "user",
+      content: [
+        `Article title: ${article.title || request.title}`,
+        `Article URL: ${article.url || request.url}`,
+        annotationText,
+        `Question: ${request.question}`
+      ].join("\n\n")
+    }
+  ];
+  const completedTools = [];
+  let reasoning = "";
+  let answer = "";
+  let sourceInspected = false;
+  emitAssistantEvent(request.runId, "start");
+
+  for (let round = 0; round < 16; round += 1) {
+    const completion = await streamOpenAIChatCompletion({
+      messages,
+      tools: READING_ASSISTANT_TOOLS,
+      onDelta: (event) => {
+        if (event.type === "reasoning") {
+          reasoning += event.delta;
+          emitAssistantEvent(request.runId, "reasoning-delta", { delta: event.delta });
+        } else if (event.type === "content") {
+          emitAssistantEvent(request.runId, "content-delta", { delta: event.delta });
+        }
+      }
+    });
+    const assistantMessage = completion.message;
+    const toolCalls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : [];
+    messages.push(assistantMessage);
+
+    if (toolCalls.length === 0 && !sourceInspected) {
+      if (assistantMessage.content) {
+        emitAssistantEvent(request.runId, "content-reset");
+      }
+      messages.push({
+        role: "user",
+        content: "Inspect the raw article with read_source or search_source before answering."
+      });
+      continue;
+    }
+
+    if (toolCalls.length === 0) {
+      answer = String(assistantMessage.content || "").trim();
+      break;
+    }
+
+    if (assistantMessage.content) {
+      emitAssistantEvent(request.runId, "content-reset");
+    }
+
+    for (const toolCall of toolCalls) {
+      const argumentsValue = parseAtifToolArguments(toolCall);
+      if (["read_source", "search_source"].includes(toolCall?.function?.name || "")) {
+        sourceInspected = true;
+      }
+      if (toolCall?.function?.name === "report_progress") {
+        const progressSummary = truncatePayloadText(argumentsValue.summary, 600);
+        if (progressSummary) reasoning += `${progressSummary}\n`;
+      }
+      const activity = {
+        id: toolCall.id,
+        name: toolCall?.function?.name || "unknown",
+        arguments: argumentsValue,
+        status: "running"
+      };
+      emitAssistantEvent(request.runId, "tool-start", { tool: activity });
+      let output;
+      let status = "completed";
+
+      try {
+        output = await executeReadingAssistantTool({ toolCall, articleId: article.id, runId: request.runId });
+      } catch (error) {
+        status = "error";
+        output = error instanceof Error ? error.message : "ASSISTANT_TOOL_FAILED";
+      }
+
+      const result = truncateToolOutput(output, 16000);
+      const finishedActivity = { ...activity, status, result };
+      completedTools.push({ ...finishedActivity, result: truncateToolOutput(result, 4000) });
+      emitAssistantEvent(request.runId, "tool-result", { tool: finishedActivity });
+      messages.push({
+        role: "tool",
+        tool_call_id: toolCall.id,
+        content: result
+      });
+    }
+  }
+
+  if (!answer) {
+    throw new Error("ASSISTANT_EMPTY_RESPONSE");
+  }
+
+  const thread = await persistReadingAssistantThread({
+    request,
+    article,
+    answer,
+    reasoning: reasoning.trim(),
+    tools: completedTools
+  });
+  emitAssistantEvent(request.runId, "done", { thread });
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { articleId: article.id });
+  }
 }
 
 async function saveWordArtifact(payload) {
@@ -6433,64 +7457,15 @@ async function saveExcerptArtifact(action) {
     contextBefore: action.selector.prefix,
     contextAfter: action.selector.suffix,
     textQuoteSelector: action.selector,
+    highlightColor: normalizeHighlightColor(action.highlightColor),
     createdAt: action.createdAt
   };
 
   store.excerpts.unshift(excerpt);
   await writeArtifactsStore(store);
+  void syncBrowserHighlights();
 
   return withArticle(store, excerpt);
-}
-
-async function saveAIThreadArtifact(action) {
-  const article = await createOrUpdateArticleForArtifact(action.url, {
-    title: action.title,
-    siteName: getSiteName(action.url)
-  });
-
-  if (!article) {
-    throw new Error("ARTICLE_MISSING");
-  }
-
-  const question = action.input || "解释这段内容";
-  const selectedText = action.text.slice(0, 3000);
-  const now = Date.now();
-  const answer = await answerSelectionQuestion({
-    article,
-    selectedText,
-    question
-  });
-  const store = await readArtifactsStore();
-  const thread = {
-    id: createId("thread"),
-    articleId: article.id,
-    selectedText,
-    sourceUrl: action.url,
-    sourceTitle: action.title || article.title,
-    title: question,
-    messages: [
-      {
-        id: createId("msg"),
-        role: "user",
-        content: question,
-        createdAt: now
-      },
-      {
-        id: createId("msg"),
-        role: "assistant",
-        content: answer,
-        createdAt: Date.now()
-      }
-    ],
-    saved: false,
-    createdAt: now,
-    updatedAt: Date.now()
-  };
-
-  store.aiThreads.unshift(thread);
-  await writeArtifactsStore(store);
-
-  return withArticle(store, thread);
 }
 
 async function handleSelectionAction(event, payload) {
@@ -6517,16 +7492,7 @@ async function handleSelectionAction(event, payload) {
     } else {
       mainWindow.webContents.send("selection:action", {
         ...action,
-        pending: true
-      });
-
-      const thread = await saveAIThreadArtifact(action);
-      mainWindow.webContents.send("selection:action", {
-        ...action,
-        thread
-      });
-      mainWindow.webContents.send("artifacts:changed", {
-        articleId: thread.articleId
+        draft: true
       });
     }
   } catch {
@@ -6539,6 +7505,45 @@ async function handleSelectionAction(event, payload) {
 
 ipcMain.on("selection:action", (event, payload) => {
   void handleSelectionAction(event, payload);
+});
+
+ipcMain.on("excerpt:focus", (event, excerptId) => {
+  if (
+    browserView
+    && event.sender === browserView.webContents
+    && mainWindow
+    && !mainWindow.isDestroyed()
+  ) {
+    mainWindow.webContents.send("excerpt:focus", truncatePayloadText(excerptId, 160));
+  }
+});
+
+ipcMain.on("highlights:request", (event) => {
+  if (browserView && event.sender === browserView.webContents) {
+    void syncBrowserHighlights();
+  }
+});
+
+ipcMain.handle("assistant:send", async (event, payload = {}) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error("ASSISTANT_SENDER_INVALID");
+  }
+
+  const request = sanitizeAssistantRequest(payload);
+  if (!request) {
+    throw new Error("ASSISTANT_REQUEST_INVALID");
+  }
+
+  void runReadingAssistantAgent(request).catch((error) => {
+    const message = error instanceof Error ? error.message : "ASSISTANT_FAILED";
+    emitAssistantEvent(request.runId, "error", {
+      error: message.includes("OPENAI_KEY_MISSING")
+        ? "请先在 Settings 中配置 OpenAI API key。"
+        : message
+    });
+  });
+
+  return { runId: request.runId };
 });
 
 ipcMain.handle("wordbook:lookup", async (_event, payload = {}) => {
@@ -6623,6 +7628,13 @@ ipcMain.handle("artifacts:delete-article", async (_event, articleId) => {
 
 ipcMain.handle("artifacts:delete-excerpt", async (_event, excerptId) => {
   return deleteExcerptArtifact(truncatePayloadText(excerptId, 160));
+});
+
+ipcMain.handle("artifacts:update-excerpt-color", async (_event, excerptId, highlightColor) => {
+  return updateExcerptHighlightColor(
+    truncatePayloadText(excerptId, 160),
+    normalizeHighlightColor(highlightColor)
+  );
 });
 
 ipcMain.handle("artifacts:delete-word", async (_event, wordId) => {

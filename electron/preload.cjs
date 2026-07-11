@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     captureSnapshot: (target) => ipcRenderer.invoke("browser:capture-snapshot", target),
     playCollectFlash: () => ipcRenderer.invoke("browser:play-collect-flash"),
     setPanelOpen: (open) => ipcRenderer.invoke("browser:set-panel-open", open),
+    setObscured: (obscured) => ipcRenderer.invoke("browser:set-obscured", obscured),
     setLayout: (layout) => ipcRenderer.invoke("browser:set-layout", layout),
     setBounds: (bounds) => ipcRenderer.invoke("browser:set-bounds", bounds),
     animateBounds: (bounds, duration) => ipcRenderer.invoke("browser:animate-bounds", bounds, duration),
@@ -82,6 +83,15 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
       return () => ipcRenderer.removeListener("selection:action", wrapped);
     }
   },
+  assistant: {
+    send: (payload) => ipcRenderer.invoke("assistant:send", payload),
+    onEvent: (listener) => {
+      const wrapped = (_event, payload) => listener(payload);
+      ipcRenderer.on("assistant:event", wrapped);
+
+      return () => ipcRenderer.removeListener("assistant:event", wrapped);
+    }
+  },
   wordbook: {
     onSaved: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
@@ -100,8 +110,15 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     setCover: (payload) => ipcRenderer.invoke("artifacts:set-cover", payload),
     updateIndex: (articleId, patch) => ipcRenderer.invoke("artifacts:update-index", articleId, patch),
     deleteArticle: (articleId) => ipcRenderer.invoke("artifacts:delete-article", articleId),
+    updateExcerptColor: (excerptId, highlightColor) => ipcRenderer.invoke("artifacts:update-excerpt-color", excerptId, highlightColor),
     deleteExcerpt: (excerptId) => ipcRenderer.invoke("artifacts:delete-excerpt", excerptId),
     deleteWord: (wordId) => ipcRenderer.invoke("artifacts:delete-word", wordId),
+    onExcerptFocus: (listener) => {
+      const wrapped = (_event, excerptId) => listener(excerptId);
+      ipcRenderer.on("excerpt:focus", wrapped);
+
+      return () => ipcRenderer.removeListener("excerpt:focus", wrapped);
+    },
     onChanged: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
       ipcRenderer.on("artifacts:changed", wrapped);

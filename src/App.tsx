@@ -7,6 +7,8 @@ import {
 import { BlockNoteView } from "@blocknote/mantine";
 import { createReactBlockSpec, createReactInlineContentSpec, useCreateBlockNote } from "@blocknote/react";
 import { SigmaContainer, useCamera, useRegisterEvents, useSetSettings, useSigma } from "@react-sigma/core";
+import { cjk } from "@streamdown/cjk";
+import { createMathPlugin } from "@streamdown/math";
 import { forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY } from "d3-force";
 import type { Simulation, SimulationLinkDatum, SimulationNodeDatum } from "d3-force";
 import Graph from "graphology";
@@ -15,8 +17,10 @@ import {
   AlarmClock,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   BookOpen,
   Check,
+  ChevronDown,
   ChevronRight,
   Compass,
   FileText,
@@ -27,6 +31,7 @@ import {
   Images,
   Library,
   Maximize2,
+  MessageSquareText,
   Minus,
   PanelLeftOpen,
   PanelRightClose,
@@ -49,18 +54,20 @@ import katex from "katex";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, CSSProperties, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
+import { Streamdown } from "streamdown";
 
 import "@blocknote/core/fonts/inter.css";
 import "@blocknote/mantine/style.css";
 import "@react-sigma/core/lib/style.css";
 import "katex/dist/katex.min.css";
+import "streamdown/styles.css";
 import { normalizeInputToUrl } from "./lib/url";
 
 type ReadRoute = { name: "home" } | { name: "browser"; url: string; revealToolbar?: boolean };
 type CollectionRoute = { name: "collection"; articleId?: string; sourcePreviewUrl?: string };
 type AppRoute = ReadRoute | CollectionRoute | { name: "explore" } | { name: "settings" };
 type CollectionTab = "articles" | "graph" | "excerpts" | "words";
-type PanelTab = "assistant" | "translation" | "excerpts" | "history";
+type PanelTab = "assistant" | "translation" | "excerpts";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 type WallpaperSource = "bing-daily" | "local";
 
@@ -164,6 +171,10 @@ function buildTargetLanguageOptions() {
 }
 
 const targetLanguageOptions = buildTargetLanguageOptions();
+const assistantStreamdownPlugins = {
+  cjk,
+  math: createMathPlugin({ singleDollarTextMath: true })
+};
 
 function getTargetLanguageOptions(currentLanguage: string) {
   if (!currentLanguage || targetLanguageOptions.some((option) => option.value === currentLanguage)) {
@@ -605,36 +616,6 @@ function normalizeFallbackWallpaper(data: {
   };
 }
 
-function createTemporaryThread(payload: SelectionAction, answer: string): AIThread {
-  const question = payload.input || "解释这段内容";
-
-  return {
-    id: `pending-${payload.createdAt}`,
-    articleId: "",
-    selectedText: payload.text,
-    sourceUrl: payload.url,
-    sourceTitle: payload.title,
-    title: question,
-    messages: [
-      {
-        id: `pending-user-${payload.createdAt}`,
-        role: "user",
-        content: question,
-        createdAt: payload.createdAt
-      },
-      {
-        id: `pending-assistant-${payload.createdAt}`,
-        role: "assistant",
-        content: answer,
-        createdAt: Date.now()
-      }
-    ],
-    saved: false,
-    createdAt: payload.createdAt,
-    updatedAt: Date.now()
-  };
-}
-
 function App() {
   const [route, setRoute] = useState<AppRoute>({ name: "home" });
   const [lastReadRoute, setLastReadRoute] = useState<ReadRoute>({ name: "home" });
@@ -744,6 +725,31 @@ function App() {
 
     return () => window.removeEventListener("resize", syncNativeBrowserLayout);
   }, [route.name]);
+
+  useEffect(() => {
+    let obscured = false;
+    const syncBrowserObscuredState = () => {
+      const nextObscured = Boolean(document.querySelector(
+        '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]'
+      ));
+
+      if (nextObscured === obscured) {
+        return;
+      }
+
+      obscured = nextObscured;
+      void window.knowledgeBrowser?.browser.setObscured(nextObscured);
+    };
+    const observer = new MutationObserver(syncBrowserObscuredState);
+
+    observer.observe(document.body, { childList: true, subtree: true });
+    syncBrowserObscuredState();
+
+    return () => {
+      observer.disconnect();
+      void window.knowledgeBrowser?.browser.setObscured(false);
+    };
+  }, []);
 
   useEffect(() => {
     const collectionKeepsBrowser = route.name === "collection" && Boolean(route.sourcePreviewUrl);
@@ -1995,6 +2001,9 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                       <Globe2 className="artifact-favicon-fallback" size={13} strokeWidth={1.9} />
                     </span>
                     <span>{article.siteName || getHostLabel(article.url)}</span>
+                    <span className="artifact-type-chip" data-type={getArticleDocumentType(article)}>
+                      {getArticleDocumentType(article) === "pdf" ? "PDF" : "Web"}
+                    </span>
                   </div>
                 </div>
                 <div className="artifact-row__side">
@@ -2019,6 +2028,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
             excerpts.length > 0 ? excerpts.map((item) => (
               <button
                 className="artifact-row artifact-row--excerpt artifact-row--button artifact-row--deletable"
+                data-highlight-color={item.highlightColor || "yellow"}
                 key={item.id}
                 type="button"
                 onClick={() => onOpenUrl(item.sourceUrl)}
@@ -3480,7 +3490,7 @@ function SavedExcerpts({ excerpts }: { excerpts: ExcerptItem[] }) {
   return (
     <div className="detail-artifact-list">
       {excerpts.slice(0, 8).map((item) => (
-        <article className="detail-artifact" key={item.id}>
+        <article className="detail-artifact detail-artifact--excerpt" data-highlight-color={item.highlightColor || "yellow"} key={item.id}>
           <p>{clipText(item.selectedText, 260)}</p>
           {item.note ? <span>{item.note}</span> : null}
           <time>{formatTimestamp(item.createdAt)}</time>
@@ -4756,6 +4766,46 @@ function getHostLabel(value: string) {
   }
 }
 
+function getArticleDocumentType(article: Article): "pdf" | "web" {
+  if (article.documentType === "pdf") {
+    return "pdf";
+  }
+
+  try {
+    const url = new URL(article.url);
+    return /\.pdf$/i.test(url.pathname) || /\/pdf(?:\/|$)/i.test(url.pathname) ? "pdf" : "web";
+  } catch {
+    return "web";
+  }
+}
+
+const highlightColorOptions: Array<{ value: HighlightColor; label: string }> = [
+  { value: "yellow", label: "Yellow" },
+  { value: "green", label: "Green" },
+  { value: "blue", label: "Blue" },
+  { value: "pink", label: "Pink" },
+  { value: "purple", label: "Purple" }
+];
+
+function HighlightColorSwatches({ value = "yellow", onChange }: { value?: HighlightColor; onChange: (color: HighlightColor) => void }) {
+  return (
+    <div className="highlight-swatches" role="radiogroup" aria-label="Highlight color">
+      {highlightColorOptions.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          data-color={option.value}
+          aria-label={option.label}
+          aria-checked={value === option.value}
+          role="radio"
+          title={option.label}
+          onClick={() => onChange(option.value)}
+        />
+      ))}
+    </div>
+  );
+}
+
 type BrowserPageProps = {
   initialUrl: string;
   revealToolbar?: boolean;
@@ -4784,10 +4834,101 @@ type TranslationPanelState = {
   status: "idle" | "loading" | "result" | "error";
 };
 
+type AssistantRunState = {
+  runId: string;
+  question: string;
+  annotations: AssistantAnnotation[];
+  reasoning: string;
+  tools: AssistantToolActivity[];
+  content: string;
+  status: "running" | "done" | "error";
+  error?: string;
+};
+
+function AssistantDisclosure({
+  icon,
+  label,
+  meta,
+  running = false,
+  children
+}: {
+  icon: ReactNode;
+  label: string;
+  meta?: string;
+  running?: boolean;
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(running);
+
+  return (
+    <section className="assistant-disclosure" data-expanded={expanded} data-running={running}>
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded((current) => !current)}>
+        <span className="assistant-disclosure__label">
+          {icon}
+          <span>{label}</span>
+          {running ? <i aria-label="Running" /> : null}
+        </span>
+        <span className="assistant-disclosure__meta">
+          {meta ? <small>{meta}</small> : null}
+          <ChevronRight size={14} strokeWidth={1.9} />
+        </span>
+      </button>
+      <div className="assistant-disclosure__reveal">
+        <div className="assistant-disclosure__content">{children}</div>
+      </div>
+    </section>
+  );
+}
+
+function AssistantToolTrace({ tool }: { tool: AssistantToolActivity }) {
+  const friendlyName = tool.name === "read_source"
+    ? "Read source"
+    : tool.name === "search_source"
+      ? "Search source"
+      : tool.name === "report_progress"
+        ? "Update reasoning"
+        : tool.name;
+
+  return (
+    <AssistantDisclosure
+      icon={<Wrench size={14} strokeWidth={1.9} />}
+      label={friendlyName}
+      meta={tool.status === "running" ? "running" : tool.status}
+      running={tool.status === "running"}
+    >
+      <div className="assistant-tool-trace__detail" data-status={tool.status}>
+        <pre>{JSON.stringify(tool.arguments, null, 2)}</pre>
+        {tool.result ? <pre>{tool.result}</pre> : null}
+      </div>
+    </AssistantDisclosure>
+  );
+}
+
+function AssistantActivityView({ reasoning, tools, running = false }: { reasoning?: string; tools?: AssistantToolActivity[]; running?: boolean }) {
+  if (!reasoning && (!tools || tools.length === 0) && !running) return null;
+
+  return (
+    <div className="assistant-activity">
+      {reasoning || running ? (
+        <AssistantDisclosure
+          icon={<Sparkles size={14} strokeWidth={1.9} />}
+          label={running ? "Thinking" : "Reasoning"}
+          running={running}
+        >
+          <p className="assistant-reasoning__content">{reasoning || "Reading the source and deciding what to inspect."}</p>
+        </AssistantDisclosure>
+      ) : null}
+      {tools?.map((tool) => <AssistantToolTrace key={tool.id} tool={tool} />)}
+    </div>
+  );
+}
+
 function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpenUrl, onCurrentUrlChange, onOpenCollectedArticle, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const collectButtonRef = useRef<HTMLButtonElement>(null);
+  const assistantConversationRef = useRef<HTMLDivElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
+  const [currentTitle, setCurrentTitle] = useState("");
   const [addressInput, setAddressInput] = useState(initialUrl);
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
@@ -4800,6 +4941,11 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     status: "idle"
   });
   const [translationStatus, setTranslationStatus] = useState("");
+  const [assistantAnnotations, setAssistantAnnotations] = useState<AssistantAnnotation[]>([]);
+  const [assistantInput, setAssistantInput] = useState("");
+  const [annotationsExpanded, setAnnotationsExpanded] = useState(true);
+  const [assistantRun, setAssistantRun] = useState<AssistantRunState | null>(null);
+  const [focusedExcerptId, setFocusedExcerptId] = useState("");
   const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
   const [collectedArticleId, setCollectedArticleId] = useState("");
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
@@ -4810,7 +4956,6 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const browserHandoffRef = useRef(false);
 
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
-  const currentThreads = artifactsSnapshot?.currentArticleArtifacts.aiThreads ?? [];
 
   function selectPanelTab(nextTab: PanelTab) {
     setPanelTab(nextTab);
@@ -4859,6 +5004,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     return window.knowledgeBrowser?.browser.onState((state) => {
       if (state.url) {
         setCurrentUrl(state.url);
+        setCurrentTitle(state.title || "");
         setAddressInput(state.url);
         setArtifactsSnapshot(null);
         onCurrentUrlChange(state.url, state.title || "");
@@ -4877,6 +5023,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
 
   useEffect(() => {
     setActiveThread(null);
+    setAssistantAnnotations([]);
+    setAssistantInput("");
+    setAssistantRun(null);
     setCollectState("idle");
     setCollectedArticleId("");
   }, [currentUrl]);
@@ -4897,26 +5046,55 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       setAiPanelOpen(true);
       selectPanelTab(payload.action === "excerpt" ? "excerpts" : "assistant");
 
-      if (payload.pending && payload.action === "ask") {
-        setActiveThread(createTemporaryThread(payload, "正在生成回答..."));
-        setTranslationStatus("AI 正在回答...");
+      if (payload.action === "ask" && payload.draft) {
+        const annotation: AssistantAnnotation = {
+          id: `annotation-${payload.createdAt}-${Math.random().toString(36).slice(2, 7)}`,
+          text: payload.text,
+          comment: payload.input || "",
+          url: payload.url,
+          title: payload.title,
+          selector: payload.selector,
+          createdAt: payload.createdAt
+        };
+        setAssistantAnnotations((current) => [...current, annotation]);
+        setAnnotationsExpanded(true);
         return;
       }
 
-      if (payload.error && payload.action === "ask") {
-        setActiveThread(createTemporaryThread(payload, "保存失败，请重试"));
-      }
-
-      if (payload.thread) {
-        setActiveThread(payload.thread);
-      }
-
-      setTranslationStatus(payload.error ? "保存失败，请重试" : payload.action === "excerpt" ? "已保存摘录" : "AI 询问已保存");
-      onShowNotice(payload.error ? "保存失败，请重试" : payload.action === "excerpt" ? "已保存摘录" : "AI 询问已保存");
+      setTranslationStatus(payload.error ? "保存失败，请重试" : "已保存摘录");
+      onShowNotice(payload.error ? "保存失败，请重试" : "已保存摘录");
       window.setTimeout(() => onShowNotice(""), 1600);
       void refreshArtifacts(payload.url, payload.title);
     });
   }, [onShowNotice]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.artifacts?.onExcerptFocus?.((excerptId) => {
+      setAiPanelOpen(true);
+      selectPanelTab("excerpts");
+      setFocusedExcerptId(excerptId);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!focusedExcerptId || !aiPanelOpen || panelTab !== "excerpts") {
+      return;
+    }
+
+    let clearTimer = 0;
+    const frame = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const target = document.querySelector<HTMLElement>(`[data-excerpt-id="${CSS.escape(focusedExcerptId)}"]`);
+        target?.scrollIntoView({ behavior: "smooth", block: "center" });
+        clearTimer = window.setTimeout(() => setFocusedExcerptId(""), 1600);
+      });
+    });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (clearTimer) window.clearTimeout(clearTimer);
+    };
+  }, [aiPanelOpen, currentExcerpts.length, focusedExcerptId, panelTab]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.translation?.onPanelEvent?.((event) => {
@@ -4952,6 +5130,59 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       });
     });
   }, []);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.assistant?.onEvent((event) => {
+      if (event.type === "done" && event.thread) {
+        setActiveThread(event.thread);
+        setAssistantRun(null);
+        void refreshArtifacts(event.thread.sourceUrl, event.thread.sourceTitle || "");
+        return;
+      }
+
+      setAssistantRun((current) => {
+        if (!current || current.runId !== event.runId) return current;
+
+        if (event.type === "reasoning-delta") {
+          return { ...current, reasoning: current.reasoning + (event.delta || "") };
+        }
+
+        if (event.type === "content-delta") {
+          return { ...current, content: current.content + (event.delta || "") };
+        }
+
+        if (event.type === "content-reset") {
+          return { ...current, content: "" };
+        }
+
+        if (event.type === "tool-start" && event.tool) {
+          return { ...current, tools: [...current.tools, event.tool] };
+        }
+
+        if (event.type === "tool-result" && event.tool) {
+          return {
+            ...current,
+            tools: current.tools.map((tool) => tool.id === event.tool?.id ? event.tool : tool)
+          };
+        }
+
+        if (event.type === "error") {
+          return { ...current, status: "error", error: event.error || "Assistant failed." };
+        }
+
+        return current;
+      });
+    });
+  }, [currentUrl]);
+
+  useEffect(() => {
+    const container = assistantConversationRef.current;
+    if (!container || panelTab !== "assistant") return;
+    window.requestAnimationFrame(() => container.scrollTo({
+      top: container.scrollHeight,
+      behavior: assistantRun?.status === "running" ? "auto" : "smooth"
+    }));
+  }, [assistantRun?.content, assistantRun?.reasoning, assistantRun?.tools.length, activeThread?.updatedAt, panelTab]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.wordbook?.onSaved((payload) => {
@@ -5109,9 +5340,65 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     void collectCurrentArticle();
   }
 
-  function restoreThread(thread: AIThread) {
-    setActiveThread(thread);
-    selectPanelTab("assistant");
+  function removeAssistantAnnotation(annotationId: string) {
+    setAssistantAnnotations((current) => current.filter((annotation) => annotation.id !== annotationId));
+  }
+
+  async function updateExcerptColor(excerptId: string, highlightColor: HighlightColor) {
+    setArtifactsSnapshot((current) => current ? {
+      ...current,
+      excerpts: current.excerpts.map((item) => item.id === excerptId ? { ...item, highlightColor } : item),
+      currentArticleArtifacts: {
+        ...current.currentArticleArtifacts,
+        excerpts: current.currentArticleArtifacts.excerpts.map((item) => item.id === excerptId ? { ...item, highlightColor } : item)
+      }
+    } : current);
+
+    try {
+      await window.knowledgeBrowser?.artifacts?.updateExcerptColor?.(excerptId, highlightColor);
+    } catch {
+      void refreshArtifacts();
+      onShowNotice("Could not update highlight color.");
+      window.setTimeout(() => onShowNotice(""), 1800);
+    }
+  }
+
+  async function sendAssistantMessage(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    const question = assistantInput.trim() || (assistantAnnotations.length > 0 ? "请结合这些标注解释相关内容。" : "");
+
+    if (!question || assistantRun?.status === "running") return;
+    const runId = `assistant_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const annotations = assistantAnnotations.slice();
+    setAssistantRun({
+      runId,
+      question,
+      annotations,
+      reasoning: "",
+      tools: [],
+      content: "",
+      status: "running"
+    });
+    setAssistantInput("");
+    setAssistantAnnotations([]);
+    setAnnotationsExpanded(false);
+
+    try {
+      await window.knowledgeBrowser?.assistant.send({
+        runId,
+        threadId: activeThread?.sourceUrl === currentUrl ? activeThread.id : undefined,
+        url: currentUrl,
+        title: currentTitle || activeThread?.sourceTitle || "",
+        question,
+        annotations
+      });
+    } catch (error) {
+      setAssistantRun((current) => current?.runId === runId ? {
+        ...current,
+        status: "error",
+        error: error instanceof Error ? error.message : "Assistant failed."
+      } : current);
+    }
   }
 
   return (
@@ -5248,11 +5535,11 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
 
       <div className="browser-workspace" data-panel-open={aiPanelOpen}>
         <aside className="ai-panel" aria-label="Tools" aria-hidden={!aiPanelOpen}>
-          <div className="ai-panel__header">
-            <Wrench size={17} strokeWidth={1.9} />
-            <span>Tools</span>
-          </div>
-          <div className={panelTab === "translation" ? "ai-panel__body ai-panel__body--translation" : "ai-panel__body"}>
+          <div className={panelTab === "translation"
+            ? "ai-panel__body ai-panel__body--translation"
+            : panelTab === "assistant"
+              ? "ai-panel__body ai-panel__body--assistant"
+              : "ai-panel__body"}>
             <div className="panel-tabs" role="tablist" aria-label="Reading tools">
               <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("assistant")}>
                 Assistant
@@ -5263,24 +5550,142 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("excerpts")}>
                 Excerpts
               </button>
-              <button className={panelTab === "history" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("history")}>
-                History
-              </button>
             </div>
 
             {panelTab === "assistant" ? (
-              activeThread ? (
-                <section className="assistant-thread">
-                  <div className="assistant-label">Selected text</div>
-                  <p className="assistant-quote">{clipText(activeThread.selectedText || "", 360)}</p>
-                  <div className="assistant-label">Question</div>
-                  <p className="assistant-question">{activeThread.messages.find((message) => message.role === "user")?.content}</p>
-                  <div className="assistant-label">Answer</div>
-                  <p className="assistant-answer">{activeThread.messages.find((message) => message.role === "assistant")?.content}</p>
-                </section>
-              ) : (
-                <div className="panel-empty">Select text and ask AI.</div>
-              )
+              <section className="assistant-workspace" aria-label="Reading assistant">
+                <div ref={assistantConversationRef} className="assistant-conversation" aria-live="polite">
+                  {!activeThread && !assistantRun ? (
+                    <div className="assistant-empty">
+                      <Sparkles size={18} strokeWidth={1.7} />
+                      <strong>Ask about this page</strong>
+                      <p>Select text to attach an annotation, or ask about anything in the article.</p>
+                    </div>
+                  ) : null}
+
+                  {activeThread?.messages.map((message) => message.role === "user" ? (
+                    <article className="assistant-turn assistant-turn--user" key={message.id}>
+                      {message.annotations?.length ? (
+                        <details className="assistant-turn__annotations">
+                          <summary><MessageSquareText size={14} />{message.annotations.length} annotation{message.annotations.length === 1 ? "" : "s"}</summary>
+                          {message.annotations.map((annotation) => (
+                            <div key={annotation.id}>
+                              <p>{annotation.text}</p>
+                              {annotation.comment ? <small>{annotation.comment}</small> : null}
+                            </div>
+                          ))}
+                        </details>
+                      ) : null}
+                      <p>{message.content}</p>
+                    </article>
+                  ) : (
+                    <article className="assistant-turn assistant-turn--assistant" key={message.id}>
+                      <AssistantActivityView reasoning={message.activity?.reasoning} tools={message.activity?.tools} />
+                      <Streamdown
+                        className="assistant-markdown"
+                        controls={false}
+                        mode="static"
+                        plugins={assistantStreamdownPlugins}
+                      >
+                        {message.content}
+                      </Streamdown>
+                    </article>
+                  ))}
+
+                  {assistantRun ? (
+                    <>
+                      <article className="assistant-turn assistant-turn--user">
+                        {assistantRun.annotations.length ? (
+                          <details className="assistant-turn__annotations">
+                            <summary><MessageSquareText size={14} />{assistantRun.annotations.length} annotation{assistantRun.annotations.length === 1 ? "" : "s"}</summary>
+                            {assistantRun.annotations.map((annotation) => (
+                              <div key={annotation.id}>
+                                <p>{annotation.text}</p>
+                                {annotation.comment ? <small>{annotation.comment}</small> : null}
+                              </div>
+                            ))}
+                          </details>
+                        ) : null}
+                        <p>{assistantRun.question}</p>
+                      </article>
+                      <article className="assistant-turn assistant-turn--assistant">
+                        <AssistantActivityView
+                          reasoning={assistantRun.reasoning}
+                          tools={assistantRun.tools}
+                          running={assistantRun.status === "running" && !assistantRun.content}
+                        />
+                        {assistantRun.content ? (
+                          <Streamdown
+                            animated={{
+                              animation: "slideUp",
+                              duration: 220,
+                              easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+                              sep: "word",
+                              stagger: 5
+                            }}
+                            caret="circle"
+                            className="assistant-markdown assistant-markdown--streaming"
+                            controls={false}
+                            isAnimating={assistantRun.status === "running"}
+                            mode={assistantRun.status === "running" ? "streaming" : "static"}
+                            plugins={assistantStreamdownPlugins}
+                          >
+                            {assistantRun.content}
+                          </Streamdown>
+                        ) : null}
+                        {assistantRun.error ? <p className="assistant-run-error">{assistantRun.error}</p> : null}
+                      </article>
+                    </>
+                  ) : null}
+                </div>
+
+                <form className="assistant-composer" onSubmit={sendAssistantMessage}>
+                  {assistantAnnotations.length > 0 ? (
+                    <div className="assistant-composer__annotations">
+                      <button className="assistant-annotation-count" type="button" onClick={() => setAnnotationsExpanded((expanded) => !expanded)}>
+                        <MessageSquareText size={16} strokeWidth={1.8} />
+                        <span>{assistantAnnotations.length} annotation{assistantAnnotations.length === 1 ? "" : "s"}</span>
+                        <ChevronDown size={14} className={annotationsExpanded ? "assistant-annotation-chevron assistant-annotation-chevron--open" : "assistant-annotation-chevron"} />
+                      </button>
+                      {annotationsExpanded ? (
+                        <div className="assistant-annotation-list">
+                          {assistantAnnotations.map((annotation) => (
+                            <article key={annotation.id}>
+                              <button type="button" aria-label="Remove annotation" title="Remove annotation" onClick={() => removeAssistantAnnotation(annotation.id)}>
+                                <X size={14} />
+                              </button>
+                              <p>{annotation.text}</p>
+                              {annotation.comment ? <small>{annotation.comment}</small> : null}
+                            </article>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <div className="assistant-composer__input">
+                    <textarea
+                      value={assistantInput}
+                      rows={1}
+                      placeholder="Ask about this article"
+                      onChange={(event) => setAssistantInput(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                          event.preventDefault();
+                          event.currentTarget.form?.requestSubmit();
+                        }
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      aria-label="Send"
+                      title="Send"
+                      disabled={assistantRun?.status === "running" || (!assistantInput.trim() && assistantAnnotations.length === 0)}
+                    >
+                      <ArrowUp size={18} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                </form>
+              </section>
             ) : null}
 
             {panelTab === "translation" ? (
@@ -5304,11 +5709,19 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
             {panelTab === "excerpts" ? (
               <section className="selection-feed" aria-label="Current article excerpts">
                 {currentExcerpts.length > 0 ? currentExcerpts.map((item) => (
-                  <article className="selection-card selection-card--excerpt" key={item.id}>
+                  <article
+                    className={focusedExcerptId === item.id ? "selection-card selection-card--excerpt selection-card--focused" : "selection-card selection-card--excerpt"}
+                    data-excerpt-id={item.id}
+                    data-highlight-color={item.highlightColor || "yellow"}
+                    key={item.id}
+                  >
                     <Quote className="selection-card__quote-icon" size={15} strokeWidth={2} aria-hidden="true" />
                     <p className="selection-card__text">{item.selectedText}</p>
                     {item.note ? <p className="selection-card__input selection-card__input--note">{item.note}</p> : null}
-                    <div className="selection-card__source">{formatTimestamp(item.createdAt)}</div>
+                    <div className="selection-card__footer">
+                      <HighlightColorSwatches value={item.highlightColor || "yellow"} onChange={(color) => void updateExcerptColor(item.id, color)} />
+                      <div className="selection-card__source">{formatTimestamp(item.createdAt)}</div>
+                    </div>
                   </article>
                 )) : (
                   <div className="panel-empty">No excerpts yet. Select a sentence and save your thoughts.</div>
@@ -5316,21 +5729,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               </section>
             ) : null}
 
-            {panelTab === "history" ? (
-              <section className="selection-feed" aria-label="Current article AI chats">
-                {currentThreads.length > 0 ? currentThreads.map((item) => (
-                  <button className="selection-card selection-card--button" key={item.id} type="button" onClick={() => restoreThread(item)}>
-                    <p className="selection-card__input">{item.title || "解释这段内容"}</p>
-                    <p className="selection-card__text">Based on: {clipText(item.selectedText || "", 160)}</p>
-                    <div className="selection-card__source">{formatTimestamp(item.updatedAt)}</div>
-                  </button>
-                )) : (
-                  <div className="panel-empty">No AI chats yet. Select text and ask AI.</div>
-                )}
-              </section>
-            ) : null}
-
-            {panelTab !== "translation" ? (
+            {panelTab === "excerpts" ? (
               <div className="translation-status" role="status" aria-live="polite">
                 {translationStatus}
               </div>

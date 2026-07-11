@@ -26,6 +26,8 @@
     "@mantine/core": "^9.4.1",
     "@mantine/hooks": "^9.4.1",
     "@react-sigma/core": "^5.0.6",
+    "@streamdown/cjk": "^1.0.3",
+    "@streamdown/math": "^1.0.2",
     "d3-force": "^3.0.0",
     "graphology": "^0.26.0",
     "katex": "^0.17.0",
@@ -33,7 +35,8 @@
     "pdfjs-dist": "^5.7.284",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
-    "sigma": "^3.0.3"
+    "sigma": "^3.0.3",
+    "streamdown": "^2.5.0"
   },
   "devDependencies": {
     "@types/d3-force": "^3.0.10",
