@@ -7,6 +7,13 @@ declare global {
     canGoBack: boolean;
     canGoForward: boolean;
     isLoading: boolean;
+    documentType?: "web" | "pdf";
+  };
+
+  type TranslationPanelEvent = {
+    type: "open" | "source" | "loading" | "result" | "error";
+    source?: string;
+    content?: string;
   };
 
   type SelectionAction = {
@@ -41,6 +48,7 @@ declare global {
     imageMime?: string;
     imageCapturedAt?: number;
     imageIsManual?: boolean;
+    documentType?: "web" | "pdf";
     createdAt: number;
     lastOpenedAt: number;
     collectionIds: string[];
@@ -55,6 +63,7 @@ declare global {
     exact: string;
     prefix: string;
     suffix: string;
+    page?: number;
   };
 
   type WordbookEntry = WordItem;
@@ -141,7 +150,7 @@ declare global {
     readableText: string;
     textLength: number;
     textHash: string;
-    extractionMethod: "readability" | "dom" | "manual" | "unknown";
+    extractionMethod: "readability" | "dom" | "pdf" | "manual" | "unknown";
     extractionQuality: "high" | "medium" | "low";
     extractionNote?: string;
     createdAt: number;
@@ -381,6 +390,8 @@ declare global {
           applied: number;
         }>;
         clear: () => Promise<boolean>;
+        deactivatePanel?: () => Promise<boolean>;
+        onPanelEvent?: (listener: (event: TranslationPanelEvent) => void) => () => void;
       };
       wallpaper: {
         getSettings?: () => Promise<WallpaperSettings>;

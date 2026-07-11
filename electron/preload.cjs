@@ -59,7 +59,14 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     getSettings: () => ipcRenderer.invoke("translation:get-settings"),
     saveSettings: (settings) => ipcRenderer.invoke("translation:save-settings", settings),
     translateVisible: (options) => ipcRenderer.invoke("translation:translate-visible", options),
-    clear: () => ipcRenderer.invoke("translation:clear")
+    clear: () => ipcRenderer.invoke("translation:clear"),
+    deactivatePanel: () => ipcRenderer.invoke("translation:deactivate-panel"),
+    onPanelEvent: (listener) => {
+      const wrapped = (_event, payload) => listener(payload);
+      ipcRenderer.on("translation:panel-event", wrapped);
+
+      return () => ipcRenderer.removeListener("translation:panel-event", wrapped);
+    }
   },
   wallpaper: {
     getSettings: () => ipcRenderer.invoke("wallpaper:get-settings"),

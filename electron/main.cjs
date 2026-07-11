@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net, dialog } = require("electron");
+const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, protocol, net, dialog, session } = require("electron");
 const crypto = require("node:crypto");
 const nodeFs = require("node:fs");
 const fs = require("node:fs/promises");
@@ -13,10 +13,12 @@ const execFileAsync = promisify(execFile);
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const TOOLBAR_HEIGHT = 64;
 const DEFAULT_SIDEBAR_WIDTH = 184;
-const AI_PANEL_WIDTH = 320;
+const AI_PANEL_WIDTH = 360;
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
 const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const ARTICLE_IMAGE_PROTOCOL = "kb-image";
+const PDF_PROTOCOL = "kb-pdf";
+const MAX_PDF_BYTES = 250 * 1024 * 1024;
 const MAX_ARTICLE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
 const MAX_ARTICLE_COVER_CANDIDATES = 72;
@@ -32,6 +34,16 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       corsEnabled: true
+    }
+  },
+  {
+    scheme: PDF_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true
     }
   }
 ]);
@@ -50,10 +62,14 @@ let artifactsCache = null;
 let libraryRepository = null;
 let libraryWatcher = null;
 let libraryRefreshTimer = null;
+let activeBrowserDocument = { kind: "web", sourceUrl: "" };
+const pdfDocuments = new Map();
+const pdfOpenTasks = new Map();
 const articleImageDownloads = new Set();
 const articleFaviconDownloads = new Set();
 const articleCoverSelections = new Set();
 const articleIndexTasks = new Map();
+const selectionTranslationCache = new Map();
 
 function normalizeBoundsDimension(value) {
   return Math.max(0, Math.floor(value));
@@ -179,6 +195,226 @@ async function startLibraryWatcher() {
 
 function getWallpaperImagesDir() {
   return path.join(app.getPath("userData"), "wallpapers");
+}
+
+function getPdfCacheDir() {
+  return path.join(app.getPath("userData"), "pdf-cache");
+}
+
+function getCurrentBrowserSourceUrl() {
+  if (activeBrowserDocument.kind === "pdf" && activeBrowserDocument.sourceUrl) {
+    return activeBrowserDocument.sourceUrl;
+  }
+
+  return browserView && !browserView.webContents.isDestroyed()
+    ? browserView.webContents.getURL()
+    : "";
+}
+
+function isLikelyPdfUrl(value) {
+  try {
+    const url = new URL(value);
+    return /\.pdf$/i.test(url.pathname)
+      || /\/pdf(?:\/|$)/i.test(url.pathname)
+      || url.searchParams.get("format")?.toLowerCase() === "pdf";
+  } catch {
+    return false;
+  }
+}
+
+function getPdfViewerUrl(documentId, sourceUrl) {
+  const query = new URLSearchParams({ document: documentId, source: sourceUrl }).toString();
+
+  if (isDev) {
+    return `${process.env.VITE_DEV_SERVER_URL.replace(/\/$/, "")}/pdf.html?${query}`;
+  }
+
+  return `${PDF_PROTOCOL}://app/pdf.html?${query}`;
+}
+
+function isPdfViewerUrl(value) {
+  try {
+    const url = new URL(value);
+    return (isDev && url.origin === new URL(process.env.VITE_DEV_SERVER_URL).origin && url.pathname.endsWith("/pdf.html"))
+      || (!isDev && url.protocol === `${PDF_PROTOCOL}:` && url.hostname === "app" && url.pathname.endsWith("/pdf.html"));
+  } catch {
+    return false;
+  }
+}
+
+async function cacheRemotePdf(sourceUrl, browserSession) {
+  const documentId = hashText(normalizeArticleUrl(sourceUrl) || sourceUrl);
+  const filePath = path.join(getPdfCacheDir(), `${documentId}.pdf`);
+  const existing = await fs.stat(filePath).catch(() => null);
+
+  if (existing?.isFile() && existing.size > 4) {
+    const document = { id: documentId, sourceUrl, filePath, size: existing.size };
+    pdfDocuments.set(documentId, document);
+    return document;
+  }
+
+  const response = await browserSession.fetch(sourceUrl, {
+    headers: {
+      Accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.1"
+    }
+  });
+
+  if (!response.ok) {
+    throw new Error(`PDF_DOWNLOAD_FAILED:${response.status}`);
+  }
+
+  const declaredLength = Number(response.headers.get("content-length"));
+
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_PDF_BYTES) {
+    throw new Error("PDF_TOO_LARGE");
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+
+  if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
+    throw new Error("PDF_TOO_LARGE");
+  }
+
+  const buffer = Buffer.from(arrayBuffer);
+
+  if (!buffer.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
+    throw new Error("PDF_SIGNATURE_INVALID");
+  }
+
+  await fs.mkdir(getPdfCacheDir(), { recursive: true });
+  const temporaryPath = `${filePath}.${process.pid}.tmp`;
+  await fs.writeFile(temporaryPath, buffer);
+  await fs.rename(temporaryPath, filePath);
+  const document = { id: documentId, sourceUrl, filePath, size: buffer.length };
+  pdfDocuments.set(documentId, document);
+  return document;
+}
+
+async function openPdfInBrowser(sourceUrl) {
+  const view = createBrowserView();
+
+  if (!view) {
+    return;
+  }
+
+  const normalizedUrl = normalizeArticleUrl(sourceUrl) || sourceUrl;
+  const existingTask = pdfOpenTasks.get(normalizedUrl);
+
+  if (existingTask) {
+    return existingTask;
+  }
+
+  const task = (async () => {
+    const document = await cacheRemotePdf(normalizedUrl, view.webContents.session);
+    activeBrowserDocument = {
+      kind: "pdf",
+      sourceUrl: normalizedUrl,
+      documentId: document.id
+    };
+    browserVisible = true;
+    view.setVisible(true);
+    updateBrowserBounds();
+    const viewerUrl = getPdfViewerUrl(document.id, normalizedUrl);
+
+    if (view.webContents.getURL() !== viewerUrl) {
+      await view.webContents.loadURL(viewerUrl);
+    }
+
+    sendBrowserState();
+  })().finally(() => pdfOpenTasks.delete(normalizedUrl));
+
+  pdfOpenTasks.set(normalizedUrl, task);
+  return task;
+}
+
+function pdfResponseContentType(responseHeaders = {}) {
+  const entry = Object.entries(responseHeaders)
+    .find(([name]) => name.toLowerCase() === "content-type");
+  return entry ? String(entry[1] || "") : "";
+}
+
+function installPdfNavigationInterceptor(browserSession) {
+  browserSession.webRequest.onHeadersReceived(
+    { urls: ["http://*/*", "https://*/*"] },
+    (details, callback) => {
+      if (details.resourceType === "mainFrame" && /application\/pdf/i.test(pdfResponseContentType(details.responseHeaders))) {
+        callback({ cancel: true });
+        setImmediate(() => {
+          void openPdfInBrowser(details.url).catch(() => {
+            activeBrowserDocument = { kind: "web", sourceUrl: details.url };
+            sendBrowserState();
+          });
+        });
+        return;
+      }
+
+      callback({});
+    }
+  );
+}
+
+async function createPdfProtocolFileResponse(filePath, requestHeaders, contentType = "") {
+  const response = await net.fetch(pathToFileURL(filePath).toString(), {
+    ...(requestHeaders ? { headers: requestHeaders } : {})
+  });
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", "*");
+  headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+  if (contentType) headers.set("Content-Type", contentType);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
+function registerPdfProtocol(targetProtocol) {
+  targetProtocol.handle(PDF_PROTOCOL, async (request) => {
+    try {
+      const requestUrl = new URL(request.url);
+
+      if (requestUrl.hostname === "document") {
+        const documentId = path.basename(decodeURIComponent(requestUrl.pathname), ".pdf");
+        const filePath = path.join(getPdfCacheDir(), `${documentId}.pdf`);
+
+        if (!/^[a-f0-9]{16,64}$/i.test(documentId) || !(await pathExists(filePath))) {
+          return new Response("Not found", { status: 404 });
+        }
+
+        return createPdfProtocolFileResponse(filePath, request.headers, "application/pdf");
+      }
+
+      if (requestUrl.hostname === "asset") {
+        const relativePath = decodeURIComponent(requestUrl.pathname).replace(/^\/+/, "");
+        const allowedRoot = ["cmaps/", "standard_fonts/", "wasm/", "iccs/"]
+          .find((prefix) => relativePath.startsWith(prefix));
+        const assetsRoot = path.resolve(path.join(__dirname, "../node_modules/pdfjs-dist"));
+        const filePath = path.resolve(path.join(assetsRoot, relativePath));
+
+        if (!allowedRoot || !filePath.startsWith(`${assetsRoot}${path.sep}`) || !(await pathExists(filePath))) {
+          return new Response("Not found", { status: 404 });
+        }
+
+        return createPdfProtocolFileResponse(filePath, request.headers);
+      }
+
+      if (requestUrl.hostname === "app" && !isDev) {
+        const relativePath = decodeURIComponent(requestUrl.pathname).replace(/^\/+/, "") || "pdf.html";
+        const distRoot = path.resolve(path.join(__dirname, "../dist"));
+        const filePath = path.resolve(path.join(distRoot, relativePath));
+
+        if (!filePath.startsWith(`${distRoot}${path.sep}`) || !(await pathExists(filePath))) {
+          return new Response("Not found", { status: 404 });
+        }
+
+        return createPdfProtocolFileResponse(filePath, request.headers);
+      }
+
+      return new Response("Not found", { status: 404 });
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
 }
 
 async function readSettings() {
@@ -1131,6 +1367,10 @@ async function cacheArticleCoverCandidate(article, candidate) {
 }
 
 async function collectArticleCoverCandidateMetadata(article) {
+  if (activeBrowserDocument.kind === "pdf" && isCurrentBrowserUrl(article.url)) {
+    return [];
+  }
+
   if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
     try {
       return await browserView.webContents.executeJavaScript(
@@ -1146,6 +1386,52 @@ async function collectArticleCoverCandidateMetadata(article) {
   return extractArticleImageCandidatesFromHtml(html, article.url);
 }
 
+async function capturePdfCoverForArticle(article) {
+  if (!browserView || browserView.webContents.isDestroyed() || activeBrowserDocument.kind !== "pdf") {
+    return false;
+  }
+
+  const dataUrl = await browserView.webContents.executeJavaScript(
+    "window.__starislePdf?.captureCover?.() || ''",
+    true
+  );
+
+  if (!/^data:image\/png;base64,/i.test(dataUrl)) {
+    return false;
+  }
+
+  const buffer = Buffer.from(dataUrl.slice(dataUrl.indexOf(",") + 1), "base64");
+
+  if (!buffer.length || buffer.length > MAX_ARTICLE_IMAGE_BYTES) {
+    return false;
+  }
+
+  const fileName = `${article.id}-${hashText(`${article.url}#pdf-page-1`).slice(0, 16)}.png`;
+  const imagePath = path.join(getArticleImagesDir(), fileName);
+  await fs.mkdir(getArticleImagesDir(), { recursive: true });
+  await fs.writeFile(imagePath, buffer);
+  const store = await readArtifactsStore();
+  const current = findArticle(store, article.id);
+
+  if (!current || current.imageIsManual) {
+    return false;
+  }
+
+  current.imageUrl = `${article.url}#page=1`;
+  current.imageFileName = fileName;
+  current.imagePath = imagePath;
+  current.imageMime = "image/png";
+  current.imageCapturedAt = Date.now();
+  current.imageIsManual = false;
+  await writeArtifactsStore(store);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("artifacts:changed", { articleId: current.id });
+  }
+
+  return true;
+}
+
 async function ensureAutomaticArticleCover(article) {
   if (!article?.id || article.imageIsManual || articleCoverSelections.has(article.id)) {
     return false;
@@ -1158,6 +1444,10 @@ async function ensureAutomaticArticleCover(article) {
   articleCoverSelections.add(article.id);
 
   try {
+    if (activeBrowserDocument.kind === "pdf" && isCurrentBrowserUrl(article.url)) {
+      return await capturePdfCoverForArticle(article);
+    }
+
     let rawCandidates = [];
 
     try {
@@ -1316,6 +1606,15 @@ async function collectArticleMetadataForBrowser(extraMetadata = {}) {
     return extraMetadata;
   }
 
+  if (activeBrowserDocument.kind === "pdf") {
+    return {
+      title: browserView.webContents.getTitle() || path.basename(new URL(activeBrowserDocument.sourceUrl).pathname, ".pdf") || "PDF",
+      siteName: getSiteName(activeBrowserDocument.sourceUrl) || "PDF",
+      documentType: "pdf",
+      ...Object.fromEntries(Object.entries(extraMetadata).filter(([, value]) => value !== undefined && value !== ""))
+    };
+  }
+
   try {
     const metadata = await browserView.webContents.executeJavaScript(
       `(${collectBrowserArticleMetadata.toString()})()`,
@@ -1352,6 +1651,7 @@ async function ensureArticle(url, metadata = {}) {
     article.url = url || article.url;
     article.title = metadata.title || article.title || getSiteName(url);
     article.siteName = metadata.siteName || article.siteName || getSiteName(url);
+    article.documentType = metadata.documentType || article.documentType || "web";
     if (metadata.favicon && metadata.favicon !== article.favicon) {
       article.faviconFileName = "";
       article.faviconPath = "";
@@ -1385,6 +1685,7 @@ async function ensureArticle(url, metadata = {}) {
       imageMime: "",
       imageCapturedAt: 0,
       imageIsManual: false,
+      documentType: metadata.documentType || "web",
       createdAt: now,
       lastOpenedAt: now,
       collectionIds: []
@@ -1411,7 +1712,7 @@ function isCurrentBrowserUrl(url) {
     return false;
   }
 
-  return normalizeArticleUrl(browserView.webContents.getURL()) === normalizeArticleUrl(url);
+  return normalizeArticleUrl(getCurrentBrowserSourceUrl()) === normalizeArticleUrl(url);
 }
 
 async function createOrUpdateArticleForArtifact(url, metadata = {}) {
@@ -1422,11 +1723,22 @@ async function createOrUpdateArticleForArtifact(url, metadata = {}) {
     title: pageMetadata.title || metadata.title,
     siteName: pageMetadata.siteName || metadata.siteName || getSiteName(url),
     favicon: pageMetadata.favicon || metadata.favicon,
-    imageUrl: pageMetadata.imageUrl || metadata.imageUrl
+    imageUrl: pageMetadata.imageUrl || metadata.imageUrl,
+    documentType: pageMetadata.documentType || metadata.documentType
   });
 
   if (article && !article.imageIsManual) {
     await ensureAutomaticArticleCover(article);
+  }
+
+  if (article && activeBrowserDocument.kind === "pdf" && isCurrentBrowserUrl(url)) {
+    const document = pdfDocuments.get(activeBrowserDocument.documentId);
+
+    if (document?.filePath && await pathExists(document.filePath)) {
+      const articleDir = getLibraryRepository().getArticleDir(article.id);
+      await fs.mkdir(articleDir, { recursive: true });
+      await fs.copyFile(document.filePath, path.join(articleDir, "source.pdf"));
+    }
   }
 
   if (article?.favicon) {
@@ -1959,6 +2271,24 @@ async function extractArticleReadableText(article) {
   }
 
   if (isCurrentBrowserUrl(article.url) && browserView && !browserView.webContents.isDestroyed()) {
+    if (activeBrowserDocument.kind === "pdf") {
+      const extracted = await browserView.webContents.executeJavaScript(
+        "window.__starislePdf?.extractText?.()",
+        true
+      );
+
+      if (!extracted?.readableText) {
+        throw new Error("PDF_TEXT_UNAVAILABLE");
+      }
+
+      return buildExtractedReadableText({
+        ...extracted,
+        url: article.url,
+        title: extracted.title || article.title,
+        siteName: article.siteName || "PDF"
+      });
+    }
+
     const extracted = await browserView.webContents.executeJavaScript(
       `(${collectBrowserReadableText.toString()})()`,
       true
@@ -2238,13 +2568,15 @@ function sendBrowserState() {
   }
 
   const contents = browserView.webContents;
+  const isPdf = activeBrowserDocument.kind === "pdf";
 
   mainWindow.webContents.send("browser:state", {
-    url: contents.getURL(),
+    url: isPdf ? activeBrowserDocument.sourceUrl : contents.getURL(),
     title: contents.getTitle(),
     canGoBack: contents.canGoBack(),
     canGoForward: contents.canGoForward(),
-    isLoading: contents.isLoading()
+    isLoading: contents.isLoading(),
+    documentType: isPdf ? "pdf" : "web"
   });
 }
 
@@ -2266,6 +2598,7 @@ function createBrowserView() {
       partition: "persist:knowledge-browser"
     }
   });
+  installPdfNavigationInterceptor(browserView.webContents.session);
 
   browserView.setVisible(false);
   browserView.webContents.setWindowOpenHandler(({ url }) => {
@@ -2280,7 +2613,10 @@ function createBrowserView() {
   browserView.webContents.on("did-stop-loading", () => {
     sendBrowserState();
   });
-  browserView.webContents.on("did-navigate", () => {
+  browserView.webContents.on("did-navigate", (_event, url) => {
+    if (!isPdfViewerUrl(url)) {
+      activeBrowserDocument = { kind: "web", sourceUrl: url };
+    }
     sendBrowserState();
   });
   browserView.webContents.on("did-navigate-in-page", () => {
@@ -2446,6 +2782,7 @@ function installSelectionToolbar() {
   let wordPhonetic = null;
   let wordDefinition = null;
   let wordbookButton = null;
+  let translateButton = null;
   let selectionText = "";
   let wordbookPayload = null;
   let selectionTimer = 0;
@@ -2454,6 +2791,8 @@ function installSelectionToolbar() {
   let lookupToken = 0;
   let lastDoubleClickAt = 0;
   let isSelectingWithPointer = false;
+  let translationRequestToken = 0;
+  let translationPanelActive = false;
 
   function normalizeText(text) {
     return String(text || "").replace(/\s+/g, " ").trim();
@@ -2574,8 +2913,29 @@ function installSelectionToolbar() {
       #${rootId}[data-mode="selection"] .kb-wordbook,
       #${rootId}[data-mode="word"] .kb-selection-input,
       #${rootId}[data-mode="word"] .kb-selection-excerpt,
-      #${rootId}[data-mode="word"] .kb-selection-ask {
+      #${rootId}[data-mode="word"] .kb-selection-ask,
+      #${rootId}[data-mode="word"] .kb-selection-translate {
         display: none;
+      }
+
+      #${rootId} .kb-selection-translate {
+        display: none;
+        min-width: 52px;
+        background: #eef4fd;
+        color: #176fd1;
+      }
+
+      html[data-kb-document-type="pdf"] #${rootId}[data-mode="selection"] .kb-selection-translate {
+        display: inline-flex;
+      }
+
+      html[data-kb-translation-panel-active="true"] #${rootId} .kb-selection-translate {
+        display: none !important;
+      }
+
+      #${rootId} .kb-selection-translate[data-state="loading"] {
+        background: #3a83f7;
+        color: #ffffff;
       }
 
       #${rootId} input {
@@ -2757,6 +3117,7 @@ function installSelectionToolbar() {
         <div class="kb-selection-actions">
           <button class="kb-selection-excerpt" type="button">✍️ 摘录</button>
           <button class="kb-selection-ask" type="button">✨ 询问</button>
+          <button class="kb-selection-translate" type="button" data-state="idle">翻译</button>
           <button class="kb-wordbook" type="button" data-state="idle">
             <span class="kb-wordbook-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="kb-wordbook-label">＋ 单词本</span>
@@ -2772,6 +3133,7 @@ function installSelectionToolbar() {
     wordPhonetic = root.querySelector(".kb-word-phonetic");
     wordDefinition = root.querySelector(".kb-word-definition");
     wordbookButton = root.querySelector(".kb-wordbook");
+    translateButton = root.querySelector(".kb-selection-translate");
 
     root.addEventListener("mousedown", (event) => {
       event.stopPropagation();
@@ -2783,6 +3145,7 @@ function installSelectionToolbar() {
 
     root.querySelector(".kb-selection-excerpt").addEventListener("click", () => submitAction("excerpt"));
     root.querySelector(".kb-selection-ask").addEventListener("click", () => submitAction("ask"));
+    translateButton.addEventListener("click", () => translateCurrentSelection(selectionText, true));
     wordbookButton.addEventListener("click", saveCurrentWord);
 
     input.addEventListener("keydown", (event) => {
@@ -2873,6 +3236,24 @@ function installSelectionToolbar() {
       return null;
     }
 
+    const pdfContext = window.__starislePdf?.getSelectionContext?.(exact);
+
+    if (pdfContext) {
+      return {
+        word: normalizeText(exact),
+        sentence: pdfContext.sentence || normalizeText(exact),
+        url: pdfContext.url,
+        title: pdfContext.title,
+        createdAt: Date.now(),
+        selector: {
+          exact: pdfContext.exact,
+          prefix: pdfContext.prefix,
+          suffix: pdfContext.suffix,
+          page: pdfContext.page
+        }
+      };
+    }
+
     const range = selection.getRangeAt(0);
     const blockElement = getReadableBlock(range.startContainer);
 
@@ -2902,6 +3283,17 @@ function installSelectionToolbar() {
   }
 
   function buildSelectionPayload(selection, exact) {
+    const pdfContext = window.__starislePdf?.getSelectionContext?.(exact);
+
+    if (pdfContext) {
+      return {
+        exact: pdfContext.exact,
+        prefix: pdfContext.prefix,
+        suffix: pdfContext.suffix,
+        page: pdfContext.page
+      };
+    }
+
     if (!selection || selection.rangeCount === 0) {
       return {
         exact,
@@ -3004,6 +3396,52 @@ function installSelectionToolbar() {
 
     window.clearTimeout(restTimer);
     scheduleRest();
+  }
+
+  async function translateCurrentSelection(text = selectionText, shouldOpenPanel = false) {
+    const source = normalizeText(text).slice(0, maxTextLength);
+    const updatePanel = window.__knowledgeSelection?.updateTranslationPanel;
+
+    if (!source || !window.__knowledgeSelection?.translateText || !updatePanel) {
+      return;
+    }
+
+    selectionText = source;
+    if (shouldOpenPanel) {
+      translationPanelActive = true;
+      document.documentElement.dataset.kbTranslationPanelActive = "true";
+      updatePanel({ type: "open", source });
+    } else {
+      updatePanel({ type: "source", source });
+    }
+
+    const requestToken = ++translationRequestToken;
+    updatePanel({ type: "loading" });
+    document.documentElement.dataset.kbSelectionTranslationPending = "true";
+    hidePopover();
+
+    try {
+      const result = await window.__knowledgeSelection.translateText({ text: source });
+
+      if (requestToken === translationRequestToken && translationPanelActive) {
+        updatePanel({ type: "result", content: result?.translation || "没有返回译文" });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error || "");
+
+      if (requestToken === translationRequestToken && translationPanelActive) {
+        updatePanel({
+          type: "error",
+          content: message.includes("OPENAI_KEY_MISSING")
+            ? "请先在 Settings 中配置 OpenAI API key。"
+            : "翻译失败，请重试。"
+        });
+      }
+    } finally {
+      if (requestToken === translationRequestToken) {
+        document.documentElement.dataset.kbSelectionTranslationPending = "false";
+      }
+    }
   }
 
   function getSelectionRect(selection) {
@@ -3146,6 +3584,9 @@ function installSelectionToolbar() {
     popover.dataset.state = "ready";
     popover.dataset.resting = "false";
     status.textContent = "";
+    translateButton.disabled = false;
+    translateButton.dataset.state = "idle";
+    translateButton.textContent = "翻译";
 
     if (wordbookPayload) {
       popover.dataset.mode = "word";
@@ -3169,12 +3610,13 @@ function installSelectionToolbar() {
       return;
     }
 
+    const pdfContext = window.__starislePdf?.getSelectionContext?.(selectionText);
     const payload = {
       action,
       text: selectionText,
       input: normalizeText(input?.value || "").slice(0, 1000),
-      url: window.location.href,
-      title: document.title,
+      url: pdfContext?.url || window.location.href,
+      title: pdfContext?.title || document.title,
       selector: buildSelectionPayload(window.getSelection(), selectionText),
       createdAt: Date.now()
     };
@@ -3202,18 +3644,67 @@ function installSelectionToolbar() {
     selectionTimer = window.setTimeout(showPopover, delay);
   }
 
+  function handleDocumentScroll(event) {
+    if (
+      root && event.target instanceof Node && root.contains(event.target)
+    ) {
+      return;
+    }
+
+    hidePopover();
+  }
+
+  function getPdfSelectionText() {
+    const selection = window.getSelection();
+
+    if (!selection || selection.rangeCount === 0) {
+      return "";
+    }
+
+    const anchorNode = selection.anchorNode;
+    const anchorElement = anchorNode?.nodeType === Node.TEXT_NODE ? anchorNode.parentElement : anchorNode;
+
+    if (!(anchorElement instanceof HTMLElement) || !anchorElement.closest(".pdfViewer .page")) {
+      return "";
+    }
+
+    return normalizeText(selection.toString()).slice(0, maxTextLength);
+  }
+
   document.addEventListener("selectionchange", () => {
+    if (translationPanelActive) {
+      const text = getPdfSelectionText();
+      if (text.length >= minTextLength) {
+        selectionText = text;
+        window.__knowledgeSelection?.updateTranslationPanel?.({ type: "source", source: text });
+      }
+      hidePopover();
+      return;
+    }
+
     if (!isSelectingWithPointer) {
       scheduleShow(120);
     }
   });
   document.addEventListener("dblclick", () => {
     lastDoubleClickAt = Date.now();
-    scheduleShow(40);
+    if (!translationPanelActive) {
+      scheduleShow(40);
+    }
   }, true);
-  document.addEventListener("mouseup", () => {
+  document.addEventListener("mouseup", (event) => {
     const wasSelectingWithPointer = isSelectingWithPointer;
     isSelectingWithPointer = false;
+
+    if (translationPanelActive) {
+      const text = getPdfSelectionText();
+      const releasedOnPdfPage = event.target instanceof HTMLElement && Boolean(event.target.closest(".pdfViewer .page"));
+      if (wasSelectingWithPointer && releasedOnPdfPage && text.length >= minTextLength) {
+        void translateCurrentSelection(text, false);
+      }
+      scheduleShow(40);
+      return;
+    }
 
     if (wasSelectingWithPointer) {
       scheduleShow(40);
@@ -3225,6 +3716,19 @@ function installSelectionToolbar() {
       return;
     }
 
+    if (
+      translationPanelActive
+      && event.shiftKey
+      && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)
+    ) {
+      const text = getPdfSelectionText();
+      if (text.length >= minTextLength) {
+        window.__knowledgeSelection?.updateTranslationPanel?.({ type: "source", source: text });
+        void translateCurrentSelection(text, false);
+      }
+      return;
+    }
+
     scheduleShow(40);
   }, true);
   document.addEventListener("mousedown", (event) => {
@@ -3233,8 +3737,15 @@ function installSelectionToolbar() {
       hidePopover();
     }
   }, true);
-  window.addEventListener("scroll", hidePopover, true);
+  window.addEventListener("scroll", handleDocumentScroll, true);
   window.addEventListener("resize", hidePopover);
+  window.__knowledgeSelection?.onTranslationPanelClosed?.(() => {
+    translationPanelActive = false;
+    translationRequestToken += 1;
+    document.documentElement.dataset.kbTranslationPanelActive = "false";
+    document.documentElement.dataset.kbSelectionTranslationPending = "false";
+    hidePopover();
+  });
 
   return true;
 }
@@ -3695,6 +4206,49 @@ async function callOpenAIChat(messages) {
   }
 
   return outputText;
+}
+
+async function translateSelectedText(payload = {}) {
+  const text = truncatePayloadText(payload.text, 12000);
+
+  if (!text) {
+    throw new Error("TRANSLATION_TEXT_EMPTY");
+  }
+
+  const translationSettings = await getTranslationSettings();
+  const targetLanguage = truncatePayloadText(payload.targetLanguage, 120) || translationSettings.targetLanguage;
+  const cacheKey = hashText(`${targetLanguage}\n${text}`);
+  const cached = selectionTranslationCache.get(cacheKey);
+
+  if (cached) {
+    return { translation: cached, targetLanguage, cached: true };
+  }
+
+  const translation = await callOpenAIChat([
+    {
+      role: "system",
+      content: [
+        "You translate selected text for precise academic and technical reading.",
+        "Translate only the supplied selection into the requested target language.",
+        "Remain strictly faithful: do not summarize, explain, infer, add context, or omit meaningful content.",
+        "Preserve equations, citations, numbers, symbols, and paragraph boundaries.",
+        "Keep established technical terms, model names, paper titles, APIs, acronyms, and code-like expressions in their original language when that is clearer.",
+        "Return only the translation."
+      ].join(" ")
+    },
+    {
+      role: "user",
+      content: `Target language: ${targetLanguage}\n\nSelected text:\n${text}`
+    }
+  ]);
+
+  selectionTranslationCache.set(cacheKey, translation);
+
+  if (selectionTranslationCache.size > 300) {
+    selectionTranslationCache.delete(selectionTranslationCache.keys().next().value);
+  }
+
+  return { translation, targetLanguage, cached: false };
 }
 
 async function callOpenAIChatCompletion({ messages, tools = [] }) {
@@ -5040,9 +5594,7 @@ async function deleteWordArtifact(wordId) {
 
 async function collectCurrentArticleAndGenerateIndex(payload = {}) {
   const articlePayload = sanitizeArticlePayload(payload);
-  const browserUrl = browserView && !browserView.webContents.isDestroyed()
-    ? browserView.webContents.getURL()
-    : "";
+  const browserUrl = getCurrentBrowserSourceUrl();
   const url = articlePayload.url || browserUrl;
 
   if (!isHttpUrl(url)) {
@@ -5150,6 +5702,18 @@ ipcMain.handle("browser:open", async (_event, url) => {
   browserVisible = true;
   view.setVisible(true);
   updateBrowserBounds();
+
+  if (activeBrowserDocument.kind === "pdf" && normalizeArticleUrl(activeBrowserDocument.sourceUrl) === normalizeArticleUrl(url)) {
+    sendBrowserState();
+    return;
+  }
+
+  if (isLikelyPdfUrl(url)) {
+    await openPdfInBrowser(url);
+    return;
+  }
+
+  activeBrowserDocument = { kind: "web", sourceUrl: url };
 
   if (view.webContents.getURL() !== url) {
     await view.webContents.loadURL(url);
@@ -5316,6 +5880,14 @@ ipcMain.handle("browser:play-collect-flash", async () => {
 
 ipcMain.handle("browser:set-panel-open", (_event, open) => {
   aiPanelOpen = Boolean(open);
+
+  if (browserView && !browserView.webContents.isDestroyed()) {
+    browserView.webContents.send("browser:tools-panel-changed", aiPanelOpen);
+    if (!aiPanelOpen) {
+      browserView.webContents.send("translation:panel-closed");
+    }
+  }
+
   updateBrowserBounds();
 });
 
@@ -5535,6 +6107,39 @@ ipcMain.handle("translation:get-settings", async () => {
   return getTranslationSettings();
 });
 
+ipcMain.on("translation:panel-event", (event, payload = {}) => {
+  if (
+    !browserView
+    || event.sender !== browserView.webContents
+    || !mainWindow
+    || mainWindow.isDestroyed()
+  ) {
+    return;
+  }
+
+  const type = ["open", "source", "loading", "result", "error"].includes(payload.type)
+    ? payload.type
+    : "";
+
+  if (!type) {
+    return;
+  }
+
+  mainWindow.webContents.send("translation:panel-event", {
+    type,
+    source: truncatePayloadText(payload.source, 8000),
+    content: truncatePayloadText(payload.content, 16000)
+  });
+});
+
+ipcMain.handle("translation:deactivate-panel", () => {
+  if (browserView && !browserView.webContents.isDestroyed()) {
+    browserView.webContents.send("translation:panel-closed");
+  }
+
+  return true;
+});
+
 ipcMain.handle("translation:save-settings", async (_event, nextSettings = {}) => {
   const settings = await readSettings();
   const currentTranslation = normalizeTranslationSettings(settings.translation);
@@ -5546,6 +6151,10 @@ ipcMain.handle("translation:save-settings", async (_event, nextSettings = {}) =>
   await writeSettings(settings);
 
   return normalizeTranslationSettings(settings.translation);
+});
+
+ipcMain.handle("translation:translate-selection", async (_event, payload = {}) => {
+  return translateSelectedText(payload);
 });
 
 ipcMain.handle("wallpaper:get-settings", async () => {
@@ -5576,6 +6185,10 @@ ipcMain.handle("wallpaper:get-bing-daily-image", async () => {
 ipcMain.handle("translation:translate-visible", async (_event, options = {}) => {
   if (!browserVisible || !browserView) {
     throw new Error("BROWSER_NOT_OPEN");
+  }
+
+  if (activeBrowserDocument.kind === "pdf") {
+    return { collected: 0, translated: 0, applied: 0 };
   }
 
   const blocks = await browserView.webContents.executeJavaScript(
@@ -5666,7 +6279,8 @@ function sanitizeSelectionAction(payload) {
     selector: {
       exact: truncatePayloadText(payload?.selector?.exact || text, 8000),
       prefix: truncatePayloadText(payload?.selector?.prefix, 500),
-      suffix: truncatePayloadText(payload?.selector?.suffix, 500)
+      suffix: truncatePayloadText(payload?.selector?.suffix, 500),
+      ...(Number.isInteger(Number(payload?.selector?.page)) ? { page: Number(payload.selector.page) } : {})
     },
     createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
   };
@@ -5695,7 +6309,8 @@ function sanitizeWordbookPayload(payload) {
     selector: {
       exact,
       prefix: truncatePayloadText(payload?.selector?.prefix, 500),
-      suffix: truncatePayloadText(payload?.selector?.suffix, 500)
+      suffix: truncatePayloadText(payload?.selector?.suffix, 500),
+      ...(Number.isInteger(Number(payload?.selector?.page)) ? { page: Number(payload.selector.page) } : {})
     },
     createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
   };
@@ -6015,6 +6630,8 @@ ipcMain.handle("artifacts:delete-word", async (_event, wordId) => {
 });
 
 app.whenReady().then(() => {
+  registerPdfProtocol(protocol);
+  registerPdfProtocol(session.fromPartition("persist:knowledge-browser").protocol);
   registerArticleImageProtocol();
   createMainWindow();
   void startLibraryWatcher();

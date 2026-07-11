@@ -16,7 +16,6 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  Bot,
   Check,
   ChevronRight,
   Compass,
@@ -43,6 +42,7 @@ import {
   Trash2,
   Upload,
   Wallpaper,
+  Wrench,
   X
 } from "lucide-react";
 import katex from "katex";
@@ -60,7 +60,7 @@ type ReadRoute = { name: "home" } | { name: "browser"; url: string; revealToolba
 type CollectionRoute = { name: "collection"; articleId?: string; sourcePreviewUrl?: string };
 type AppRoute = ReadRoute | CollectionRoute | { name: "explore" } | { name: "settings" };
 type CollectionTab = "articles" | "graph" | "excerpts" | "words";
-type PanelTab = "assistant" | "excerpts" | "history";
+type PanelTab = "assistant" | "translation" | "excerpts" | "history";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 type WallpaperSource = "bing-daily" | "local";
 
@@ -643,9 +643,12 @@ function App() {
   const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
   const [translationSettings, setTranslationSettings] = useState(getInitialTranslationSettings);
   const [collectionBrowserVisible, setCollectionBrowserVisible] = useState(false);
+  const [browserDocumentType, setBrowserDocumentType] = useState<"web" | "pdf">("web");
   const translationBusyRef = useRef(false);
-  const browserHostsImmersiveTranslation = route.name === "browser"
-    || (route.name === "collection" && (collectionBrowserVisible || Boolean(route.sourcePreviewUrl)));
+  const browserHostsImmersiveTranslation = browserDocumentType !== "pdf" && (
+    route.name === "browser"
+    || (route.name === "collection" && (collectionBrowserVisible || Boolean(route.sourcePreviewUrl)))
+  );
   const activeWallpaperMode: WallpaperMode = wallpaperSettings.enabled
     ? wallpaperSettings.source === "local" ? "custom" : "bing-daily"
     : "plain";
@@ -672,6 +675,12 @@ function App() {
     });
     window.knowledgeBrowser?.translation?.getSettings?.().then((settings) => {
       applyTranslationSettings(settings);
+    });
+  }, []);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.browser.onState((state) => {
+      setBrowserDocumentType(state.documentType || "web");
     });
   }, []);
 
@@ -4769,6 +4778,12 @@ type CollectSnapshotEffect = {
   active: boolean;
 };
 
+type TranslationPanelState = {
+  source: string;
+  result: string;
+  status: "idle" | "loading" | "result" | "error";
+};
+
 function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpenUrl, onCurrentUrlChange, onOpenCollectedArticle, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const collectButtonRef = useRef<HTMLButtonElement>(null);
@@ -4779,6 +4794,11 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const [isLoading, setIsLoading] = useState(true);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>("assistant");
+  const [translationPanel, setTranslationPanel] = useState<TranslationPanelState>({
+    source: "",
+    result: "",
+    status: "idle"
+  });
   const [translationStatus, setTranslationStatus] = useState("");
   const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
   const [collectedArticleId, setCollectedArticleId] = useState("");
@@ -4791,6 +4811,13 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
 
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
   const currentThreads = artifactsSnapshot?.currentArticleArtifacts.aiThreads ?? [];
+
+  function selectPanelTab(nextTab: PanelTab) {
+    setPanelTab(nextTab);
+    if (nextTab !== "translation") {
+      void window.knowledgeBrowser?.translation?.deactivatePanel?.();
+    }
+  }
 
   useEffect(() => {
     collectEffectMountedRef.current = true;
@@ -4868,7 +4895,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   useEffect(() => {
     return window.knowledgeBrowser?.selection?.onAction((payload) => {
       setAiPanelOpen(true);
-      setPanelTab(payload.action === "excerpt" ? "excerpts" : "assistant");
+      selectPanelTab(payload.action === "excerpt" ? "excerpts" : "assistant");
 
       if (payload.pending && payload.action === "ask") {
         setActiveThread(createTemporaryThread(payload, "正在生成回答..."));
@@ -4890,6 +4917,41 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       void refreshArtifacts(payload.url, payload.title);
     });
   }, [onShowNotice]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.translation?.onPanelEvent?.((event) => {
+      if (event.type === "open") {
+        setAiPanelOpen(true);
+        setPanelTab("translation");
+        setTranslationPanel({
+          source: event.source || "",
+          result: "",
+          status: "idle"
+        });
+        return;
+      }
+
+      setTranslationPanel((current) => {
+        if (event.type === "source") {
+          return { ...current, source: event.source || current.source };
+        }
+
+        if (event.type === "loading") {
+          return { ...current, result: "", status: "loading" };
+        }
+
+        if (event.type === "result" || event.type === "error") {
+          return {
+            ...current,
+            result: event.content || "",
+            status: event.type
+          };
+        }
+
+        return current;
+      });
+    });
+  }, []);
 
   useEffect(() => {
     return window.knowledgeBrowser?.wordbook?.onSaved((payload) => {
@@ -5049,7 +5111,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
 
   function restoreThread(thread: AIThread) {
     setActiveThread(thread);
-    setPanelTab("assistant");
+    selectPanelTab("assistant");
   }
 
   return (
@@ -5144,12 +5206,12 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
           <button
             className="text-button"
             type="button"
-            aria-label={aiPanelOpen ? "Close AI panel" : "Open AI panel"}
-            title={aiPanelOpen ? "Close AI panel" : "Open AI panel"}
+            aria-label={aiPanelOpen ? "Close Tools panel" : "Open Tools panel"}
+            title={aiPanelOpen ? "Close Tools panel" : "Open Tools panel"}
             onClick={() => setAiPanelOpen((open) => !open)}
           >
             {aiPanelOpen ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
-            AI
+            Tools
           </button>
         </div>
       </header>
@@ -5185,20 +5247,23 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       </div>
 
       <div className="browser-workspace" data-panel-open={aiPanelOpen}>
-        <aside className="ai-panel" aria-hidden={!aiPanelOpen}>
+        <aside className="ai-panel" aria-label="Tools" aria-hidden={!aiPanelOpen}>
           <div className="ai-panel__header">
-            <Bot size={18} strokeWidth={1.9} />
-            <span>AI Reading Assistant</span>
+            <Wrench size={17} strokeWidth={1.9} />
+            <span>Tools</span>
           </div>
-          <div className="ai-panel__body">
-            <div className="panel-tabs" role="tablist" aria-label="Reading assistant">
-              <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("assistant")}>
+          <div className={panelTab === "translation" ? "ai-panel__body ai-panel__body--translation" : "ai-panel__body"}>
+            <div className="panel-tabs" role="tablist" aria-label="Reading tools">
+              <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("assistant")}>
                 Assistant
               </button>
-              <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("excerpts")}>
+              <button className={panelTab === "translation" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("translation")}>
+                Translation
+              </button>
+              <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("excerpts")}>
                 Excerpts
               </button>
-              <button className={panelTab === "history" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("history")}>
+              <button className={panelTab === "history" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("history")}>
                 History
               </button>
             </div>
@@ -5216,6 +5281,24 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               ) : (
                 <div className="panel-empty">Select text and ask AI.</div>
               )
+            ) : null}
+
+            {panelTab === "translation" ? (
+              <section className="tools-translation" data-state={translationPanel.status} aria-label="Translation">
+                <div className="tools-translation__source">
+                  <p>{translationPanel.source || "在 PDF 中划选文字，然后点击翻译。"}</p>
+                </div>
+                <div className="tools-translation__result" aria-live="polite">
+                  {translationPanel.status === "loading" ? (
+                    <div className="tools-translation__loading" aria-label="Translating">
+                      <i />
+                      <i />
+                      <i />
+                    </div>
+                  ) : null}
+                  {translationPanel.result ? <p>{translationPanel.result}</p> : null}
+                </div>
+              </section>
             ) : null}
 
             {panelTab === "excerpts" ? (
@@ -5247,9 +5330,11 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               </section>
             ) : null}
 
-            <div className="translation-status" role="status" aria-live="polite">
-              {translationStatus}
-            </div>
+            {panelTab !== "translation" ? (
+              <div className="translation-status" role="status" aria-live="polite">
+                {translationStatus}
+              </div>
+            ) : null}
           </div>
         </aside>
       </div>
