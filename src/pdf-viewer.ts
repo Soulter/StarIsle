@@ -34,6 +34,14 @@ type PdfExtractedDocument = {
   extractionNote: string;
 };
 
+type PdfNavigationSnapshot = {
+  pageNumber: number;
+  scrollTop: number;
+  scrollLeft: number;
+  scale: number;
+  fitWidth: boolean;
+};
+
 declare global {
   interface Window {
     __knowledgeSelection?: {
@@ -62,6 +70,7 @@ const pageCountLabel = document.querySelector<HTMLElement>("#pdf-page-count")!;
 const zoomOutButton = document.querySelector<HTMLButtonElement>("#pdf-zoom-out")!;
 const zoomInButton = document.querySelector<HTMLButtonElement>("#pdf-zoom-in")!;
 const fitWidthButton = document.querySelector<HTMLButtonElement>("#pdf-fit-width")!;
+const citationBackButton = document.querySelector<HTMLButtonElement>("#pdf-citation-back")!;
 const eventBus = new EventBus();
 const linkService = new PDFLinkService({ eventBus });
 const pdfViewer = new PDFViewer({
@@ -77,6 +86,7 @@ const pdfViewer = new PDFViewer({
   minDurationToUpdateCanvas: 300
 });
 const pageTextCache = new Map<number, string>();
+const citationNavigationStack: PdfNavigationSnapshot[] = [];
 let pdfDocument: PDFDocumentProxy | null = null;
 let fitWidth = true;
 let activePage = 1;
@@ -148,6 +158,58 @@ function scrollToPage(pageNumber: number) {
   if (!pdfDocument) return;
   pdfViewer.currentPageNumber = Math.min(pdfDocument.numPages, Math.max(1, Math.round(pageNumber)));
 }
+
+function updateCitationBackControl() {
+  const destination = citationNavigationStack.at(-1);
+  citationBackButton.dataset.visible = destination ? "true" : "false";
+  citationBackButton.disabled = !destination;
+  citationBackButton.setAttribute("aria-hidden", destination ? "false" : "true");
+  citationBackButton.setAttribute("aria-label", destination ? `Return to page ${destination.pageNumber}` : "Return to previous position");
+  citationBackButton.title = destination ? `Return to page ${destination.pageNumber}` : "Return to previous position";
+  citationBackButton.textContent = destination ? `← ${destination.pageNumber}` : "←";
+  document.querySelector<HTMLElement>(".pdf-controls__divider--citation")!.dataset.visible = destination ? "true" : "false";
+}
+
+function rememberCitationOrigin() {
+  citationNavigationStack.push({
+    pageNumber: activePage,
+    scrollTop: pagesContainer.scrollTop,
+    scrollLeft: pagesContainer.scrollLeft,
+    scale: pdfViewer.currentScale,
+    fitWidth
+  });
+
+  if (citationNavigationStack.length > 24) citationNavigationStack.shift();
+  updateCitationBackControl();
+}
+
+function restorePreviousCitationPosition() {
+  const destination = citationNavigationStack.pop();
+  if (!destination) return;
+
+  fitWidth = destination.fitWidth;
+  fitWidthButton.dataset.active = destination.fitWidth ? "true" : "false";
+  pagesContainer.dataset.fitWidth = destination.fitWidth ? "true" : "false";
+  pdfViewer.currentScaleValue = String(destination.scale);
+  const behavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+
+  window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+    pagesContainer.scrollTo({
+      top: destination.scrollTop,
+      left: destination.scrollLeft,
+      behavior
+    });
+    updateCitationBackControl();
+  }));
+}
+
+pagesContainer.addEventListener("click", (event) => {
+  const anchor = (event.target as Element).closest<HTMLAnchorElement>(".annotationLayer .linkAnnotation > a");
+  if (anchor?.closest("[data-internal-link]")) rememberCitationOrigin();
+}, true);
+
+citationBackButton.addEventListener("click", restorePreviousCitationPosition);
+updateCitationBackControl();
 
 function selectionPageNumber(selection: Selection) {
   if (selection.rangeCount === 0) return activePage;
