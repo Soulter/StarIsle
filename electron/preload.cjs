@@ -21,6 +21,20 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     list: (limit) => ipcRenderer.invoke("trajectories:list", limit),
     get: (trajectoryId) => ipcRenderer.invoke("trajectories:get", trajectoryId)
   },
+  watch: {
+    getByUrl: (url) => ipcRenderer.invoke("watch:get-by-url", url),
+    watchCurrentPage: () => ipcRenderer.invoke("watch:current-page"),
+    createAgent: (payload) => ipcRenderer.invoke("watch:create-agent", payload),
+    list: () => ipcRenderer.invoke("watch:list"),
+    refresh: () => ipcRenderer.invoke("watch:refresh"),
+    markRead: (itemId) => ipcRenderer.invoke("watch:mark-read", itemId),
+    remove: (watchId) => ipcRenderer.invoke("watch:remove", watchId),
+    onChanged: (listener) => {
+      const wrapped = (_event, payload) => listener(payload);
+      ipcRenderer.on("watch:changed", wrapped);
+      return () => ipcRenderer.removeListener("watch:changed", wrapped);
+    }
+  },
   browser: {
     open: (url) => ipcRenderer.invoke("browser:open", url),
     hide: () => ipcRenderer.invoke("browser:hide"),

@@ -932,7 +932,7 @@ function App() {
           animateBrowserHandoff={Boolean(route.articleId && route.sourcePreviewUrl)}
         />
       ) : route.name === "explore" ? (
-        <ExplorePage />
+        <ExplorePage onOpenUrl={openUrl} />
       ) : (
         <SettingsPage
           wallpaperSettings={wallpaperSettings}
@@ -4625,14 +4625,89 @@ function EmptyCollectionState({ title, body }: { title: string; body: string }) 
   );
 }
 
-function ExplorePage() {
+function relativeExploreTime(value: string) {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "";
+  const elapsed = Math.max(0, Date.now() - timestamp);
+  const minutes = Math.floor(elapsed / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return days < 7 ? `${days}d` : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(timestamp);
+}
+
+function ExplorePage({ onOpenUrl }: { onOpenUrl: (url: string) => void }) {
+  const [snapshot, setSnapshot] = useState<ExploreSnapshot>({ watches: [], items: [] });
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function loadSnapshot(refresh = false) {
+    if (refresh) setRefreshing(true);
+    try {
+      const next = refresh
+        ? await window.knowledgeBrowser?.watch.refresh()
+        : await window.knowledgeBrowser?.watch.list();
+      if (next) setSnapshot(next);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadSnapshot();
+    return window.knowledgeBrowser?.watch.onChanged(() => void loadSnapshot());
+  }, []);
+
+  async function openItem(item: ExploreItem) {
+    setSnapshot((current) => ({
+      ...current,
+      items: current.items.map((candidate) => candidate.id === item.id ? { ...candidate, read: true } : candidate)
+    }));
+    await window.knowledgeBrowser?.watch.markRead(item.id);
+    onOpenUrl(item.url);
+  }
+
   return (
     <section className="explore-page" aria-label="Explore">
       <div className="explore-shell">
-        <header className="collection-header">
-          <h1>Explore</h1>
+        <header className="collection-header explore-header">
+          <div>
+            <h1>Explore</h1>
+            <span>{snapshot.watches.length} watched {snapshot.watches.length === 1 ? "source" : "sources"}</span>
+          </div>
+          <button className="icon-button" type="button" aria-label="Refresh watched sources" title="Refresh" disabled={refreshing} onClick={() => void loadSnapshot(true)}>
+            <RefreshCw size={17} strokeWidth={1.9} className={refreshing ? "explore-refresh-icon explore-refresh-icon--active" : "explore-refresh-icon"} />
+          </button>
         </header>
-        <EmptyCollectionState title="Explore is empty for now." body="Discovery workflows can live here later." />
+        {loading ? (
+          <div className="explore-loading">Checking watched sources...</div>
+        ) : snapshot.items.length === 0 ? (
+          <EmptyCollectionState
+            title={snapshot.watches.length ? "No updates yet." : "Nothing is being watched yet."}
+            body={snapshot.watches.length ? "New posts will appear here after the next check." : "Open a web page in Read and choose Watch."}
+          />
+        ) : (
+          <div className="explore-timeline" aria-label="Watched updates">
+            {snapshot.items.map((item) => (
+              <button className="explore-item" data-read={item.read ? "true" : "false"} type="button" key={item.id} onClick={() => void openItem(item)}>
+                <span className="explore-item__rail" aria-hidden="true"><i /></span>
+                <span className="explore-item__content">
+                  <span className="explore-item__source">
+                    {item.favicon ? <img src={item.favicon} alt="" /> : <Globe2 size={14} strokeWidth={1.8} />}
+                    <span>{item.sourceTitle || item.siteName}</span>
+                    <small>{relativeExploreTime(item.publishedAt || item.discoveredAt)}</small>
+                  </span>
+                  <strong>{item.title}</strong>
+                  {item.summary ? <p>{clipText(item.summary.replace(/<[^>]+>/g, " "), 280)}</p> : null}
+                </span>
+                <ChevronRight size={17} strokeWidth={1.8} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   );
@@ -5328,6 +5403,60 @@ type AssistantRunState = {
   error?: string;
 };
 
+type WatchAgentPrompt = {
+  url: string;
+  title: string;
+  siteName: string;
+  favicon?: string;
+};
+
+function WatchAgentDialog({ probe, intervalHours, busy, error, onIntervalChange, onCancel, onConfirm }: {
+  probe: WatchAgentPrompt;
+  intervalHours: 1 | 3 | 6;
+  busy: boolean;
+  error: string;
+  onIntervalChange: (value: 1 | 3 | 6) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return createPortal(
+    <div className="watch-dialog-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busy) onCancel();
+    }}>
+      <section className="watch-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-dialog-title">
+        <header>
+          <div>
+            <span className="watch-dialog__eyebrow">AI monitor</span>
+            <h2 id="watch-dialog-title">Watch {probe.siteName}</h2>
+            <p>No RSS feed was found. StarIsle can build a small DOM monitor for this page.</p>
+          </div>
+          <button className="icon-button" type="button" aria-label="Close" title="Close" disabled={busy} onClick={onCancel}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+        <div className="watch-dialog__interval">
+          <label>Check for updates</label>
+          <div role="radiogroup" aria-label="Watch interval">
+            {([1, 3, 6] as const).map((hours) => (
+              <button type="button" role="radio" aria-checked={intervalHours === hours} key={hours} onClick={() => onIntervalChange(hours)}>
+                {hours}h
+              </button>
+            ))}
+          </div>
+        </div>
+        {error ? <p className="watch-dialog__error">{error}</p> : null}
+        <footer>
+          <button className="watch-dialog__cancel" type="button" disabled={busy} onClick={onCancel}>Cancel</button>
+          <button className="watch-dialog__confirm" type="button" disabled={busy} onClick={onConfirm}>
+            {busy ? "Building monitor..." : "Build monitor"}
+          </button>
+        </footer>
+      </section>
+    </div>,
+    document.body
+  );
+}
+
 function AssistantDisclosure({
   icon,
   label,
@@ -5416,6 +5545,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [currentDocumentType, setCurrentDocumentType] = useState<"web" | "pdf">(() => inferRecentDocumentType(initialUrl));
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>("assistant");
   const [translationPanel, setTranslationPanel] = useState<TranslationPanelState>({
@@ -5434,6 +5564,11 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const [artifactsSnapshot, setArtifactsSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
   const [collectSnapshotEffect, setCollectSnapshotEffect] = useState<CollectSnapshotEffect | null>(null);
+  const [watchState, setWatchState] = useState<"idle" | "checking" | "watched" | "error">("idle");
+  const [watchAgentPrompt, setWatchAgentPrompt] = useState<WatchAgentPrompt | null>(null);
+  const [watchIntervalHours, setWatchIntervalHours] = useState<1 | 3 | 6>(3);
+  const [watchAgentError, setWatchAgentError] = useState("");
+  const [watchAgentBusy, setWatchAgentBusy] = useState(false);
   const collectEffectTimerRef = useRef<number | null>(null);
   const collectEffectMountedRef = useRef(true);
   const browserHandoffRef = useRef(false);
@@ -5498,6 +5633,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       setCanGoBack(state.canGoBack);
       setCanGoForward(state.canGoForward);
       setIsLoading(state.isLoading);
+      setCurrentDocumentType(state.documentType || inferRecentDocumentType(state.url || currentUrl));
     });
   }, []);
 
@@ -5512,7 +5648,22 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     setAssistantRun(null);
     setCollectState("idle");
     setCollectedArticleId("");
+    setWatchAgentPrompt(null);
+    setWatchAgentError("");
+    setWatchState("idle");
+    if (inferRecentDocumentType(currentUrl) === "web") {
+      void window.knowledgeBrowser?.watch.getByUrl(currentUrl).then((watch) => {
+        setWatchState(watch ? "watched" : "idle");
+      });
+    }
   }, [currentUrl]);
+
+  useEffect(() => {
+    return window.knowledgeBrowser?.watch.onChanged(() => {
+      if (currentDocumentType !== "web") return;
+      void window.knowledgeBrowser?.watch.getByUrl(currentUrl).then((watch) => setWatchState(watch ? "watched" : "idle"));
+    });
+  }, [currentDocumentType, currentUrl]);
 
   useEffect(() => {
     if (artifactsSnapshot?.currentArticleIsIndexing) {
@@ -5824,6 +5975,55 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     void collectCurrentArticle();
   }
 
+  async function handleWatchButtonClick() {
+    if (watchState === "checking" || watchState === "watched" || currentDocumentType === "pdf") return;
+    setWatchState("checking");
+    setWatchAgentError("");
+    onShowNotice("Looking for a feed...");
+
+    try {
+      const result = await window.knowledgeBrowser?.watch.watchCurrentPage();
+      if (!result) throw new Error("WATCH_UNAVAILABLE");
+      if (result.status === "needs-agent") {
+        setWatchState("idle");
+        setWatchAgentPrompt(result.probe);
+        onShowNotice("");
+        return;
+      }
+      setWatchState("watched");
+      onShowNotice("Watching this source.");
+    } catch (error) {
+      setWatchState("error");
+      const message = error instanceof Error ? error.message : "Could not watch this page.";
+      onShowNotice(message.includes("OPENAI_KEY_MISSING") ? "Add an OpenAI key in Settings first." : "Could not watch this page.");
+    }
+    window.setTimeout(() => onShowNotice(""), 2200);
+  }
+
+  async function buildAgentWatch() {
+    if (!watchAgentPrompt || watchAgentBusy) return;
+    setWatchAgentBusy(true);
+    setWatchAgentError("");
+    try {
+      await window.knowledgeBrowser?.watch.createAgent({
+        url: watchAgentPrompt.url,
+        intervalHours: watchIntervalHours
+      });
+      setWatchAgentPrompt(null);
+      setWatchState("watched");
+      onShowNotice("AI monitor created.");
+      window.setTimeout(() => onShowNotice(""), 2200);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "WATCH_AGENT_FAILED";
+      setWatchAgentError(message.includes("OPENAI_KEY_MISSING")
+        ? "Add an OpenAI key in Settings, then try again."
+        : "The page structure could not be monitored reliably.");
+      setWatchState("error");
+    } finally {
+      setWatchAgentBusy(false);
+    }
+  }
+
   function removeAssistantAnnotation(annotationId: string) {
     setAssistantAnnotations((current) => current.filter((annotation) => annotation.id !== annotationId));
   }
@@ -5961,19 +6161,20 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               </span>
             ) : null}
           </button>
-          <button
-            className="text-button"
-            type="button"
-            aria-label="Watch"
-            title="Watch"
-            onClick={() => {
-              onShowNotice("Watch List coming soon.");
-              window.setTimeout(() => onShowNotice(""), 2200);
-            }}
-          >
-            <ShieldPlus size={17} strokeWidth={1.9} />
-            Watch
-          </button>
+          {currentDocumentType === "web" ? (
+            <button
+              className="text-button text-button--watch"
+              type="button"
+              data-state={watchState}
+              disabled={watchState === "checking"}
+              aria-label={watchState === "watched" ? "Watching this source" : "Watch this source"}
+              title={watchState === "watched" ? "Watching" : "Watch for updates"}
+              onClick={() => void handleWatchButtonClick()}
+            >
+              {watchState === "watched" ? <Check size={17} strokeWidth={2} /> : <ShieldPlus size={17} strokeWidth={1.9} />}
+              {watchState === "checking" ? "Checking" : watchState === "watched" ? "Watching" : "Watch"}
+            </button>
+          ) : null}
           <button
             className="text-button"
             type="button"
@@ -6016,6 +6217,23 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       <div className="browser-notice" role="status" aria-live="polite">
         {notice}
       </div>
+
+      {watchAgentPrompt ? (
+        <WatchAgentDialog
+          probe={watchAgentPrompt}
+          intervalHours={watchIntervalHours}
+          busy={watchAgentBusy}
+          error={watchAgentError}
+          onIntervalChange={setWatchIntervalHours}
+          onCancel={() => {
+            if (watchAgentBusy) return;
+            setWatchAgentPrompt(null);
+            setWatchAgentError("");
+            setWatchState("idle");
+          }}
+          onConfirm={() => void buildAgentWatch()}
+        />
+      ) : null}
 
       <div className="browser-workspace" data-panel-open={aiPanelOpen}>
         <aside className="ai-panel" aria-label="Tools" aria-hidden={!aiPanelOpen}>

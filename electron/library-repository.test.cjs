@@ -67,4 +67,28 @@ test("finds reusable entities and deduplicates persisted relations", async (cont
   assert.equal(relations.length, 1);
   assert.deepEqual(relations[0].articleIds.sort(), ["article_one", "article_two"]);
   assert.equal(relations[0].strength, 0.9);
+
+  const watch = await repository.upsertWatch({
+    id: "watch_example",
+    url: "https://example.com",
+    title: "Example",
+    mode: "rss",
+    feedUrl: "https://example.com/feed.xml",
+    intervalHours: 3,
+    enabled: true
+  });
+  assert.equal((await repository.readWatches())[0].id, watch.id);
+  await repository.upsertExploreItems([{
+    id: "explore_entry",
+    watchId: watch.id,
+    url: "https://example.com/post",
+    title: "Post",
+    publishedAt: "2026-01-01T00:00:00.000Z",
+    discoveredAt: "2026-01-01T00:00:00.000Z",
+    read: false
+  }]);
+  assert.equal((await repository.readExploreItems()).length, 1);
+  await repository.markExploreItemRead("explore_entry");
+  assert.equal((await repository.readExploreItems())[0].read, true);
+  assert.equal(await repository.removeWatch(watch.id), true);
 });

@@ -7,6 +7,7 @@ const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { createLibraryRepository, normalizeEntityIdentity } = require("./library-repository.cjs");
+const { normalizeFeedDate, parseWatchFeed } = require("./watch-feed.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -96,6 +97,8 @@ let libraryRepository = null;
 let libraryWatcher = null;
 let libraryRefreshTimer = null;
 let activeBrowserDocument = { kind: "web", sourceUrl: "" };
+let watchSchedulerTimer = null;
+let watchScanRunning = false;
 
 function syncBrowserVisibility() {
   if (browserView && !browserView.webContents.isDestroyed()) {
@@ -7258,6 +7261,344 @@ function createMainWindow() {
   }
 }
 
+const WATCH_INTERVAL_OPTIONS = new Set([1, 3, 6]);
+function asArray(value) {
+  if (Array.isArray(value)) return value;
+  return value === undefined || value === null ? [] : [value];
+}
+
+function absoluteHttpUrl(value, baseUrl) {
+  try {
+    const url = new URL(String(value || "").trim(), baseUrl);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : "";
+  } catch {
+    return "";
+  }
+}
+
+async function fetchWatchFeed(feedUrl) {
+  const browserSession = browserView && !browserView.webContents.isDestroyed()
+    ? browserView.webContents.session
+    : session.fromPartition("persist:knowledge-browser");
+  const response = await browserSession.fetch(feedUrl, {
+    headers: { Accept: "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, application/json;q=0.9, */*;q=0.2" },
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!response.ok) throw new Error(`WATCH_FEED_REQUEST_FAILED:${response.status}`);
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > 5 * 1024 * 1024) throw new Error("WATCH_FEED_TOO_LARGE");
+  const raw = await response.text();
+  if (raw.length > 5 * 1024 * 1024) throw new Error("WATCH_FEED_TOO_LARGE");
+  const parsed = parseWatchFeed(raw, feedUrl, response.headers.get("content-type") || "");
+  if (parsed.entries.length === 0) throw new Error("WATCH_FEED_HAS_NO_ENTRIES");
+  return parsed;
+}
+
+async function collectCurrentWatchProbe() {
+  const sourceUrl = getCurrentBrowserSourceUrl();
+  if (!sourceUrl || activeBrowserDocument.kind === "pdf" || !browserView || browserView.webContents.isDestroyed()) {
+    throw new Error("WATCH_WEB_PAGE_REQUIRED");
+  }
+
+  return browserView.webContents.executeJavaScript(`(() => {
+    const absolute = (value) => { try { return new URL(value, location.href).href; } catch { return ""; } };
+    const feedLinks = Array.from(document.querySelectorAll('link[rel~="alternate"]'))
+      .filter((link) => /rss|atom|feed|json/i.test((link.type || "") + " " + (link.title || "")))
+      .map((link) => ({ href: absolute(link.href), type: link.type || "", title: link.title || "" }))
+      .filter((link) => link.href);
+    const selectors = [
+      "article",
+      "main article",
+      "[class*=post]",
+      "[class*=article]",
+      "[class*=entry]",
+      "[class*=story]",
+      "[class*=item]"
+    ];
+    const extractionCandidates = selectors.map((selector) => {
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(selector)).slice(0, 40); } catch {}
+      const examples = nodes.slice(0, 4).map((node) => {
+        const link = node.querySelector("h1 a, h2 a, h3 a, h4 a, a[href]");
+        const titleNode = node.querySelector("h1, h2, h3, h4, [class*=title]") || link;
+        const summaryNode = node.querySelector("p, [class*=summary], [class*=description], [class*=excerpt]");
+        const dateNode = node.querySelector("time, [class*=date], [class*=time]");
+        return {
+          title: (titleNode?.textContent || "").trim().slice(0, 180),
+          url: absolute(link?.getAttribute("href") || ""),
+          summary: (summaryNode?.textContent || "").trim().slice(0, 240),
+          date: (dateNode?.getAttribute("datetime") || dateNode?.textContent || "").trim().slice(0, 80)
+        };
+      }).filter((item) => item.title && item.url);
+      return { selector, count: nodes.length, examples };
+    }).filter((candidate) => candidate.count >= 2 && candidate.examples.length >= 2);
+    const favicon = document.querySelector('link[rel~="icon"]')?.href || "";
+    return {
+      url: location.href,
+      title: document.title || location.hostname,
+      siteName: location.hostname.replace(/^www\./, ""),
+      favicon: absolute(favicon),
+      feedLinks,
+      extractionCandidates
+    };
+  })()`);
+}
+
+function commonFeedCandidates(pageUrl) {
+  try {
+    const url = new URL(pageUrl);
+    return ["/feed", "/feed.xml", "/rss", "/rss.xml", "/atom.xml", "/index.xml"]
+      .map((pathname) => new URL(pathname, url.origin).toString());
+  } catch {
+    return [];
+  }
+}
+
+async function discoverWatchFeed(probe) {
+  const candidates = Array.from(new Set([
+    ...asArray(probe.feedLinks).map((link) => link.href),
+    ...commonFeedCandidates(probe.url)
+  ].filter(Boolean))).slice(0, 12);
+
+  if (candidates.length === 0) return null;
+  try {
+    return await Promise.any(candidates.map(async (feedUrl) => ({
+      feedUrl,
+      feed: await fetchWatchFeed(feedUrl)
+    })));
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonObject(text) {
+  const source = String(text || "").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const start = source.indexOf("{");
+  const end = source.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("WATCH_AGENT_JSON_INVALID");
+  return JSON.parse(source.slice(start, end + 1));
+}
+
+function normalizeWatchRecipe(value, probe) {
+  const allowedItemSelectors = new Set(asArray(probe.extractionCandidates).map((candidate) => candidate.selector));
+  const itemSelector = String(value?.itemSelector || "").trim();
+  if (!allowedItemSelectors.has(itemSelector)) throw new Error("WATCH_AGENT_ITEM_SELECTOR_INVALID");
+  const normalizeSelector = (selector, fallback) => String(selector || fallback).trim().slice(0, 240);
+  return {
+    itemSelector,
+    titleSelector: normalizeSelector(value.titleSelector, "h1, h2, h3, h4, [class*=title]"),
+    linkSelector: normalizeSelector(value.linkSelector, "h1 a, h2 a, h3 a, h4 a, a[href]"),
+    summarySelector: normalizeSelector(value.summarySelector, "p, [class*=summary], [class*=description], [class*=excerpt]"),
+    dateSelector: normalizeSelector(value.dateSelector, "time, [class*=date], [class*=time]")
+  };
+}
+
+function compileWatchScript(recipe) {
+  return `(() => {
+    const absolute = (value) => { try { return new URL(value, location.href).href; } catch { return ""; } };
+    const text = (node) => (node?.textContent || "").replace(/\\s+/g, " ").trim();
+    return Array.from(document.querySelectorAll(${JSON.stringify(recipe.itemSelector)})).slice(0, 80).map((item) => {
+      const titleNode = item.querySelector(${JSON.stringify(recipe.titleSelector)});
+      const linkNode = item.querySelector(${JSON.stringify(recipe.linkSelector)});
+      const summaryNode = item.querySelector(${JSON.stringify(recipe.summarySelector)});
+      const dateNode = item.querySelector(${JSON.stringify(recipe.dateSelector)});
+      return {
+        title: text(titleNode || linkNode).slice(0, 300),
+        url: absolute(linkNode?.getAttribute("href") || ""),
+        summary: text(summaryNode).slice(0, 1200),
+        publishedAt: (dateNode?.getAttribute("datetime") || text(dateNode)).slice(0, 120)
+      };
+    }).filter((entry) => entry.title && entry.url);
+  })()`;
+}
+
+async function createAgentWatchRecipe(probe) {
+  if (!probe.extractionCandidates?.length) throw new Error("WATCH_AGENT_NO_REPEATABLE_ITEMS");
+  const response = await callOpenAIChat([
+    {
+      role: "system",
+      content: [
+        "You configure a safe DOM monitor for a web page.",
+        "Choose exactly one supplied item selector and provide relative CSS selectors for title, link, summary, and date.",
+        "Do not write JavaScript. Return only a JSON object with itemSelector, titleSelector, linkSelector, summarySelector, and dateSelector.",
+        "Prefer selectors that capture real update/article rows and avoid navigation, sidebars, comments, and unrelated cards."
+      ].join(" ")
+    },
+    {
+      role: "user",
+      content: JSON.stringify({ page: { url: probe.url, title: probe.title }, candidates: probe.extractionCandidates })
+    }
+  ]);
+  return normalizeWatchRecipe(parseJsonObject(response), probe);
+}
+
+async function extractAgentWatchEntries(watch, useCurrentPage = false) {
+  if (useCurrentPage && browserView && !browserView.webContents.isDestroyed() && normalizeArticleUrl(getCurrentBrowserSourceUrl()) === normalizeArticleUrl(watch.url)) {
+    return browserView.webContents.executeJavaScript(watch.script);
+  }
+
+  const worker = new BrowserWindow({
+    show: false,
+    width: 1200,
+    height: 900,
+    webPreferences: {
+      partition: "persist:knowledge-browser",
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  worker.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+
+  try {
+    await Promise.race([
+      worker.loadURL(watch.url),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("WATCH_AGENT_LOAD_TIMEOUT")), 20000))
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    return await worker.webContents.executeJavaScript(watch.script);
+  } finally {
+    if (!worker.isDestroyed()) worker.destroy();
+  }
+}
+
+function watchIntervalHours(value) {
+  const interval = Number(value);
+  return WATCH_INTERVAL_OPTIONS.has(interval) ? interval : 3;
+}
+
+function nextWatchCheck(intervalHours) {
+  return new Date(Date.now() + watchIntervalHours(intervalHours) * 60 * 60 * 1000).toISOString();
+}
+
+function exploreItemsFromEntries(watch, entries) {
+  const discoveredAt = new Date().toISOString();
+  return asArray(entries).slice(0, 80).map((entry) => {
+    const url = absoluteHttpUrl(entry.url, watch.url);
+    const title = truncatePayloadText(entry.title, 300).trim();
+    if (!url || !title) return null;
+    const publishedAt = normalizeFeedDate(entry.publishedAt) || discoveredAt;
+    const sourceId = truncatePayloadText(entry.id, 500) || normalizeArticleUrl(url) || `${title}\n${publishedAt}`;
+    return {
+      id: `explore_${hashText(`${watch.id}\n${sourceId}`).slice(0, 24)}`,
+      watchId: watch.id,
+      url,
+      title,
+      summary: truncatePayloadText(entry.summary, 1200),
+      publishedAt,
+      discoveredAt,
+      sourceTitle: watch.title,
+      sourceUrl: watch.url,
+      siteName: watch.siteName,
+      favicon: watch.favicon,
+      read: false
+    };
+  }).filter(Boolean);
+}
+
+async function pollWatch(watch, { useCurrentPage = false } = {}) {
+  const repository = getLibraryRepository();
+  try {
+    const entries = watch.mode === "rss"
+      ? (await fetchWatchFeed(watch.feedUrl)).entries
+      : await extractAgentWatchEntries(watch, useCurrentPage);
+    const items = exploreItemsFromEntries(watch, entries);
+    await repository.upsertExploreItems(items);
+    const updatedWatch = await repository.upsertWatch({
+      ...watch,
+      lastCheckedAt: new Date().toISOString(),
+      nextCheckAt: nextWatchCheck(watch.intervalHours),
+      lastError: "",
+      itemCount: items.length,
+      enabled: true
+    });
+    mainWindow?.webContents.send("watch:changed", { watchId: watch.id, itemCount: items.length });
+    return updatedWatch;
+  } catch (error) {
+    const updatedWatch = await repository.upsertWatch({
+      ...watch,
+      lastCheckedAt: new Date().toISOString(),
+      nextCheckAt: nextWatchCheck(watch.intervalHours),
+      lastError: error instanceof Error ? error.message : "WATCH_POLL_FAILED"
+    });
+    mainWindow?.webContents.send("watch:changed", { watchId: watch.id, error: updatedWatch.lastError });
+    return updatedWatch;
+  }
+}
+
+async function watchCurrentPage() {
+  const repository = getLibraryRepository();
+  const probe = await collectCurrentWatchProbe();
+  const existing = (await repository.readWatches()).find((watch) => normalizeArticleUrl(watch.url) === normalizeArticleUrl(probe.url));
+  if (existing?.enabled) return { status: "watched", watch: existing };
+  const discovered = await discoverWatchFeed(probe);
+  if (!discovered) return { status: "needs-agent", probe: { url: probe.url, title: probe.title, siteName: probe.siteName, favicon: probe.favicon } };
+  const watch = await repository.upsertWatch({
+    id: existing?.id || `watch_${hashText(normalizeArticleUrl(probe.url)).slice(0, 24)}`,
+    url: probe.url,
+    title: discovered.feed.title || probe.title,
+    siteName: probe.siteName,
+    favicon: probe.favicon,
+    mode: "rss",
+    feedUrl: discovered.feedUrl,
+    intervalHours: 3,
+    enabled: true,
+    nextCheckAt: new Date().toISOString()
+  });
+  return { status: "watched", watch: await pollWatch(watch) };
+}
+
+async function createAgentWatch(payload = {}) {
+  const probe = await collectCurrentWatchProbe();
+  if (normalizeArticleUrl(payload.url) !== normalizeArticleUrl(probe.url)) throw new Error("WATCH_PAGE_CHANGED");
+  const recipe = await createAgentWatchRecipe(probe);
+  const script = compileWatchScript(recipe);
+  const previewEntries = await browserView.webContents.executeJavaScript(script);
+  if (!Array.isArray(previewEntries) || previewEntries.length < 2) throw new Error("WATCH_AGENT_RULE_DID_NOT_MATCH");
+  const repository = getLibraryRepository();
+  const existing = (await repository.readWatches()).find((watch) => normalizeArticleUrl(watch.url) === normalizeArticleUrl(probe.url));
+  const watch = await repository.upsertWatch({
+    id: existing?.id || `watch_${hashText(normalizeArticleUrl(probe.url)).slice(0, 24)}`,
+    url: probe.url,
+    title: probe.title,
+    siteName: probe.siteName,
+    favicon: probe.favicon,
+    mode: "agent",
+    recipe,
+    script,
+    intervalHours: watchIntervalHours(payload.intervalHours),
+    enabled: true,
+    nextCheckAt: new Date().toISOString()
+  });
+  return { status: "watched", watch: await pollWatch(watch, { useCurrentPage: true }) };
+}
+
+async function refreshDueWatches(force = false) {
+  if (watchScanRunning) return;
+  watchScanRunning = true;
+  try {
+    const watches = await getLibraryRepository().readWatches();
+    const now = Date.now();
+    for (const watch of watches) {
+      if (!watch.enabled) continue;
+      const dueAt = Date.parse(watch.nextCheckAt || 0);
+      if (force || !Number.isFinite(dueAt) || dueAt <= now) await pollWatch(watch);
+    }
+  } finally {
+    watchScanRunning = false;
+  }
+}
+
+function startWatchScheduler() {
+  if (watchSchedulerTimer) return;
+  const scan = async () => {
+    await refreshDueWatches().catch(() => undefined);
+    watchSchedulerTimer = setTimeout(scan, 60_000);
+  };
+  watchSchedulerTimer = setTimeout(scan, 5000);
+}
+
 function registerArticleImageProtocol() {
   protocol.handle(ARTICLE_IMAGE_PROTOCOL, async (request) => {
     try {
@@ -7300,6 +7641,47 @@ function registerArticleImageProtocol() {
     }
   });
 }
+
+ipcMain.handle("watch:get-by-url", async (_event, url) => {
+  const normalizedUrl = normalizeArticleUrl(url);
+  return (await getLibraryRepository().readWatches())
+    .find((watch) => watch.enabled && normalizeArticleUrl(watch.url) === normalizedUrl) || null;
+});
+
+ipcMain.handle("watch:current-page", async () => watchCurrentPage());
+
+ipcMain.handle("watch:create-agent", async (_event, payload = {}) => createAgentWatch(payload));
+
+ipcMain.handle("watch:list", async () => {
+  const repository = getLibraryRepository();
+  const [watches, items] = await Promise.all([
+    repository.readWatches(),
+    repository.readExploreItems()
+  ]);
+  return {
+    watches: watches.filter((watch) => watch.enabled),
+    items: items.sort((left, right) => Date.parse(right.publishedAt || right.discoveredAt || 0) - Date.parse(left.publishedAt || left.discoveredAt || 0))
+  };
+});
+
+ipcMain.handle("watch:refresh", async () => {
+  await refreshDueWatches(true);
+  const repository = getLibraryRepository();
+  return {
+    watches: (await repository.readWatches()).filter((watch) => watch.enabled),
+    items: await repository.readExploreItems()
+  };
+});
+
+ipcMain.handle("watch:mark-read", async (_event, itemId) => {
+  return getLibraryRepository().markExploreItemRead(truncatePayloadText(itemId, 180));
+});
+
+ipcMain.handle("watch:remove", async (_event, watchId) => {
+  const removed = await getLibraryRepository().removeWatch(truncatePayloadText(watchId, 180));
+  mainWindow?.webContents.send("watch:changed", { watchId, removed });
+  return { removed };
+});
 
 ipcMain.handle("browser:open", async (_event, url) => {
   const view = createBrowserView();
@@ -8537,6 +8919,7 @@ app.whenReady().then(() => {
   registerArticleImageProtocol();
   createMainWindow();
   void startLibraryWatcher();
+  startWatchScheduler();
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -8552,6 +8935,11 @@ app.on("before-quit", () => {
   if (libraryRefreshTimer) {
     clearTimeout(libraryRefreshTimer);
     libraryRefreshTimer = null;
+  }
+
+  if (watchSchedulerTimer) {
+    clearTimeout(watchSchedulerTimer);
+    watchSchedulerTimer = null;
   }
 });
 

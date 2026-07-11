@@ -245,6 +245,44 @@ declare global {
     edges: KnowledgeGraphEdge[];
   };
 
+  type WatchSubscription = {
+    id: string;
+    url: string;
+    title: string;
+    siteName: string;
+    favicon?: string;
+    mode: "rss" | "agent";
+    feedUrl?: string;
+    intervalHours: 1 | 3 | 6;
+    enabled: boolean;
+    lastCheckedAt?: string;
+    nextCheckAt?: string;
+    lastError?: string;
+    itemCount?: number;
+    createdAt: string;
+    updatedAt: string;
+  };
+
+  type ExploreItem = {
+    id: string;
+    watchId: string;
+    url: string;
+    title: string;
+    summary?: string;
+    publishedAt: string;
+    discoveredAt: string;
+    sourceTitle: string;
+    sourceUrl: string;
+    siteName: string;
+    favicon?: string;
+    read: boolean;
+  };
+
+  type ExploreSnapshot = {
+    watches: WatchSubscription[];
+    items: ExploreItem[];
+  };
+
   type ArticleDetail = {
     article: Article;
     isIndexing: boolean;
@@ -394,6 +432,16 @@ declare global {
       trajectories: {
         list: (limit?: number) => Promise<TrajectorySummary[]>;
         get: (trajectoryId: string) => Promise<AgentTrajectory | null>;
+      };
+      watch: {
+        getByUrl: (url: string) => Promise<WatchSubscription | null>;
+        watchCurrentPage: () => Promise<{ status: "watched"; watch: WatchSubscription } | { status: "needs-agent"; probe: { url: string; title: string; siteName: string; favicon?: string } }>;
+        createAgent: (payload: { url: string; intervalHours: 1 | 3 | 6 }) => Promise<{ status: "watched"; watch: WatchSubscription }>;
+        list: () => Promise<ExploreSnapshot>;
+        refresh: () => Promise<ExploreSnapshot>;
+        markRead: (itemId: string) => Promise<ExploreItem | null>;
+        remove: (watchId: string) => Promise<{ removed: boolean }>;
+        onChanged: (listener: (payload: { watchId?: string; itemCount?: number; error?: string; removed?: boolean }) => void) => () => void;
       };
       browser: {
         open: (url: string) => Promise<void>;

@@ -396,6 +396,12 @@ function createLibraryRepository(getRootPath) {
       fs.writeFile(path.join(getRoot(), "relations.json"), "{\n  \"version\": 1,\n  \"relations\": []\n}\n", { flag: "wx" }).catch((error) => {
         if (error?.code !== "EEXIST") throw error;
       }),
+      fs.writeFile(path.join(getRoot(), "watches.json"), "{\n  \"version\": 1,\n  \"watches\": []\n}\n", { flag: "wx" }).catch((error) => {
+        if (error?.code !== "EEXIST") throw error;
+      }),
+      fs.writeFile(path.join(getRoot(), "explore.json"), "{\n  \"version\": 1,\n  \"items\": []\n}\n", { flag: "wx" }).catch((error) => {
+        if (error?.code !== "EEXIST") throw error;
+      }),
       fs.writeFile(path.join(getRoot(), "indexing-log.jsonl"), "", { flag: "wx" }).catch((error) => {
         if (error?.code !== "EEXIST") throw error;
       })
@@ -517,6 +523,77 @@ function createLibraryRepository(getRootPath) {
 
     await atomicWriteJson(path.join(getRoot(), "relations.json"), { version: 1, relations });
     return changedRelations;
+  }
+
+  async function readWatches() {
+    await ensureLibrary();
+    const data = await readJson(path.join(getRoot(), "watches.json"), { version: 1, watches: [] });
+    return Array.isArray(data?.watches) ? data.watches : [];
+  }
+
+  async function upsertWatch(input) {
+    const watches = await readWatches();
+    const now = new Date().toISOString();
+    const id = safeId(input.id, "watch");
+    const index = watches.findIndex((watch) => watch.id === id);
+    const watch = {
+      ...(index >= 0 ? watches[index] : {}),
+      ...input,
+      id,
+      createdAt: index >= 0 ? watches[index].createdAt : input.createdAt || now,
+      updatedAt: now
+    };
+
+    if (index >= 0) watches[index] = watch;
+    else watches.push(watch);
+    await atomicWriteJson(path.join(getRoot(), "watches.json"), { version: 1, watches });
+    return watch;
+  }
+
+  async function removeWatch(watchId) {
+    const watches = await readWatches();
+    const id = safeId(watchId, "watch");
+    const nextWatches = watches.filter((watch) => watch.id !== id);
+    await atomicWriteJson(path.join(getRoot(), "watches.json"), { version: 1, watches: nextWatches });
+    return watches.length !== nextWatches.length;
+  }
+
+  async function readExploreItems() {
+    await ensureLibrary();
+    const data = await readJson(path.join(getRoot(), "explore.json"), { version: 1, items: [] });
+    return Array.isArray(data?.items) ? data.items : [];
+  }
+
+  async function upsertExploreItems(inputs) {
+    const items = await readExploreItems();
+    const byId = new Map(items.map((item) => [item.id, item]));
+
+    for (const input of Array.isArray(inputs) ? inputs : []) {
+      const id = safeId(input.id, "explore");
+      const existing = byId.get(id);
+      byId.set(id, {
+        ...(existing || {}),
+        ...input,
+        id,
+        read: existing?.read === true || input.read === true
+      });
+    }
+
+    const nextItems = Array.from(byId.values())
+      .sort((left, right) => Date.parse(right.publishedAt || right.discoveredAt || 0) - Date.parse(left.publishedAt || left.discoveredAt || 0))
+      .slice(0, 2000);
+    await atomicWriteJson(path.join(getRoot(), "explore.json"), { version: 1, items: nextItems });
+    return nextItems;
+  }
+
+  async function markExploreItemRead(itemId) {
+    const items = await readExploreItems();
+    const id = safeId(itemId, "explore");
+    const item = items.find((candidate) => candidate.id === id);
+    if (!item) return null;
+    item.read = true;
+    await atomicWriteJson(path.join(getRoot(), "explore.json"), { version: 1, items });
+    return item;
   }
 
   function resolveEntity(entities, entityId) {
@@ -910,6 +987,12 @@ function createLibraryRepository(getRootPath) {
     resolveEntity,
     readEntityRelations,
     upsertEntityRelations,
+    readWatches,
+    upsertWatch,
+    removeWatch,
+    readExploreItems,
+    upsertExploreItems,
+    markExploreItemRead,
     readStore,
     writeStore,
     upsertEntity,
