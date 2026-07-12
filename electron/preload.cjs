@@ -20,6 +20,9 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     updateMarkdown: (entityId, markdown) => ipcRenderer.invoke("entities:update-markdown", entityId, markdown),
     updateTitle: (entityId, title) => ipcRenderer.invoke("entities:update-title", entityId, title)
   },
+  entityExplore: {
+    run: (payload) => ipcRenderer.invoke("entity-explore:run", payload)
+  },
   trajectories: {
     list: (limit) => ipcRenderer.invoke("trajectories:list", limit),
     get: (trajectoryId) => ipcRenderer.invoke("trajectories:get", trajectoryId)

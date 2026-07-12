@@ -249,6 +249,21 @@ declare global {
     edges: KnowledgeGraphEdge[];
   };
 
+  type EntityExploreArticle = {
+    id: string;
+    title: string;
+    url: string;
+    source: string;
+    publishedAt?: string;
+    reason: string;
+  };
+
+  type EntityExploreResponse = {
+    entityId: string;
+    entityName: string;
+    articles: EntityExploreArticle[];
+  };
+
   type WatchSubscription = {
     id: string;
     url: string;
@@ -458,6 +473,17 @@ declare global {
           id: string;
           title: string;
         }>;
+      };
+      entityExplore: {
+        run: (payload: {
+          entityId: string;
+          name: string;
+          type?: string;
+          aliases?: string[];
+          markdown?: string;
+          instruction?: string;
+          excludeUrls?: string[];
+        }) => Promise<EntityExploreResponse>;
       };
       trajectories: {
         list: (limit?: number) => Promise<TrajectorySummary[]>;

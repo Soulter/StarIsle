@@ -2290,6 +2290,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
               data={snapshot?.knowledgeGraph || { nodes: [], edges: [] }}
               articles={articles}
               onOpenArticle={openGraphArticle}
+              onOpenUrl={onOpenUrl}
             />
           ) : null}
 
@@ -4559,11 +4560,13 @@ type EntityPanelConnection = {
   meta?: string;
 };
 
-function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, className = "" }: {
+function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, onExplore, exploring = false, className = "" }: {
   entity: EntityPanelModel;
   connections: EntityPanelConnection[];
   onClose: () => void;
   onOpenArticle: (articleId: string) => void;
+  onExplore?: () => void;
+  exploring?: boolean;
   className?: string;
 }) {
   const aliases = entity.aliases.filter((alias) => alias.trim() && alias.trim().toLocaleLowerCase() !== entity.name.trim().toLocaleLowerCase());
@@ -4574,19 +4577,40 @@ function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, classN
         <X size={16} strokeWidth={1.9} />
       </button>
       <div className="knowledge-graph__node-kind">{entity.type}</div>
-      <div className="knowledge-graph__entity-title" data-has-aliases={aliases.length > 0 ? "true" : "false"}>
-        <h2>
-          <span tabIndex={aliases.length > 0 ? 0 : undefined} aria-describedby={aliases.length > 0 ? `entity-alias-history-${entity.id}` : undefined}>
-            {entity.name}
-          </span>
-        </h2>
-        {aliases.length > 0 ? (
-          <div className="knowledge-graph__alias-history" id={`entity-alias-history-${entity.id}`} role="tooltip">
-            <strong>Also known as</strong>
-            <ul>
-              {aliases.map((alias) => <li key={alias}>{alias}</li>)}
-            </ul>
-          </div>
+      <div className="knowledge-graph__entity-heading">
+        <div className="knowledge-graph__entity-title" data-has-aliases={aliases.length > 0 ? "true" : "false"}>
+          <h2>
+            <span tabIndex={aliases.length > 0 ? 0 : undefined} aria-describedby={aliases.length > 0 ? `entity-alias-history-${entity.id}` : undefined}>
+              {entity.name}
+            </span>
+          </h2>
+          {aliases.length > 0 ? (
+            <div className="knowledge-graph__alias-history" id={`entity-alias-history-${entity.id}`} role="tooltip">
+              <strong>Also known as</strong>
+              <ul>
+                {aliases.map((alias) => <li key={alias}>{alias}</li>)}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+        {onExplore ? (
+          <button
+            className="text-button text-button--collect knowledge-graph__entity-explore"
+            type="button"
+            data-state={exploring ? "exploring" : "idle"}
+            disabled={exploring}
+            aria-label={`Explore articles related to ${entity.name}`}
+            onClick={onExplore}
+          >
+            {exploring ? (
+              <span className="collecting-dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+            ) : <Sparkles size={17} strokeWidth={1.9} aria-hidden="true" />}
+            {exploring ? "Exploring" : "Explore"}
+          </button>
         ) : null}
       </div>
       <dl className="knowledge-graph__entity-metadata">
@@ -4626,10 +4650,110 @@ function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, classN
   );
 }
 
-function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: KnowledgeGraph; articles: Article[]; onOpenArticle: (articleId: string) => void }) {
+type EntityExplorePanelState = {
+  entityId: string;
+  entityName: string;
+  status: "loading" | "ready" | "error";
+  articles: EntityExploreArticle[];
+  error: string;
+};
+
+function EntityExploreResults({ state, onClose, onRequestMore, onOpenArticle }: {
+  state: EntityExplorePanelState;
+  onClose: () => void;
+  onRequestMore: (instruction: string) => void;
+  onOpenArticle: (url: string) => void;
+}) {
+  const [instruction, setInstruction] = useState("");
+
+  function submitRequest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const nextInstruction = instruction.trim();
+
+    if (!nextInstruction || state.status === "loading") {
+      return;
+    }
+
+    setInstruction("");
+    onRequestMore(nextInstruction);
+  }
+
+  return (
+    <section className="entity-explore-results" data-loading={state.status === "loading" ? "true" : "false"} aria-label={`Articles related to ${state.entityName}`}>
+      <header className="entity-explore-results__header">
+        <div>
+          <span><Sparkles size={12} strokeWidth={1.9} aria-hidden="true" /> Explore</span>
+          <h3>{state.entityName}</h3>
+        </div>
+        <button type="button" aria-label="Close explore results" title="Close" onClick={onClose}>
+          <X size={15} strokeWidth={1.9} />
+        </button>
+      </header>
+
+      <div className="entity-explore-results__body" aria-live="polite">
+        {state.status === "loading" && state.articles.length === 0 ? (
+          <div className="entity-explore-results__loading">
+            <RefreshCw size={17} strokeWidth={1.8} aria-hidden="true" />
+            <span>Searching and checking promising articles…</span>
+          </div>
+        ) : null}
+
+        {state.articles.map((article) => (
+          <button className="entity-explore-result" key={article.id} type="button" onClick={() => onOpenArticle(article.url)}>
+            <div className="entity-explore-result__heading">
+              <strong>{article.title}</strong>
+              <ArrowRight size={14} strokeWidth={1.8} aria-hidden="true" />
+            </div>
+            <p>{article.reason}</p>
+            <small>
+              <span>{article.source || getHostLabel(article.url)}</span>
+              {article.publishedAt ? <span>{article.publishedAt}</span> : null}
+            </small>
+          </button>
+        ))}
+
+        {state.error ? <div className="entity-explore-results__error">{state.error}</div> : null}
+        {state.status === "loading" && state.articles.length > 0 ? (
+          <div className="entity-explore-results__refreshing"><RefreshCw size={12} strokeWidth={1.8} /> 正在寻找其他文章…</div>
+        ) : null}
+      </div>
+
+      <form className="entity-explore-results__request" onSubmit={submitRequest}>
+        <div className="assistant-composer__input entity-explore-results__input">
+          <textarea
+            value={instruction}
+            rows={1}
+            disabled={state.status === "loading"}
+            aria-label="要求其他文章"
+            placeholder="要求其他文章…"
+            onChange={(event) => setInstruction(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+          <button type="submit" disabled={!instruction.trim() || state.status === "loading"} aria-label="提交文章要求" title="提交">
+            <ArrowUp size={18} strokeWidth={2.2} />
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function KnowledgeGraphView({ data, articles, onOpenArticle, onOpenUrl }: {
+  data: KnowledgeGraph;
+  articles: Article[];
+  onOpenArticle: (articleId: string) => void;
+  onOpenUrl: (url: string) => void;
+}) {
   const [selectedNodeId, setSelectedNodeId] = useState("");
   const [focusRequest, setFocusRequest] = useState<GraphFocusRequest | null>(null);
   const [query, setQuery] = useState("");
+  const [exploreState, setExploreState] = useState<EntityExplorePanelState | null>(null);
+  const exploreRequestIdRef = useRef(0);
   const graph = useMemo(() => buildKnowledgeGraph(data), [data]);
   const nodeById = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data.nodes]);
   const articleById = useMemo(() => new Map(articles.map((article) => [article.id, article])), [articles]);
@@ -4694,12 +4818,95 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
     }
   }
 
+  async function exploreEntity(entity: EntityPanelModel, instruction = "") {
+    const requestId = exploreRequestIdRef.current + 1;
+    const previousArticles = exploreState?.entityId === entity.id ? exploreState.articles : [];
+    const excludeUrls = Array.from(new Set([
+      ...articles.map((article) => article.url),
+      ...previousArticles.map((article) => article.url)
+    ].filter(Boolean)));
+    exploreRequestIdRef.current = requestId;
+    setExploreState({
+      entityId: entity.id,
+      entityName: entity.name,
+      status: "loading",
+      articles: previousArticles,
+      error: ""
+    });
+
+    try {
+      const entityExploreApi = window.knowledgeBrowser?.entityExplore;
+
+      if (!entityExploreApi) {
+        throw new Error("ENTITY_EXPLORE_UNAVAILABLE");
+      }
+
+      const response = await entityExploreApi.run({
+        entityId: entity.id,
+        name: entity.name,
+        type: entity.type,
+        aliases: entity.aliases,
+        markdown: entity.markdown,
+        instruction,
+        excludeUrls
+      });
+
+      if (requestId !== exploreRequestIdRef.current || !response) {
+        return;
+      }
+
+      setExploreState({
+        entityId: entity.id,
+        entityName: entity.name,
+        status: "ready",
+        articles: response.articles,
+        error: ""
+      });
+    } catch (error) {
+      if (requestId !== exploreRequestIdRef.current) {
+        return;
+      }
+
+      const message = error instanceof Error ? error.message : String(error || "");
+      const readableError = message.includes("TAVILY_KEY_MISSING")
+        ? "请先在 Settings 中配置 Tavily API key。"
+        : message.includes("OPENAI_KEY_MISSING")
+          ? "请先在 Settings 中配置 OpenAI API key。"
+          : message.includes("ENTITY_EXPLORE_UNAVAILABLE")
+            ? "请重启应用以启用 Explore agent。"
+            : message.includes("ENTITY_EXPLORE_EMPTY_RESPONSE")
+              ? "没有找到足够可靠的新文章，可以换一个要求再试。"
+              : "探索文章失败，请稍后重试。";
+      setExploreState({
+        entityId: entity.id,
+        entityName: entity.name,
+        status: "error",
+        articles: previousArticles,
+        error: readableError
+      });
+    }
+  }
+
+  function closeExploreResults() {
+    exploreRequestIdRef.current += 1;
+    setExploreState(null);
+  }
+
+  function openExploredArticle(url: string) {
+    setSelectedNodeId("");
+    window.setTimeout(() => onOpenUrl(url), 140);
+  }
+
   if (graph.order === 0) {
     return <EmptyCollectionState title="No graph yet." body="Indexed articles and their important entities will appear here." />;
   }
 
   return (
-    <div className="knowledge-graph" data-inspector-open={selectedNode ? "true" : "false"}>
+    <div
+      className="knowledge-graph"
+      data-inspector-open={selectedNode ? "true" : "false"}
+      data-explore-open={exploreState ? "true" : "false"}
+    >
       <div className="knowledge-graph__stage">
         <div className="knowledge-graph__topbar">
           <form className="knowledge-graph__search" role="search" onSubmit={searchGraph}>
@@ -4722,6 +4929,17 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
           <span><i data-kind="article" />Article</span>
           <span><i data-kind="entity" />Entity</span>
         </div>
+        {exploreState ? (
+          <EntityExploreResults
+            state={exploreState}
+            onClose={closeExploreResults}
+            onRequestMore={(instruction) => {
+              const entityNode = data.nodes.find((node) => node.kind === "entity" && (node.entityId || node.id.replace(/^entity:/, "")) === exploreState.entityId);
+              if (entityNode) void exploreEntity(entityPanelModelFromGraphNode(entityNode), instruction);
+            }}
+            onOpenArticle={openExploredArticle}
+          />
+        ) : null}
       </div>
 
       {selectedEntity ? (
@@ -4730,6 +4948,8 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
           connections={selectedEntityConnections}
           onClose={() => setSelectedNodeId("")}
           onOpenArticle={onOpenArticle}
+          onExplore={() => void exploreEntity(selectedEntity)}
+          exploring={exploreState?.entityId === selectedEntity.id && exploreState.status === "loading"}
         />
       ) : selectedNode ? (
         <aside className="knowledge-graph__inspector">
