@@ -8148,7 +8148,16 @@ async function pollWatch(watch) {
   }
 }
 
-async function watchCurrentPage() {
+function createAgentWatchConsent(sourceProbe) {
+  return {
+    baseUrl: canonicalWatchUrl(sourceProbe.url),
+    sourceTitle: truncatePayloadText(sourceProbe.title, 300),
+    siteName: truncatePayloadText(sourceProbe.siteName, 200),
+    favicon: normalizedHttpUrl(sourceProbe.favicon)
+  };
+}
+
+async function watchCurrentPage(options = {}) {
   const repository = getLibraryRepository();
   const currentProbe = await collectCurrentWatchProbe();
   const coveringWatch = await findWatchCoveringUrl(currentProbe.url);
@@ -8169,6 +8178,11 @@ async function watchCurrentPage() {
       return prepareRssWatchPreview(repository, sourceProbe, sourceFeed);
     }
   }
+
+  if (!options.allowAgent) {
+    return { status: "agent-consent", consent: createAgentWatchConsent(sourceProbe) };
+  }
+
   return prepareAgentWatchPreview(repository, sourceProbe);
 }
 
@@ -8245,7 +8259,9 @@ ipcMain.handle("watch:get-by-url", async (_event, url) => {
   return findWatchCoveringUrl(url);
 });
 
-ipcMain.handle("watch:current-page", async () => watchCurrentPage());
+ipcMain.handle("watch:current-page", async (_event, options = {}) => watchCurrentPage({
+  allowAgent: options?.allowAgent === true
+}));
 
 ipcMain.handle("watch:confirm", async (_event, payload = {}) => confirmWatchPreview(payload));
 

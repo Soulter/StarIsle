@@ -3129,6 +3129,107 @@ button {
   animation: cover-dialog-in 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+.watch-agent-consent-dialog {
+  position: relative;
+  z-index: 1;
+  width: min(470px, calc(100vw - 64px));
+  padding: 28px;
+  border: 0;
+  border-radius: 28px;
+  background: #ffffff;
+  box-shadow: 0 24px 72px rgba(31, 35, 40, 0.16);
+  transform-origin: center;
+  animation: cover-dialog-in 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.watch-agent-consent-dialog__icon {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  margin-bottom: 18px;
+  place-items: center;
+  border-radius: 14px;
+  background: #f0f1ef;
+  color: #5c6267;
+}
+
+.watch-agent-consent-dialog__close {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+}
+
+.watch-agent-consent-dialog h2,
+.watch-agent-consent-dialog p {
+  margin: 0;
+}
+
+.watch-agent-consent-dialog h2 {
+  color: #24272a;
+  font-size: 21px;
+  font-weight: 720;
+}
+
+.watch-agent-consent-dialog > p {
+  margin-top: 8px;
+  color: #6f757a;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.watch-agent-consent-dialog > p strong {
+  color: #34383c;
+  font-weight: 680;
+}
+
+.watch-agent-consent-dialog__explanation {
+  margin-top: 18px;
+  padding: 14px 15px;
+  border-radius: 15px;
+  background: #f5f6f4;
+  color: #555b60;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.watch-agent-consent-dialog > small {
+  display: block;
+  margin-top: 12px;
+  overflow: hidden;
+  color: #9a9fa3;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-agent-consent-dialog .watch-dialog__error {
+  margin: 14px 0 0 !important;
+}
+
+.watch-agent-consent-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+  margin-top: 24px;
+}
+
+.watch-agent-consent-dialog footer button {
+  min-width: 100px;
+  height: 41px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 15px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.watch-agent-consent-dialog footer button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
 .watch-dialog-background {
   position: fixed;
   z-index: 0;

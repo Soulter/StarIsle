@@ -5933,6 +5933,48 @@ function WatchDialogBackground({ snapshot, staging = false }: {
   );
 }
 
+function WatchAgentConsentDialog({ consent, backgroundSnapshot, busy, error, onCancel, onConfirm }: {
+  consent: WatchAgentConsent;
+  backgroundSnapshot: BrowserBackgroundSnapshot | null;
+  busy: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const animationState = useDialogAnimationState();
+  return createPortal(
+    <div className="watch-dialog-backdrop" data-dialog-state={animationState} role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busy) onCancel();
+    }}>
+      {backgroundSnapshot ? <WatchDialogBackground snapshot={backgroundSnapshot} /> : null}
+      <section className="watch-agent-consent-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-agent-consent-title" aria-describedby="watch-agent-consent-description">
+        <div className="watch-agent-consent-dialog__icon" aria-hidden="true">
+          <Sparkles size={20} strokeWidth={1.8} />
+        </div>
+        <button className="icon-button watch-agent-consent-dialog__close" type="button" aria-label="Close" title="Close" disabled={busy} onClick={onCancel}>
+          <X size={18} strokeWidth={1.9} />
+        </button>
+        <h2 id="watch-agent-consent-title">No feed found</h2>
+        <p id="watch-agent-consent-description">
+          StarIsle couldn’t find an RSS, Atom, or JSON Feed for <strong>{consent.sourceTitle || consent.siteName}</strong>.
+        </p>
+        <div className="watch-agent-consent-dialog__explanation">
+          Use an AI monitor instead? It will periodically open this source and identify new articles from the page structure.
+        </div>
+        <small title={consent.baseUrl}>{consent.baseUrl}</small>
+        {error ? <p className="watch-dialog__error">{error}</p> : null}
+        <footer>
+          <button className="watch-dialog__cancel" type="button" disabled={busy} onClick={onCancel}>Cancel</button>
+          <button className="watch-dialog__confirm" type="button" disabled={busy} onClick={onConfirm}>
+            {busy ? "Preparing monitor..." : "Use AI monitor"}
+          </button>
+        </footer>
+      </section>
+    </div>,
+    document.body
+  );
+}
+
 function WatchPreviewDialog({ preview, backgroundSnapshot, intervalHours, busy, error, onIntervalChange, onCancel, onConfirm }: {
   preview: WatchPreview;
   backgroundSnapshot: BrowserBackgroundSnapshot | null;
@@ -6141,6 +6183,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const [collectSnapshotEffect, setCollectSnapshotEffect] = useState<CollectSnapshotEffect | null>(null);
   const [watchState, setWatchState] = useState<"idle" | "checking" | "watched" | "error">("idle");
   const [watchPreview, setWatchPreview] = useState<WatchPreview | null>(null);
+  const [watchAgentConsent, setWatchAgentConsent] = useState<WatchAgentConsent | null>(null);
+  const [watchAgentConsentBusy, setWatchAgentConsentBusy] = useState(false);
+  const [watchAgentConsentError, setWatchAgentConsentError] = useState("");
   const [watchBackgroundSnapshot, setWatchBackgroundSnapshot] = useState<BrowserBackgroundSnapshot | null>(null);
   const [watchIntervalHours, setWatchIntervalHours] = useState<1 | 3 | 6>(3);
   const [watchPreviewError, setWatchPreviewError] = useState("");
@@ -6236,6 +6281,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     setCollectState("idle");
     setCollectedArticleId("");
     setWatchPreview(null);
+    setWatchAgentConsent(null);
+    setWatchAgentConsentBusy(false);
+    setWatchAgentConsentError("");
     if (watchBackgroundReleaseTimerRef.current !== null) {
       window.clearTimeout(watchBackgroundReleaseTimerRef.current);
       watchBackgroundReleaseTimerRef.current = null;
@@ -6569,6 +6617,28 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     void collectCurrentArticle();
   }
 
+  async function stageWatchDialogBackground() {
+    const backgroundSnapshot = await window.knowledgeBrowser?.browser.captureBackground();
+
+    if (watchBackgroundReleaseTimerRef.current !== null) {
+      window.clearTimeout(watchBackgroundReleaseTimerRef.current);
+      watchBackgroundReleaseTimerRef.current = null;
+    }
+
+    if (backgroundSnapshot) {
+      const decoded = new Image();
+      decoded.src = backgroundSnapshot.dataUrl;
+      await decoded.decode().catch(() => undefined);
+    }
+
+    setWatchBackgroundSnapshot(backgroundSnapshot || null);
+    if (backgroundSnapshot) {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => resolve());
+      }));
+    }
+  }
+
   async function handleWatchButtonClick() {
     if (watchState === "checking" || watchState === "watched" || currentDocumentType === "pdf") return;
     setWatchState("checking");
@@ -6578,25 +6648,15 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     try {
       const result = await window.knowledgeBrowser?.watch.watchCurrentPage();
       if (!result) throw new Error("WATCH_UNAVAILABLE");
-      if (result.status === "preview") {
-        const backgroundSnapshot = await window.knowledgeBrowser?.browser.captureBackground();
-        if (watchBackgroundReleaseTimerRef.current !== null) {
-          window.clearTimeout(watchBackgroundReleaseTimerRef.current);
-          watchBackgroundReleaseTimerRef.current = null;
-        }
-        if (backgroundSnapshot) {
-          const decoded = new Image();
-          decoded.src = backgroundSnapshot.dataUrl;
-          await decoded.decode().catch(() => undefined);
-        }
-        setWatchBackgroundSnapshot(backgroundSnapshot || null);
-        if (backgroundSnapshot) {
-          await new Promise<void>((resolve) => window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(() => resolve());
-          }));
-        }
+      if (result.status === "preview" || result.status === "agent-consent") {
+        await stageWatchDialogBackground();
         setWatchState("idle");
-        setWatchPreview(result.preview);
+        if (result.status === "preview") {
+          setWatchPreview(result.preview);
+        } else {
+          setWatchAgentConsent(result.consent);
+          setWatchAgentConsentError("");
+        }
         onShowNotice("");
         return;
       }
@@ -6608,6 +6668,44 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
       onShowNotice(message.includes("OPENAI_KEY_MISSING") ? "Add an OpenAI key in Settings first." : "Could not watch this page.");
     }
     window.setTimeout(() => onShowNotice(""), 2200);
+  }
+
+  async function confirmAgentMonitor() {
+    if (!watchAgentConsent || watchAgentConsentBusy) return;
+    setWatchAgentConsentBusy(true);
+    setWatchAgentConsentError("");
+    setWatchState("checking");
+
+    try {
+      const result = await window.knowledgeBrowser?.watch.watchCurrentPage({ allowAgent: true });
+      if (!result) throw new Error("WATCH_UNAVAILABLE");
+
+      if (result.status === "preview") {
+        setWatchAgentConsent(null);
+        setWatchPreview(result.preview);
+        setWatchState("idle");
+        return;
+      }
+
+      if (result.status === "watched") {
+        setWatchAgentConsent(null);
+        scheduleWatchBackgroundRelease();
+        setWatchState("watched");
+        onShowNotice("Watching this source.");
+        window.setTimeout(() => onShowNotice(""), 2200);
+        return;
+      }
+
+      throw new Error("WATCH_AGENT_CONSENT_REPEATED");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "WATCH_AGENT_PREPARE_FAILED";
+      setWatchAgentConsentError(message.includes("OPENAI_KEY_MISSING")
+        ? "Add an OpenAI key in Settings before using an AI monitor."
+        : "Could not prepare the AI monitor. Please try again.");
+      setWatchState("error");
+    } finally {
+      setWatchAgentConsentBusy(false);
+    }
   }
 
   async function confirmWatch() {
@@ -6835,7 +6933,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
         document.body
       ) : null}
 
-      {watchBackgroundSnapshot && !watchPreview ? createPortal(
+      {watchBackgroundSnapshot && !watchPreview && !watchAgentConsent ? createPortal(
         <WatchDialogBackground snapshot={watchBackgroundSnapshot} staging />,
         document.body
       ) : null}
@@ -6844,14 +6942,36 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
         {notice}
       </div>
 
-      <DialogPresence value={watchPreview ? {
+      <DialogPresence value={watchAgentConsent ? {
+        kind: "agent-consent" as const,
+        consent: watchAgentConsent,
+        backgroundSnapshot: watchBackgroundSnapshot,
+        busy: watchAgentConsentBusy,
+        error: watchAgentConsentError
+      } : watchPreview ? {
+        kind: "preview" as const,
         preview: watchPreview,
         backgroundSnapshot: watchBackgroundSnapshot,
         intervalHours: watchIntervalHours,
         busy: watchPreviewBusy,
         error: watchPreviewError
       } : null}>
-        {(dialog) => (
+        {(dialog) => dialog.kind === "agent-consent" ? (
+          <WatchAgentConsentDialog
+            consent={dialog.consent}
+            backgroundSnapshot={dialog.backgroundSnapshot}
+            busy={dialog.busy}
+            error={dialog.error}
+            onCancel={() => {
+              if (watchAgentConsentBusy) return;
+              setWatchAgentConsent(null);
+              scheduleWatchBackgroundRelease();
+              setWatchAgentConsentError("");
+              setWatchState("idle");
+            }}
+            onConfirm={() => void confirmAgentMonitor()}
+          />
+        ) : (
           <WatchPreviewDialog
             preview={dialog.preview}
             backgroundSnapshot={dialog.backgroundSnapshot}

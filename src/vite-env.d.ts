@@ -310,6 +310,13 @@ declare global {
     }>;
   };
 
+  type WatchAgentConsent = {
+    baseUrl: string;
+    sourceTitle: string;
+    siteName: string;
+    favicon?: string;
+  };
+
   type ArticleDetail = {
     article: Article;
     isIndexing: boolean;
@@ -465,7 +472,11 @@ declare global {
       };
       watch: {
         getByUrl: (url: string) => Promise<WatchSubscription | null>;
-        watchCurrentPage: () => Promise<{ status: "watched"; watch: WatchSubscription } | { status: "preview"; preview: WatchPreview }>;
+        watchCurrentPage: (options?: { allowAgent?: boolean }) => Promise<
+          { status: "watched"; watch: WatchSubscription }
+          | { status: "preview"; preview: WatchPreview }
+          | { status: "agent-consent"; consent: WatchAgentConsent }
+        >;
         confirm: (payload: { token: string; intervalHours: 1 | 3 | 6 }) => Promise<{ status: "watched"; watch: WatchSubscription }>;
         list: () => Promise<ExploreSnapshot>;
         refresh: () => Promise<ExploreSnapshot>;

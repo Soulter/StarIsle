@@ -26,7 +26,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   },
   watch: {
     getByUrl: (url) => ipcRenderer.invoke("watch:get-by-url", url),
-    watchCurrentPage: () => ipcRenderer.invoke("watch:current-page"),
+    watchCurrentPage: (options) => ipcRenderer.invoke("watch:current-page", options),
     confirm: (payload) => ipcRenderer.invoke("watch:confirm", payload),
     list: () => ipcRenderer.invoke("watch:list"),
     refresh: () => ipcRenderer.invoke("watch:refresh"),
