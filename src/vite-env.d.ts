@@ -21,6 +21,7 @@ declare global {
   type SelectionAction = {
     action: "excerpt" | "ask";
     text: string;
+    markdown?: string;
     input: string;
     url: string;
     title: string;
@@ -37,6 +38,7 @@ declare global {
   type AssistantAnnotation = {
     id: string;
     text: string;
+    markdown?: string;
     comment?: string;
     url: string;
     title: string;
@@ -128,6 +130,7 @@ declare global {
     id: string;
     articleId: string;
     selectedText: string;
+    selectedMarkdown?: string;
     note?: string;
     sourceUrl: string;
     sourceTitle?: string;
