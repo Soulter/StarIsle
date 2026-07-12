@@ -83,6 +83,9 @@ declare global {
     imagePath?: string;
     imageLocalUrl?: string;
     imageMime?: string;
+    imageCacheVersion?: number;
+    imageWidth?: number;
+    imageHeight?: number;
     imageCapturedAt?: number;
     imageIsManual?: boolean;
     documentType?: "web" | "pdf";
@@ -178,7 +181,6 @@ declare global {
     aliases?: string[];
     entityCreatedAt?: string;
     entityUpdatedAt?: string;
-    entityLocked?: boolean;
   };
 
   type ArticleSourceText = {
@@ -225,7 +227,6 @@ declare global {
     aliases?: string[];
     entityCreatedAt?: string;
     entityUpdatedAt?: string;
-    entityLocked?: boolean;
     articleIds?: string[];
     articleCount?: number;
   };
@@ -250,6 +251,8 @@ declare global {
     url: string;
     title: string;
     siteName: string;
+    siteKey?: string;
+    sourceKey?: string;
     favicon?: string;
     mode: "rss" | "agent";
     feedUrl?: string;
@@ -269,18 +272,39 @@ declare global {
     url: string;
     title: string;
     summary?: string;
-    publishedAt: string;
+    publishedAt?: string;
+    publishedText?: string;
     discoveredAt: string;
     sourceTitle: string;
     sourceUrl: string;
     siteName: string;
     favicon?: string;
+    imageUrl?: string;
+    imageFileName?: string;
+    imageLocalUrl?: string;
+    imageCacheVersion?: number;
     read: boolean;
   };
 
   type ExploreSnapshot = {
     watches: WatchSubscription[];
     items: ExploreItem[];
+  };
+
+  type WatchPreview = {
+    token: string;
+    baseUrl: string;
+    sourceTitle: string;
+    siteName: string;
+    favicon?: string;
+    method: "rss" | "agent";
+    feedUrl?: string;
+    items: Array<{
+      title: string;
+      url: string;
+      summary?: string;
+      publishedText?: string;
+    }>;
   };
 
   type ArticleDetail = {
@@ -414,6 +438,9 @@ declare global {
         saveOpenAIBase: (apiBase: string) => Promise<{ apiBase: string }>;
         saveOpenAIModel?: (model: string) => Promise<{ model: string }>;
         clearOpenAIKey: () => Promise<{ hasKey: boolean }>;
+        getTavilyConfig: () => Promise<{ hasKey: boolean }>;
+        saveTavilyKey: (apiKey: string) => Promise<{ hasKey: boolean; encrypted: boolean }>;
+        clearTavilyKey: () => Promise<{ hasKey: boolean }>;
       };
       library: {
         openFolder: () => Promise<{ path: string }>;
@@ -435,17 +462,22 @@ declare global {
       };
       watch: {
         getByUrl: (url: string) => Promise<WatchSubscription | null>;
-        watchCurrentPage: () => Promise<{ status: "watched"; watch: WatchSubscription } | { status: "needs-agent"; probe: { url: string; title: string; siteName: string; favicon?: string } }>;
-        createAgent: (payload: { url: string; intervalHours: 1 | 3 | 6 }) => Promise<{ status: "watched"; watch: WatchSubscription }>;
+        watchCurrentPage: () => Promise<{ status: "watched"; watch: WatchSubscription } | { status: "preview"; preview: WatchPreview }>;
+        confirm: (payload: { token: string; intervalHours: 1 | 3 | 6 }) => Promise<{ status: "watched"; watch: WatchSubscription }>;
         list: () => Promise<ExploreSnapshot>;
         refresh: () => Promise<ExploreSnapshot>;
         markRead: (itemId: string) => Promise<ExploreItem | null>;
+        update: (payload: { watchId: string; intervalHours: 1 | 3 | 6 }) => Promise<WatchSubscription>;
         remove: (watchId: string) => Promise<{ removed: boolean }>;
-        onChanged: (listener: (payload: { watchId?: string; itemCount?: number; error?: string; removed?: boolean }) => void) => () => void;
+        onChanged: (listener: (payload: { watchId?: string; itemCount?: number; coversUpdated?: number; error?: string; removed?: boolean; updated?: boolean }) => void) => () => void;
       };
       browser: {
         open: (url: string) => Promise<void>;
         hide: () => Promise<void>;
+        captureBackground: () => Promise<{
+          dataUrl: string;
+          bounds: { x: number; y: number; width: number; height: number };
+        } | null>;
         captureSnapshot: (target: { left: number; top: number; width: number; height: number }) => Promise<{
           dataUrl: string;
           bounds: { x: number; y: number; width: number; height: number };

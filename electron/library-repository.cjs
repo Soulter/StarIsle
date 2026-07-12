@@ -230,7 +230,6 @@ function serializeEntityMarkdown(entity) {
     ...aliases.map((alias) => `  - ${yamlString(alias)}`),
     `created_at: ${yamlString(entity.createdAt)}`,
     `updated_at: ${yamlString(entity.updatedAt)}`,
-    `locked: ${entity.locked === true ? "true" : "false"}`,
     "---",
     "",
     String(entity.body || "").trim(),
@@ -335,8 +334,7 @@ function entityFromMarkdown(fileName, markdown) {
       title: "",
       aliases: [],
       body: "",
-      description: "",
-      locked: false
+      description: ""
     };
   }
 
@@ -348,12 +346,13 @@ function entityFromMarkdown(fileName, markdown) {
     body,
     description: firstParagraph(body),
     createdAt: String(attributes.created_at || new Date().toISOString()),
-    updatedAt: String(attributes.updated_at || attributes.created_at || new Date().toISOString()),
-    locked: attributes.locked === true
+    updatedAt: String(attributes.updated_at || attributes.created_at || new Date().toISOString())
   };
 }
 
 function createLibraryRepository(getRootPath) {
+  let legacyEntityLockMigration = null;
+
   function getRoot() {
     return getRootPath();
   }
@@ -382,6 +381,16 @@ function createLibraryRepository(getRootPath) {
     return path.join(getEntitiesDir(), `${safeId(entityId, "entity")}.md`);
   }
 
+  async function removeLegacyEntityLockFields() {
+    const fileNames = await fs.readdir(getEntitiesDir()).catch(() => []);
+    await Promise.all(fileNames.filter((fileName) => fileName.endsWith(".md")).map(async (fileName) => {
+      const filePath = path.join(getEntitiesDir(), fileName);
+      const markdown = await readText(filePath);
+      const migrated = markdown.replace(/^locked:\s*(?:true|false)\s*\r?\n/gm, "");
+      if (migrated !== markdown) await atomicWriteFile(filePath, migrated);
+    }));
+  }
+
   async function ensureLibrary() {
     await Promise.all([
       fs.mkdir(getArticlesDir(), { recursive: true }),
@@ -389,6 +398,8 @@ function createLibraryRepository(getRootPath) {
       fs.mkdir(getMediaDir(), { recursive: true }),
       fs.mkdir(getTrajectoriesDir(), { recursive: true })
     ]);
+    if (!legacyEntityLockMigration) legacyEntityLockMigration = removeLegacyEntityLockFields();
+    await legacyEntityLockMigration;
     await Promise.all([
       fs.writeFile(path.join(getRoot(), "wordbook.json"), "{\n  \"version\": 1,\n  \"entries\": []\n}\n", { flag: "wx" }).catch((error) => {
         if (error?.code !== "EEXIST") throw error;
@@ -555,7 +566,13 @@ function createLibraryRepository(getRootPath) {
     const id = safeId(watchId, "watch");
     const nextWatches = watches.filter((watch) => watch.id !== id);
     await atomicWriteJson(path.join(getRoot(), "watches.json"), { version: 1, watches: nextWatches });
-    return watches.length !== nextWatches.length;
+    const removed = watches.length !== nextWatches.length;
+    if (removed) {
+      const items = await readExploreItems();
+      const nextItems = items.filter((item) => item.watchId !== id);
+      await atomicWriteJson(path.join(getRoot(), "explore.json"), { version: 1, items: nextItems });
+    }
+    return removed;
   }
 
   async function readExploreItems() {
@@ -596,6 +613,15 @@ function createLibraryRepository(getRootPath) {
     return item;
   }
 
+  async function removeExploreItems(itemIds) {
+    const ids = new Set((Array.isArray(itemIds) ? itemIds : []).map((itemId) => safeId(itemId, "explore")));
+    if (ids.size === 0) return 0;
+    const items = await readExploreItems();
+    const nextItems = items.filter((item) => !ids.has(item.id));
+    await atomicWriteJson(path.join(getRoot(), "explore.json"), { version: 1, items: nextItems });
+    return items.length - nextItems.length;
+  }
+
   function resolveEntity(entities, entityId) {
     let entity = entities.get(entityId);
     const seen = new Set();
@@ -615,10 +641,6 @@ function createLibraryRepository(getRootPath) {
     const existingText = await readText(filePath);
     const existing = existingText ? entityFromMarkdown(path.basename(filePath), existingText) : null;
 
-    if (existing?.locked) {
-      return existing;
-    }
-
     const now = new Date().toISOString();
     const candidate = {
       id: entityId,
@@ -627,7 +649,6 @@ function createLibraryRepository(getRootPath) {
       aliases: uniqueStrings([...(existing?.aliases || []), ...(input.aliases || [])]),
       createdAt: existing?.createdAt || input.createdAt || now,
       updatedAt: existing?.updatedAt || now,
-      locked: input.locked === true || existing?.locked === true,
       body: String(Object.prototype.hasOwnProperty.call(input, "body")
         ? input.body || ""
         : existing?.body || input.description || "").trim()
@@ -636,8 +657,7 @@ function createLibraryRepository(getRootPath) {
       existing.type === candidate.type &&
       existing.title === candidate.title &&
       JSON.stringify(existing.aliases) === JSON.stringify(candidate.aliases) &&
-      existing.body === candidate.body &&
-      existing.locked === candidate.locked;
+      existing.body === candidate.body;
 
     if (unchanged) {
       return existing;
@@ -659,14 +679,29 @@ function createLibraryRepository(getRootPath) {
     };
   }
 
-  async function writeEntityRedirect(fromId, toId) {
-    const existingText = await readText(getEntityPath(fromId));
-    const existing = existingText ? entityFromMarkdown(path.basename(getEntityPath(fromId)), existingText) : null;
+  async function editEntity(entityId, oldText, newText) {
+    await ensureLibrary();
+    const entities = await readEntities();
+    const entity = resolveEntity(entities, safeId(entityId, "entity"));
+    const previous = String(oldText || "");
+    const replacement = String(newText || "");
 
-    if (existing?.locked) {
-      throw new Error("ENTITY_LOCKED");
+    if (!entity || entity.type === "redirect") throw new Error("ENTITY_MISSING");
+    if (!previous) throw new Error("ENTITY_EDIT_OLD_TEXT_EMPTY");
+
+    const firstIndex = entity.body.indexOf(previous);
+    if (firstIndex < 0) return { edited: false, id: entity.id, message: "old text was not found in the entity body." };
+    if (entity.body.indexOf(previous, firstIndex + previous.length) >= 0) {
+      return { edited: false, id: entity.id, message: "old text is not unique; provide more surrounding text." };
     }
 
+    const body = `${entity.body.slice(0, firstIndex)}${replacement}${entity.body.slice(firstIndex + previous.length)}`.trim();
+    if (!body) throw new Error("ENTITY_BODY_EMPTY");
+    const updated = await upsertEntity({ ...entity, body });
+    return { edited: true, id: updated.id, title: updated.title, characters: updated.body.length };
+  }
+
+  async function writeEntityRedirect(fromId, toId) {
     const redirect = {
       id: safeId(fromId, "entity"),
       redirectTo: safeId(toId, "entity")
@@ -752,7 +787,6 @@ function createLibraryRepository(getRootPath) {
             aliases: canonical?.aliases || [],
             entityCreatedAt: canonical?.createdAt || "",
             entityUpdatedAt: canonical?.updatedAt || "",
-            entityLocked: canonical?.locked === true,
             role: String(mention.role || ""),
             importance: Number.isFinite(mention.importance) ? mention.importance : 0.5
           };
@@ -886,15 +920,50 @@ function createLibraryRepository(getRootPath) {
   }
 
   async function removeArticle(articleId) {
-    await fs.rm(getArticleDir(articleId), { recursive: true, force: true });
+    const normalizedArticleId = safeId(articleId, "article");
+    const articleDir = getArticleDir(normalizedArticleId);
+    const artifacts = await readJson(path.join(articleDir, "artifacts.json"), { entityMentions: [] });
+    const entities = await readEntities();
+    const candidateEntityIds = new Set((Array.isArray(artifacts.entityMentions) ? artifacts.entityMentions : [])
+      .map((mention) => resolveEntity(entities, safeId(mention.entityId, "entity"))?.id)
+      .filter(Boolean));
+
+    await fs.rm(articleDir, { recursive: true, force: true });
     const relations = await readEntityRelations();
     const nextRelations = relations
       .map((relation) => ({
         ...relation,
-        articleIds: relation.articleIds.filter((candidateId) => candidateId !== safeId(articleId, "article"))
+        articleIds: relation.articleIds.filter((candidateId) => candidateId !== normalizedArticleId)
       }))
       .filter((relation) => relation.articleIds.length > 0);
     await atomicWriteJson(path.join(getRoot(), "relations.json"), { version: 1, relations: nextRelations });
+
+    const referencedEntityIds = new Set();
+    const remainingArticleIds = await fs.readdir(getArticlesDir()).catch(() => []);
+    await Promise.all(remainingArticleIds.map(async (remainingArticleId) => {
+      const remainingArtifacts = await readJson(path.join(getArticleDir(remainingArticleId), "artifacts.json"), { entityMentions: [] });
+      for (const mention of Array.isArray(remainingArtifacts.entityMentions) ? remainingArtifacts.entityMentions : []) {
+        const canonical = resolveEntity(entities, safeId(mention.entityId, "entity"));
+        if (canonical) referencedEntityIds.add(canonical.id);
+      }
+    }));
+    for (const relation of nextRelations) {
+      const source = resolveEntity(entities, relation.sourceEntityId);
+      const target = resolveEntity(entities, relation.targetEntityId);
+      if (source) referencedEntityIds.add(source.id);
+      if (target) referencedEntityIds.add(target.id);
+    }
+
+    const orphanCanonicalIds = new Set(Array.from(candidateEntityIds).filter((entityId) => !referencedEntityIds.has(entityId)));
+    const removedEntityIds = [];
+    for (const entity of entities.values()) {
+      const canonical = resolveEntity(entities, entity.id);
+      if (!canonical || !orphanCanonicalIds.has(canonical.id)) continue;
+      await fs.rm(getEntityPath(entity.id), { force: true });
+      removedEntityIds.push(entity.id);
+    }
+
+    return { removedEntityIds };
   }
 
   async function writeArticleNote(articleId, markdown) {
@@ -993,9 +1062,11 @@ function createLibraryRepository(getRootPath) {
     readExploreItems,
     upsertExploreItems,
     markExploreItemRead,
+    removeExploreItems,
     readStore,
     writeStore,
     upsertEntity,
+    editEntity,
     writeEntityRedirect,
     writeArticleNote,
     writeArticleQA,

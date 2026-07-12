@@ -18,6 +18,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BellPlus,
   BookOpen,
   Check,
   ChevronDown,
@@ -41,7 +42,6 @@ import {
   RefreshCw,
   Search,
   Settings as SettingsIcon,
-  ShieldPlus,
   Sparkles,
   StopCircle,
   Trash2,
@@ -51,7 +51,7 @@ import {
   X
 } from "lucide-react";
 import katex from "katex";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ClipboardEvent as ReactClipboardEvent, CSSProperties, FormEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Streamdown } from "streamdown";
@@ -70,6 +70,58 @@ type CollectionTab = "articles" | "graph" | "excerpts" | "words";
 type PanelTab = "assistant" | "translation" | "excerpts";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 type WallpaperSource = "bing-daily" | "local";
+type DialogAnimationState = "open" | "closing";
+
+const DialogAnimationContext = createContext<DialogAnimationState>("open");
+
+function DialogPresence<T,>({ value, children, duration = 300 }: {
+  value: T | null;
+  children: (value: T) => ReactNode;
+  duration?: number;
+}) {
+  const [renderedValue, setRenderedValue] = useState<T | null>(value);
+  const [closing, setClosing] = useState(false);
+  const renderedValueRef = useRef<T | null>(value);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    if (value !== null) {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      renderedValueRef.current = value;
+      setRenderedValue(value);
+      setClosing(false);
+      return;
+    }
+
+    if (renderedValueRef.current === null || closeTimerRef.current !== null) return;
+    setClosing(true);
+    const closeDuration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : duration;
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      renderedValueRef.current = null;
+      setRenderedValue(null);
+      setClosing(false);
+    }, closeDuration);
+  }, [duration, value]);
+
+  useEffect(() => () => {
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+  }, []);
+
+  if (renderedValue === null) return null;
+  return (
+    <DialogAnimationContext.Provider value={closing ? "closing" : "open"}>
+      {children(renderedValue)}
+    </DialogAnimationContext.Provider>
+  );
+}
+
+function useDialogAnimationState() {
+  return useContext(DialogAnimationContext);
+}
 
 type RecentItem = {
   url: string;
@@ -697,11 +749,13 @@ function App() {
   const [wallpaperSettings, setWallpaperSettings] = useState(getInitialHomeWallpaperSettings);
   const [translationSettings, setTranslationSettings] = useState(getInitialTranslationSettings);
   const [collectionBrowserVisible, setCollectionBrowserVisible] = useState(false);
+  const [exploreBrowserVisible, setExploreBrowserVisible] = useState(false);
   const [browserDocumentType, setBrowserDocumentType] = useState<"web" | "pdf">("web");
   const translationBusyRef = useRef(false);
   const browserHostsImmersiveTranslation = browserDocumentType !== "pdf" && (
     route.name === "browser"
     || (route.name === "collection" && (collectionBrowserVisible || Boolean(route.sourcePreviewUrl)))
+    || (route.name === "explore" && exploreBrowserVisible)
   );
   const activeWallpaperMode: WallpaperMode = wallpaperSettings.enabled
     ? wallpaperSettings.source === "local" ? "custom" : "bing-daily"
@@ -825,12 +879,10 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const collectionKeepsBrowser = route.name === "collection" && Boolean(route.sourcePreviewUrl);
-
-    if (route.name !== "browser" && !collectionKeepsBrowser) {
+    if (route.name !== "browser" && route.name !== "collection" && route.name !== "explore") {
       window.knowledgeBrowser?.browser.hide();
     }
-  }, [route]);
+  }, [route.name]);
 
   function rememberRecentPage(url: string, pageTitle = "", documentType?: "web" | "pdf") {
     let parsedUrl: URL;
@@ -932,7 +984,14 @@ function App() {
           animateBrowserHandoff={Boolean(route.articleId && route.sourcePreviewUrl)}
         />
       ) : route.name === "explore" ? (
-        <ExplorePage onOpenUrl={openUrl} />
+        <ExplorePage
+          onOpenUrl={openUrl}
+          onPreviewOpenChange={setExploreBrowserVisible}
+          onReturnToRead={(url) => {
+            setLastReadRoute({ name: "browser", url });
+            setRoute({ name: "browser", url, revealToolbar: true });
+          }}
+        />
       ) : (
         <SettingsPage
           wallpaperSettings={wallpaperSettings}
@@ -1237,16 +1296,18 @@ function HomePage({ notice, recentItems, wallpaperSettings, onOpenUrl, onWallpap
         ) : null}
       </div>
 
-      {historyDialogOpen ? (
-        <RecentHistoryDialog
-          items={recentItems}
-          onClose={() => setHistoryDialogOpen(false)}
-          onOpen={(url) => {
-            setHistoryDialogOpen(false);
-            onOpenUrl(url);
-          }}
-        />
-      ) : null}
+      <DialogPresence value={historyDialogOpen ? true : null}>
+        {() => (
+          <RecentHistoryDialog
+            items={recentItems}
+            onClose={() => setHistoryDialogOpen(false)}
+            onOpen={(url) => {
+              setHistoryDialogOpen(false);
+              window.setTimeout(() => onOpenUrl(url), 300);
+            }}
+          />
+        )}
+      </DialogPresence>
     </section>
   );
 }
@@ -1256,6 +1317,22 @@ function RecentHistoryDialog({ items, onClose, onOpen }: {
   onClose: () => void;
   onOpen: (url: string) => void;
 }) {
+  const animationState = useDialogAnimationState();
+  const [query, setQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const filteredItems = useMemo(() => {
+    if (!normalizedQuery) return items;
+
+    return items.filter((item) =>
+      [item.title, item.host, item.url].some((value) => value.toLocaleLowerCase().includes(normalizedQuery))
+    );
+  }, [items, normalizedQuery]);
+
+  useEffect(() => {
+    if (animationState === "open") searchInputRef.current?.focus();
+  }, [animationState]);
+
   useEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -1268,6 +1345,7 @@ function RecentHistoryDialog({ items, onClose, onOpen }: {
   return createPortal(
     <div
       className="recent-history-dialog-backdrop"
+      data-dialog-state={animationState}
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) onClose();
@@ -1277,14 +1355,30 @@ function RecentHistoryDialog({ items, onClose, onOpen }: {
         <header className="recent-history-dialog__header">
           <div>
             <h2 id="recent-history-dialog-title">Recent Histories</h2>
-            <p>{items.length} {items.length === 1 ? "page" : "pages"}</p>
+            <p>
+              {normalizedQuery ? `${filteredItems.length} of ${items.length}` : items.length}{" "}
+              {items.length === 1 ? "page" : "pages"}
+            </p>
           </div>
           <button className="icon-button" type="button" aria-label="Close recent histories" title="Close" onClick={onClose}>
             <X size={18} strokeWidth={1.9} />
           </button>
         </header>
+        <label className="recent-history-dialog__search">
+          <Search size={16} strokeWidth={1.9} aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            value={query}
+            placeholder="Search recent histories"
+            aria-label="Search recent histories"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </label>
         <div className="recent-history-dialog__list">
-          {items.map((item) => (
+          {filteredItems.map((item) => (
             <button key={item.url} type="button" title={item.url} onClick={() => onOpen(item.url)}>
               <span className="recent-history-dialog__icon" data-document-type={item.documentType} aria-hidden="true">
                 {item.documentType === "pdf" ? <FileText size={16} strokeWidth={1.9} /> : <Globe2 size={16} strokeWidth={1.9} />}
@@ -1296,6 +1390,11 @@ function RecentHistoryDialog({ items, onClose, onOpen }: {
               <time>{formatTimestamp(item.visitedAt)}</time>
             </button>
           ))}
+          {filteredItems.length === 0 ? (
+            <div className="recent-history-dialog__empty" role="status">
+              No matching histories
+            </div>
+          ) : null}
         </div>
       </section>
     </div>,
@@ -1355,6 +1454,27 @@ type CollectionPageProps = {
 };
 
 type NativeBrowserBounds = { x: number; y: number; width: number; height: number };
+
+function nativeBrowserPaneBounds(pane: HTMLElement): NativeBrowserBounds {
+  const bounds = pane.getBoundingClientRect();
+  return {
+    x: Math.round(bounds.left + 1),
+    y: Math.round(bounds.top),
+    width: Math.max(0, Math.round(bounds.width - 1)),
+    height: Math.max(0, Math.round(bounds.height))
+  };
+}
+
+function fullReadBrowserBounds(): NativeBrowserBounds {
+  const sidebarWidth = Math.round(document.querySelector<HTMLElement>(".app-sidebar")?.getBoundingClientRect().width || 0);
+  const toolbarHeight = 64;
+  return {
+    x: sidebarWidth,
+    y: toolbarHeight,
+    width: Math.max(0, Math.round(window.innerWidth - sidebarWidth)),
+    height: Math.max(0, Math.round(window.innerHeight - toolbarHeight))
+  };
+}
 
 async function animateNativeBrowserBounds(target: NativeBrowserBounds, duration = 560) {
   const browser = window.knowledgeBrowser?.browser;
@@ -1465,13 +1585,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       return false;
     }
 
-    const bounds = pane.getBoundingClientRect();
-    const nextBounds = {
-      x: Math.round(bounds.left + 1),
-      y: Math.round(bounds.top),
-      width: Math.max(0, Math.round(bounds.width - 1)),
-      height: Math.max(0, Math.round(bounds.height))
-    };
+    const nextBounds = nativeBrowserPaneBounds(pane);
 
     if (browserHandoffPendingRef.current || browserHandoffInProgressRef.current) {
       return true;
@@ -1488,13 +1602,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       return;
     }
 
-    const bounds = pane.getBoundingClientRect();
-    const nextBounds = {
-      x: Math.round(bounds.left + 1),
-      y: Math.round(bounds.top),
-      width: Math.max(0, Math.round(bounds.width - 1)),
-      height: Math.max(0, Math.round(bounds.height))
-    };
+    const nextBounds = nativeBrowserPaneBounds(pane);
     browserHandoffPendingRef.current = false;
     browserHandoffInProgressRef.current = true;
 
@@ -1579,14 +1687,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       return;
     }
 
-    const sidebarWidth = Math.round(document.querySelector<HTMLElement>(".app-sidebar")?.getBoundingClientRect().width || 0);
-    const toolbarHeight = 64;
-    const targetBounds = {
-      x: sidebarWidth,
-      y: toolbarHeight,
-      width: Math.max(0, Math.round(window.innerWidth - sidebarWidth)),
-      height: Math.max(0, Math.round(window.innerHeight - toolbarHeight))
-    };
+    const targetBounds = fullReadBrowserBounds();
     browserHandoffInProgressRef.current = true;
 
     try {
@@ -2324,39 +2425,60 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
         </div>
       ) : null}
 
-      {coverDialogArticle ? (
-        <ArticleCoverDialog
-          article={coverDialogArticle}
-          candidates={coverCandidates}
-          selectedId={selectedCoverId}
-          loading={coverLoading}
-          saving={coverSaving}
-          error={coverError}
-          onSelect={setSelectedCoverId}
-          onClose={closeCoverDialog}
-          onApply={() => void applySelectedCover()}
-        />
-      ) : null}
+      <DialogPresence value={coverDialogArticle ? {
+        article: coverDialogArticle,
+        candidates: coverCandidates,
+        selectedId: selectedCoverId,
+        loading: coverLoading,
+        saving: coverSaving,
+        error: coverError
+      } : null}>
+        {(dialog) => (
+          <ArticleCoverDialog
+            article={dialog.article}
+            candidates={dialog.candidates}
+            selectedId={dialog.selectedId}
+            loading={dialog.loading}
+            saving={dialog.saving}
+            error={dialog.error}
+            onSelect={setSelectedCoverId}
+            onClose={closeCoverDialog}
+            onApply={() => void applySelectedCover()}
+          />
+        )}
+      </DialogPresence>
 
-      {deleteDialogArticle ? (
-        <ArticleDeleteDialog
-          article={deleteDialogArticle}
-          deleting={articleDeleting}
-          error={deleteError}
-          onClose={closeDeleteDialog}
-          onConfirm={() => void confirmDeleteArticle()}
-        />
-      ) : null}
+      <DialogPresence value={deleteDialogArticle ? {
+        article: deleteDialogArticle,
+        deleting: articleDeleting,
+        error: deleteError
+      } : null}>
+        {(dialog) => (
+          <ArticleDeleteDialog
+            article={dialog.article}
+            deleting={dialog.deleting}
+            error={dialog.error}
+            onClose={closeDeleteDialog}
+            onConfirm={() => void confirmDeleteArticle()}
+          />
+        )}
+      </DialogPresence>
 
-      {artifactDeleteTarget ? (
-        <ArtifactDeleteDialog
-          target={artifactDeleteTarget}
-          deleting={artifactDeleting}
-          error={artifactDeleteError}
-          onClose={closeArtifactDeleteDialog}
-          onConfirm={() => void confirmDeleteArtifact()}
-        />
-      ) : null}
+      <DialogPresence value={artifactDeleteTarget ? {
+        target: artifactDeleteTarget,
+        deleting: artifactDeleting,
+        error: artifactDeleteError
+      } : null}>
+        {(dialog) => (
+          <ArtifactDeleteDialog
+            target={dialog.target}
+            deleting={dialog.deleting}
+            error={dialog.error}
+            onClose={closeArtifactDeleteDialog}
+            onConfirm={() => void confirmDeleteArtifact()}
+          />
+        )}
+      </DialogPresence>
     </section>
   );
 }
@@ -2374,9 +2496,11 @@ type ArticleCoverDialogProps = {
 };
 
 function ArticleCoverDialog({ article, candidates, selectedId, loading, saving, error, onSelect, onClose, onApply }: ArticleCoverDialogProps) {
+  const animationState = useDialogAnimationState();
   return (
     <div
       className="cover-dialog-backdrop"
+      data-dialog-state={animationState}
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) {
@@ -2459,9 +2583,11 @@ type ArticleDeleteDialogProps = {
 };
 
 function ArticleDeleteDialog({ article, deleting, error, onClose, onConfirm }: ArticleDeleteDialogProps) {
+  const animationState = useDialogAnimationState();
   return createPortal(
     <div
       className="article-delete-dialog-backdrop"
+      data-dialog-state={animationState}
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) {
@@ -2477,7 +2603,7 @@ function ArticleDeleteDialog({ article, deleting, error, onClose, onConfirm }: A
           </div>
         </header>
         <p id="article-delete-dialog-description" className="article-delete-dialog__message">
-          This permanently deletes the source text, index, entities, excerpts, saved words, and AI chats linked to this article.
+          This permanently deletes the source text, index, excerpts, saved words, and AI chats linked to this article. Entities shared with other articles are kept; entities used only here are deleted.
         </p>
         {error ? <div className="article-delete-dialog__error">{error}</div> : null}
         <footer>
@@ -2501,6 +2627,7 @@ type ArtifactDeleteDialogProps = {
 };
 
 function ArtifactDeleteDialog({ target, deleting, error, onClose, onConfirm }: ArtifactDeleteDialogProps) {
+  const animationState = useDialogAnimationState();
   const label = target.kind === "excerpt" ? "excerpt" : "word";
   const title = target.kind === "excerpt"
     ? clipText(target.item.selectedText, 120)
@@ -2512,6 +2639,7 @@ function ArtifactDeleteDialog({ target, deleting, error, onClose, onConfirm }: A
   return createPortal(
     <div
       className="article-delete-dialog-backdrop"
+      data-dialog-state={animationState}
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) {
@@ -2789,15 +2917,22 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
           <div className="article-detail__empty">Select an article.</div>
         )}
       </div>
-      {sourceDialogOpen && article ? (
-        <ArticleSourceTextDialog
-          article={article}
-          sourceText={rawSourceText}
-          loading={sourceDialogLoading}
-          error={sourceDialogError}
-          onClose={() => setSourceDialogOpen(false)}
-        />
-      ) : null}
+      <DialogPresence value={sourceDialogOpen && article ? {
+        article,
+        sourceText: rawSourceText,
+        loading: sourceDialogLoading,
+        error: sourceDialogError
+      } : null}>
+        {(dialog) => (
+          <ArticleSourceTextDialog
+            article={dialog.article}
+            sourceText={dialog.sourceText}
+            loading={dialog.loading}
+            error={dialog.error}
+            onClose={() => setSourceDialogOpen(false)}
+          />
+        )}
+      </DialogPresence>
     </aside>
   );
 }
@@ -2811,9 +2946,11 @@ type ArticleSourceTextDialogProps = {
 };
 
 function ArticleSourceTextDialog({ article, sourceText, loading, error, onClose }: ArticleSourceTextDialogProps) {
+  const animationState = useDialogAnimationState();
   return createPortal(
     <div
       className="source-text-dialog-backdrop"
+      data-dialog-state={animationState}
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) {
@@ -3576,7 +3713,6 @@ type EntityPanelModel = {
   aliases: string[];
   createdAt: string;
   updatedAt: string;
-  locked: boolean;
 };
 
 type EntityPreviewPosition = {
@@ -3594,8 +3730,7 @@ function entityPanelModelFromArticleEntity(entity: ArticleEntity): EntityPanelMo
     markdown: entity.entityMarkdown || entity.description || "",
     aliases: entity.aliases || [],
     createdAt: entity.entityCreatedAt || "",
-    updatedAt: entity.entityUpdatedAt || "",
-    locked: entity.entityLocked === true
+    updatedAt: entity.entityUpdatedAt || ""
   };
 }
 
@@ -3608,8 +3743,7 @@ function entityPanelModelFromGraphNode(node: KnowledgeGraphNode): EntityPanelMod
     markdown: node.markdown || node.description || "",
     aliases: node.aliases || [],
     createdAt: node.entityCreatedAt || "",
-    updatedAt: node.entityUpdatedAt || "",
-    locked: node.entityLocked === true
+    updatedAt: node.entityUpdatedAt || ""
   };
 }
 
@@ -3631,7 +3765,7 @@ function EntityPreviewCard({ entity, position, onExpand, onOpenArticle }: {
         <div className="entity-preview-card__heading">
           <span>{entity.type}</span>
           <h3
-            contentEditable={!entity.locked}
+            contentEditable
             suppressContentEditableWarning
             spellCheck={false}
             onPaste={(event) => insertPlainText(event, true)}
@@ -4022,6 +4156,8 @@ type KnowledgeGraphNodeAttributes = {
   y: number;
   size: number;
   color: string;
+  labelColor: string;
+  fullLabel: string;
   kind: "article" | "entity";
   articleId?: string;
   entityType?: ArticleEntity["type"];
@@ -4072,13 +4208,13 @@ const knowledgeGraphSigmaSettings: Partial<SigmaSettings<KnowledgeGraphNodeAttri
   defaultEdgeColor: "#d9dcde",
   hideEdgesOnMove: false,
   hideLabelsOnMove: false,
-  labelColor: { color: "#303438" },
-  labelDensity: 0.75,
+  labelColor: { attribute: "labelColor", color: "#7c8389" },
+  labelDensity: 0.85,
   labelFont: "Inter, ui-sans-serif, system-ui, sans-serif",
-  labelGridCellSize: 96,
-  labelRenderedSizeThreshold: 6,
-  labelSize: 12,
-  labelWeight: "560",
+  labelGridCellSize: 124,
+  labelRenderedSizeThreshold: 5.5,
+  labelSize: 11,
+  labelWeight: "500",
   minCameraRatio: 0.12,
   maxCameraRatio: 4,
   minEdgeThickness: 0.5,
@@ -4105,6 +4241,12 @@ function getInitialGraphPosition(key: string, index: number) {
   };
 }
 
+function getGraphDisplayLabel(label: string, kind: "article" | "entity") {
+  const characters = Array.from(label.trim());
+  const maxLength = kind === "article" ? 52 : 34;
+  return characters.length > maxLength ? `${characters.slice(0, maxLength - 1).join("")}…` : label;
+}
+
 function buildKnowledgeGraph(data: KnowledgeGraph) {
   const graph = new Graph<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>({
     type: "undirected",
@@ -4116,17 +4258,19 @@ function buildKnowledgeGraph(data: KnowledgeGraph) {
     const articleCount = node.articleCount || 1;
 
     graph.addNode(node.id, {
-      label: node.label,
+      label: getGraphDisplayLabel(node.label, node.kind),
+      fullLabel: node.label,
       x: position.x,
       y: position.y,
       size: node.kind === "article" ? 12.5 : 5.8 + Math.min(4.5, Math.sqrt(articleCount) * 1.6),
       color: node.kind === "article" ? "#202124" : entityGraphColors[node.entityType || "other"],
+      labelColor: node.kind === "article" ? "#60676d" : "#92999f",
       kind: node.kind,
       articleId: node.articleId,
       entityType: node.entityType,
       description: node.description,
       articleIds: node.articleIds,
-      forceLabel: true,
+      forceLabel: false,
       zIndex: node.kind === "article" ? 2 : 1
     });
   });
@@ -4137,8 +4281,8 @@ function buildKnowledgeGraph(data: KnowledgeGraph) {
     }
 
     graph.addUndirectedEdgeWithKey(edge.id, edge.source, edge.target, {
-      color: edge.kind === "entity-relation" ? "#b9c7d1" : "#d9dcde",
-      size: edge.kind === "entity-relation" ? 1.15 : 0.8,
+      color: edge.kind === "entity-relation" ? "#cbd4d9" : "#e1e4e5",
+      size: edge.kind === "entity-relation" ? 1.55 : 1.15,
       kind: edge.kind,
       relationType: edge.relationType,
       zIndex: 0
@@ -4171,7 +4315,7 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
     const graph = sigma.getGraph();
     const forceNodes: ForceGraphNode[] = [];
     const forceLinks: ForceGraphLink[] = [];
-    const graphExtent = Math.max(4.2, Math.sqrt(Math.max(1, graph.order)) * 1.35);
+    const graphExtent = Math.max(4.2, Math.sqrt(Math.max(1, graph.order)) * 1.05);
 
     sigma.setCustomBBox({
       x: [-graphExtent, graphExtent],
@@ -4182,7 +4326,7 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
       forceNodes.push({
         id: node,
         kind: attributes.kind,
-        radius: attributes.kind === "article" ? 0.34 : 0.2,
+        radius: attributes.kind === "article" ? 0.42 : 0.24,
         x: attributes.x,
         y: attributes.y
       });
@@ -4198,11 +4342,11 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
       .alphaMin(0.003)
       .alphaDecay(0.035)
       .velocityDecay(0.58)
-      .force("link", forceLink<ForceGraphNode, ForceGraphLink>(forceLinks).id((node) => node.id).distance(0.65).strength(0.52))
-      .force("charge", forceManyBody<ForceGraphNode>().strength((node) => node.kind === "article" ? -1 : -0.55).distanceMax(5).theta(0.92))
-      .force("collision", forceCollide<ForceGraphNode>().radius((node) => node.radius).strength(0.72).iterations(1))
-      .force("x", forceX<ForceGraphNode>(0).strength(0.08))
-      .force("y", forceY<ForceGraphNode>(0).strength(0.08))
+      .force("link", forceLink<ForceGraphNode, ForceGraphLink>(forceLinks).id((node) => node.id).distance(0.82).strength(0.48))
+      .force("charge", forceManyBody<ForceGraphNode>().strength((node) => node.kind === "article" ? -1.25 : -0.7).distanceMax(6).theta(0.92))
+      .force("collision", forceCollide<ForceGraphNode>().radius((node) => node.radius).strength(0.82).iterations(2))
+      .force("x", forceX<ForceGraphNode>(0).strength(0.065))
+      .force("y", forceY<ForceGraphNode>(0).strength(0.065))
       .on("tick", () => {
         graph.updateEachNodeAttributes((node, attributes) => {
           const forceNode = forceNodesById.get(node);
@@ -4362,15 +4506,17 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
         if (node === selectedNodeId) {
           return {
             ...attributes,
+            label: attributes.fullLabel,
             forceLabel: true,
             highlighted: true,
+            labelColor: "#25292d",
             size: attributes.size * 1.14,
             zIndex: 4
           };
         }
 
         if (neighbors.has(node)) {
-          return { ...attributes, forceLabel: true, zIndex: 3 };
+          return { ...attributes, forceLabel: true, labelColor: "#626970", zIndex: 3 };
         }
 
         return { ...attributes, color: "#dfe2e3", label: "", zIndex: 0 };
@@ -4380,7 +4526,7 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
         const connected = source === selectedNodeId || target === selectedNodeId;
 
         return connected
-          ? { ...attributes, color: "#9ba5ad", size: 1.25, zIndex: 2 }
+          ? { ...attributes, color: "#8f9ba3", size: 2, zIndex: 2 }
           : { ...attributes, color: "#eceeef", size: 0.45, zIndex: 0 };
       }
     });
@@ -4462,7 +4608,6 @@ function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, classN
           markdown={entity.markdown}
           onCommit={(markdown) => void window.knowledgeBrowser?.entities.updateMarkdown(entity.id, markdown)}
           onOpenArticle={onOpenArticle}
-          editable={!entity.locked}
         />
       </div>
       {connections.length > 0 ? (
@@ -4638,10 +4783,164 @@ function relativeExploreTime(value: string) {
   return days < 7 ? `${days}d` : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(timestamp);
 }
 
-function ExplorePage({ onOpenUrl }: { onOpenUrl: (url: string) => void }) {
+function watchSourceDisplayUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return `${url.hostname.replace(/^www\./, "")}${url.pathname === "/" ? "" : url.pathname.replace(/\/$/, "")}`;
+  } catch {
+    return value;
+  }
+}
+
+function WatchSourcesDialog({ watches, onClose, onOpenUrl, onChanged }: {
+  watches: WatchSubscription[];
+  onClose: () => void;
+  onOpenUrl: (url: string) => void;
+  onChanged: () => void;
+}) {
+  const animationState = useDialogAnimationState();
+  const [busyWatchId, setBusyWatchId] = useState("");
+  const [removeTarget, setRemoveTarget] = useState<WatchSubscription | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    function handleKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !busyWatchId) onClose();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [busyWatchId, onClose]);
+
+  async function updateInterval(watch: WatchSubscription, intervalHours: 1 | 3 | 6) {
+    if (watch.intervalHours === intervalHours || busyWatchId) return;
+    setBusyWatchId(watch.id);
+    setError("");
+    try {
+      await window.knowledgeBrowser?.watch.update({ watchId: watch.id, intervalHours });
+      onChanged();
+    } catch {
+      setError("Could not update this source.");
+    } finally {
+      setBusyWatchId("");
+    }
+  }
+
+  async function removeWatch() {
+    if (!removeTarget || busyWatchId) return;
+    setBusyWatchId(removeTarget.id);
+    setError("");
+    try {
+      await window.knowledgeBrowser?.watch.remove(removeTarget.id);
+      setRemoveTarget(null);
+      onChanged();
+    } catch {
+      setError("Could not remove this source.");
+    } finally {
+      setBusyWatchId("");
+    }
+  }
+
+  return createPortal(
+    <div className="watch-sources-backdrop" data-dialog-state={animationState} role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !busyWatchId) onClose();
+    }}>
+      <section className="watch-sources-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-sources-title">
+        <header className="watch-sources-dialog__header">
+          <div>
+            <h2 id="watch-sources-title">Watch sources</h2>
+            <p>{watches.length} active {watches.length === 1 ? "source" : "sources"}</p>
+          </div>
+          <button className="icon-button" type="button" aria-label="Close watch sources" title="Close" disabled={Boolean(busyWatchId)} onClick={onClose}>
+            <X size={18} strokeWidth={1.9} />
+          </button>
+        </header>
+
+        <div className="watch-sources-list">
+          {watches.length === 0 ? (
+            <div className="watch-sources-list__empty">No watched sources yet.</div>
+          ) : null}
+          {watches.map((watch) => (
+            <div className="watch-source-row" data-error={watch.lastError ? "true" : "false"} key={watch.id}>
+              <button className="watch-source-row__identity" type="button" title={`Open ${watch.url}`} onClick={() => {
+                onClose();
+                onOpenUrl(watch.url);
+              }}>
+                <span className="watch-source-row__favicon">
+                  {watch.favicon ? <img src={watch.favicon} alt="" /> : <Globe2 size={16} strokeWidth={1.8} />}
+                </span>
+                <span>
+                  <strong>{watch.title || watch.siteName}</strong>
+                  <small>{watchSourceDisplayUrl(watch.url)}</small>
+                </span>
+              </button>
+
+              <div className="watch-source-row__status">
+                <span data-mode={watch.mode}>{watch.mode === "rss" ? "RSS" : "AI"}</span>
+                <small>{watch.lastError
+                  ? "Needs attention"
+                  : watch.lastCheckedAt
+                    ? `Checked ${relativeExploreTime(watch.lastCheckedAt)}`
+                    : "Not checked yet"}</small>
+              </div>
+
+              <div className="watch-source-row__interval" role="radiogroup" aria-label={`Check interval for ${watch.title}`}>
+                {([1, 3, 6] as const).map((hours) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={watch.intervalHours === hours}
+                    disabled={busyWatchId === watch.id}
+                    key={hours}
+                    onClick={() => void updateInterval(watch, hours)}
+                  >
+                    {hours}h
+                  </button>
+                ))}
+              </div>
+
+              <button className="watch-source-row__remove" type="button" aria-label={`Remove ${watch.title}`} title="Stop watching" disabled={Boolean(busyWatchId)} onClick={() => setRemoveTarget(watch)}>
+                <Trash2 size={15} strokeWidth={1.8} />
+              </button>
+              {watch.lastError ? <div className="watch-source-row__error">{watch.lastError}</div> : null}
+            </div>
+          ))}
+        </div>
+
+        {error ? <div className="watch-sources-dialog__error">{error}</div> : null}
+        {removeTarget ? (
+          <footer className="watch-sources-dialog__confirm">
+            <div>
+              <strong>Stop watching {removeTarget.siteName || removeTarget.title}?</strong>
+              <span>Updates from this source will also be removed from Explore.</span>
+            </div>
+            <button type="button" disabled={Boolean(busyWatchId)} onClick={() => setRemoveTarget(null)}>Cancel</button>
+            <button className="watch-sources-dialog__remove" type="button" disabled={Boolean(busyWatchId)} onClick={() => void removeWatch()}>
+              {busyWatchId ? "Removing..." : "Remove"}
+            </button>
+          </footer>
+        ) : null}
+      </section>
+    </div>,
+    document.body
+  );
+}
+
+function ExplorePage({ onOpenUrl, onPreviewOpenChange, onReturnToRead }: {
+  onOpenUrl: (url: string) => void;
+  onPreviewOpenChange: (open: boolean) => void;
+  onReturnToRead: (url: string) => void;
+}) {
   const [snapshot, setSnapshot] = useState<ExploreSnapshot>({ watches: [], items: [] });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [previewItemId, setPreviewItemId] = useState("");
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const browserPaneRef = useRef<HTMLDivElement>(null);
+  const previewWasOpenRef = useRef(false);
+  const previewCloseTimerRef = useRef<number | null>(null);
+  const browserExpandInProgressRef = useRef(false);
 
   async function loadSnapshot(refresh = false) {
     if (refresh) setRefreshing(true);
@@ -4661,54 +4960,182 @@ function ExplorePage({ onOpenUrl }: { onOpenUrl: (url: string) => void }) {
     return window.knowledgeBrowser?.watch.onChanged(() => void loadSnapshot());
   }, []);
 
-  async function openItem(item: ExploreItem) {
+  function syncExploreBrowserBounds() {
+    const pane = browserPaneRef.current;
+    if (!pane || !previewWasOpenRef.current || browserExpandInProgressRef.current) return false;
+    void window.knowledgeBrowser?.browser.setBounds(nativeBrowserPaneBounds(pane));
+    return true;
+  }
+
+  function openItem(item: ExploreItem) {
     setSnapshot((current) => ({
       ...current,
       items: current.items.map((candidate) => candidate.id === item.id ? { ...candidate, read: true } : candidate)
     }));
-    await window.knowledgeBrowser?.watch.markRead(item.id);
-    onOpenUrl(item.url);
+    void window.knowledgeBrowser?.watch.markRead(item.id);
+    setPreviewItemId(item.id);
+    if (previewOpen && previewUrl === item.url) {
+      syncExploreBrowserBounds();
+      void window.knowledgeBrowser?.browser.open(item.url);
+      return;
+    }
+    setPreviewUrl(item.url);
+    setPreviewOpen(true);
   }
 
+  function closePreview() {
+    setPreviewOpen(false);
+  }
+
+  async function expandPreview() {
+    if (!previewUrl || browserExpandInProgressRef.current) return;
+    browserExpandInProgressRef.current = true;
+    try {
+      await window.knowledgeBrowser?.browser.setPanelOpen(false);
+      await animateNativeBrowserBounds(fullReadBrowserBounds(), 560);
+      await window.knowledgeBrowser?.browser.setBounds(null);
+      onReturnToRead(previewUrl);
+    } finally {
+      browserExpandInProgressRef.current = false;
+    }
+  }
+
+  useEffect(() => {
+    onPreviewOpenChange(previewOpen);
+    return () => onPreviewOpenChange(false);
+  }, [onPreviewOpenChange, previewOpen]);
+
+  useEffect(() => {
+    const pane = browserPaneRef.current;
+    if (!pane) return;
+    const observer = new ResizeObserver(syncExploreBrowserBounds);
+    observer.observe(pane);
+    window.addEventListener("resize", syncExploreBrowserBounds);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", syncExploreBrowserBounds);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (previewCloseTimerRef.current !== null) {
+      window.clearTimeout(previewCloseTimerRef.current);
+      previewCloseTimerRef.current = null;
+    }
+
+    if (previewOpen && previewUrl) {
+      previewWasOpenRef.current = true;
+      syncExploreBrowserBounds();
+      void window.knowledgeBrowser?.browser.open(previewUrl);
+      return;
+    }
+
+    if (!previewWasOpenRef.current) {
+      void window.knowledgeBrowser?.browser.hide();
+      void window.knowledgeBrowser?.browser.setBounds(null);
+      return;
+    }
+
+    previewCloseTimerRef.current = window.setTimeout(() => {
+      previewWasOpenRef.current = false;
+      previewCloseTimerRef.current = null;
+      void window.knowledgeBrowser?.browser.hide();
+      void window.knowledgeBrowser?.browser.setBounds(null);
+    }, 460);
+
+    return () => {
+      if (previewCloseTimerRef.current !== null) {
+        window.clearTimeout(previewCloseTimerRef.current);
+        previewCloseTimerRef.current = null;
+      }
+    };
+  }, [previewOpen, previewUrl]);
+
+  useEffect(() => window.knowledgeBrowser?.browser.onPreviewClose(closePreview), []);
+  useEffect(() => window.knowledgeBrowser?.browser.onPreviewExpand?.(() => void expandPreview()), [previewUrl]);
+
   return (
-    <section className="explore-page" aria-label="Explore">
+    <section className="explore-page" aria-label="Explore" data-browser-preview={previewOpen ? "true" : "false"}>
       <div className="explore-shell">
         <header className="collection-header explore-header">
           <div>
             <h1>Explore</h1>
             <span>{snapshot.watches.length} watched {snapshot.watches.length === 1 ? "source" : "sources"}</span>
           </div>
-          <button className="icon-button" type="button" aria-label="Refresh watched sources" title="Refresh" disabled={refreshing} onClick={() => void loadSnapshot(true)}>
-            <RefreshCw size={17} strokeWidth={1.9} className={refreshing ? "explore-refresh-icon explore-refresh-icon--active" : "explore-refresh-icon"} />
-          </button>
-        </header>
-        {loading ? (
-          <div className="explore-loading">Checking watched sources...</div>
-        ) : snapshot.items.length === 0 ? (
-          <EmptyCollectionState
-            title={snapshot.watches.length ? "No updates yet." : "Nothing is being watched yet."}
-            body={snapshot.watches.length ? "New posts will appear here after the next check." : "Open a web page in Read and choose Watch."}
-          />
-        ) : (
-          <div className="explore-timeline" aria-label="Watched updates">
-            {snapshot.items.map((item) => (
-              <button className="explore-item" data-read={item.read ? "true" : "false"} type="button" key={item.id} onClick={() => void openItem(item)}>
-                <span className="explore-item__rail" aria-hidden="true"><i /></span>
-                <span className="explore-item__content">
-                  <span className="explore-item__source">
-                    {item.favicon ? <img src={item.favicon} alt="" /> : <Globe2 size={14} strokeWidth={1.8} />}
-                    <span>{item.sourceTitle || item.siteName}</span>
-                    <small>{relativeExploreTime(item.publishedAt || item.discoveredAt)}</small>
-                  </span>
-                  <strong>{item.title}</strong>
-                  {item.summary ? <p>{clipText(item.summary.replace(/<[^>]+>/g, " "), 280)}</p> : null}
-                </span>
-                <ChevronRight size={17} strokeWidth={1.8} aria-hidden="true" />
-              </button>
-            ))}
+          <div className="explore-header__actions">
+            <button className="explore-sources-button" type="button" onClick={() => setSourcesOpen(true)}>
+              <SettingsIcon size={15} strokeWidth={1.8} />
+              Sources
+            </button>
+            <button className="icon-button" type="button" aria-label="Refresh watched sources" title="Refresh" disabled={refreshing} onClick={() => void loadSnapshot(true)}>
+              <RefreshCw size={17} strokeWidth={1.9} className={refreshing ? "explore-refresh-icon explore-refresh-icon--active" : "explore-refresh-icon"} />
+            </button>
           </div>
-        )}
+        </header>
+        <div className="explore-content" data-browser-preview={previewOpen ? "true" : "false"}>
+          <div className="explore-feed-pane">
+            {loading ? (
+              <div className="explore-loading">Checking watched sources...</div>
+            ) : snapshot.items.length === 0 ? (
+              <EmptyCollectionState
+                title={snapshot.watches.length ? "No updates yet." : "Nothing is being watched yet."}
+                body={snapshot.watches.length ? "New posts will appear here after the next check." : "Open a web page in Read and choose Watch."}
+              />
+            ) : (
+              <div className="explore-timeline" aria-label="Watched updates">
+                {snapshot.items.map((item) => (
+                  <button
+                    className="explore-item"
+                    data-read={item.read ? "true" : "false"}
+                    data-selected={previewOpen && previewItemId === item.id ? "true" : "false"}
+                    type="button"
+                    key={item.id}
+                    onClick={() => void openItem(item)}
+                  >
+                    <span className="explore-item__rail" aria-hidden="true"><i /></span>
+                    <span className="explore-item__content">
+                      <span className="explore-item__source">
+                        {item.favicon ? <img src={item.favicon} alt="" /> : <Globe2 size={14} strokeWidth={1.8} />}
+                        <span>{item.sourceTitle || item.siteName}</span>
+                        <small>{item.publishedAt
+                          ? relativeExploreTime(item.publishedAt)
+                          : `Found ${relativeExploreTime(item.discoveredAt)}`}</small>
+                      </span>
+                      <strong>{item.title}</strong>
+                      {item.summary ? <p>{clipText(item.summary.replace(/<[^>]+>/g, " "), 280)}</p> : null}
+                    </span>
+                    {item.imageLocalUrl ? (
+                      <span className="explore-item__cover" aria-hidden="true">
+                        <img
+                          src={item.imageLocalUrl}
+                          alt=""
+                          loading="lazy"
+                          onError={(event) => { event.currentTarget.parentElement?.setAttribute("hidden", ""); }}
+                        />
+                      </span>
+                    ) : null}
+                    <ChevronRight size={17} strokeWidth={1.8} aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div ref={browserPaneRef} className="explore-browser-pane" aria-hidden={!previewOpen} />
+        </div>
       </div>
+      <DialogPresence value={sourcesOpen ? true : null}>
+        {() => (
+          <WatchSourcesDialog
+            watches={snapshot.watches}
+            onClose={() => setSourcesOpen(false)}
+            onOpenUrl={(url) => {
+              setSourcesOpen(false);
+              window.setTimeout(() => onOpenUrl(url), 300);
+            }}
+            onChanged={() => void loadSnapshot()}
+          />
+        )}
+      </DialogPresence>
     </section>
   );
 }
@@ -4727,7 +5154,10 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiBase, setApiBase] = useState(defaultOpenAIBase);
   const [openAIModel, setOpenAIModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
+  const [hasTavilyKey, setHasTavilyKey] = useState(false);
+  const [tavilyKeyInput, setTavilyKeyInput] = useState("");
   const [settingsStatus, setSettingsStatus] = useState("");
+  const [tavilyStatus, setTavilyStatus] = useState("");
   const [translationStatus, setTranslationStatus] = useState("");
   const [wallpaperStatus, setWallpaperStatus] = useState("");
   const [trajectoryViewerOpen, setTrajectoryViewerOpen] = useState(false);
@@ -4738,6 +5168,9 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
       setApiBase(result.apiBase || defaultOpenAIBase);
       setOpenAIModel(result.model || window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
       window.localStorage.setItem(openAIModelKey, result.model || defaultOpenAIModel);
+    });
+    window.knowledgeBrowser?.settings.getTavilyConfig().then((result) => {
+      setHasTavilyKey(result.hasKey);
     });
 
     return () => {
@@ -4808,6 +5241,26 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
     } catch {
       setSettingsStatus("Could not save model.");
     }
+  }
+
+  async function saveTavilyKey() {
+    if (!tavilyKeyInput.trim()) return;
+
+    try {
+      await window.knowledgeBrowser?.settings.saveTavilyKey(tavilyKeyInput);
+      setHasTavilyKey(true);
+      setTavilyKeyInput("");
+      setTavilyStatus("Tavily key saved.");
+    } catch {
+      setTavilyStatus("Could not save Tavily key.");
+    }
+  }
+
+  async function clearTavilyKey() {
+    await window.knowledgeBrowser?.settings.clearTavilyKey();
+    setHasTavilyKey(false);
+    setTavilyKeyInput("");
+    setTavilyStatus("Tavily key cleared.");
   }
 
   function saveTargetLanguage(nextLanguage: string) {
@@ -4939,6 +5392,41 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
 
             <div className="settings-status" role="status" aria-live="polite">
               {settingsStatus}
+            </div>
+          </section>
+
+          <section className="settings-section" aria-labelledby="settings-web-research">
+            <div className="settings-section__head">
+              <h2 id="settings-web-research">Web research</h2>
+              <p>{hasTavilyKey ? "Tavily available to the indexing agent" : "Add Tavily for search and fact-checking"}</p>
+            </div>
+
+            <div className="settings-field">
+              <label htmlFor="settings-tavily-key">Tavily API key</label>
+              <input
+                id="settings-tavily-key"
+                className="panel-input"
+                type="password"
+                value={tavilyKeyInput}
+                placeholder={hasTavilyKey ? "Saved" : "tvly-..."}
+                onChange={(event) => setTavilyKeyInput(event.target.value)}
+                onBlur={saveTavilyKey}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  }
+                }}
+              />
+              {hasTavilyKey ? (
+                <button className="panel-link-button" type="button" onClick={clearTavilyKey}>
+                  Clear key
+                </button>
+              ) : null}
+            </div>
+
+            <div className="settings-status" role="status" aria-live="polite">
+              {tavilyStatus}
             </div>
           </section>
 
@@ -5095,7 +5583,9 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
           </section>
         </div>
       </div>
-      {trajectoryViewerOpen ? <TrajectoryViewerDialog onClose={() => setTrajectoryViewerOpen(false)} /> : null}
+      <DialogPresence value={trajectoryViewerOpen ? true : null}>
+        {() => <TrajectoryViewerDialog onClose={() => setTrajectoryViewerOpen(false)} />}
+      </DialogPresence>
     </section>
   );
 }
@@ -5114,6 +5604,7 @@ function formatTrajectoryJson(value: unknown) {
 }
 
 function TrajectoryViewerDialog({ onClose }: { onClose: () => void }) {
+  const animationState = useDialogAnimationState();
   const [summaries, setSummaries] = useState<TrajectorySummary[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [trajectory, setTrajectory] = useState<AgentTrajectory | null>(null);
@@ -5191,6 +5682,7 @@ function TrajectoryViewerDialog({ onClose }: { onClose: () => void }) {
   return createPortal(
     <div
       className="trajectory-dialog-backdrop"
+      data-dialog-state={animationState}
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) onClose();
@@ -5386,6 +5878,8 @@ type CollectSnapshotEffect = {
   active: boolean;
 };
 
+type BrowserBackgroundSnapshot = Pick<CollectSnapshotEffect, "dataUrl" | "bounds">;
+
 type TranslationPanelState = {
   source: string;
   result: string;
@@ -5403,15 +5897,44 @@ type AssistantRunState = {
   error?: string;
 };
 
-type WatchAgentPrompt = {
-  url: string;
-  title: string;
-  siteName: string;
-  favicon?: string;
-};
+function cleanWatchPreviewText(value: string) {
+  const document = new DOMParser().parseFromString(value, "text/html");
+  return (document.body.textContent || "").replace(/\s+/g, " ").trim();
+}
 
-function WatchAgentDialog({ probe, intervalHours, busy, error, onIntervalChange, onCancel, onConfirm }: {
-  probe: WatchAgentPrompt;
+function formatWatchPreviewDate(value: string) {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return cleanWatchPreviewText(value);
+  return new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric"
+  }).format(timestamp);
+}
+
+function WatchDialogBackground({ snapshot, staging = false }: {
+  snapshot: BrowserBackgroundSnapshot;
+  staging?: boolean;
+}) {
+  return (
+    <div
+      className={staging ? "watch-dialog-background watch-dialog-background--staging" : "watch-dialog-background"}
+      aria-hidden="true"
+      style={{
+        left: snapshot.bounds.x,
+        top: snapshot.bounds.y,
+        width: snapshot.bounds.width,
+        height: snapshot.bounds.height
+      }}
+    >
+      <img src={snapshot.dataUrl} alt="" draggable={false} />
+    </div>
+  );
+}
+
+function WatchPreviewDialog({ preview, backgroundSnapshot, intervalHours, busy, error, onIntervalChange, onCancel, onConfirm }: {
+  preview: WatchPreview;
+  backgroundSnapshot: BrowserBackgroundSnapshot | null;
   intervalHours: 1 | 3 | 6;
   busy: boolean;
   error: string;
@@ -5419,36 +5942,87 @@ function WatchAgentDialog({ probe, intervalHours, busy, error, onIntervalChange,
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const animationState = useDialogAnimationState();
   return createPortal(
-    <div className="watch-dialog-backdrop" role="presentation" onMouseDown={(event) => {
+    <div className="watch-dialog-backdrop" data-dialog-state={animationState} role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget && !busy) onCancel();
     }}>
-      <section className="watch-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-dialog-title">
-        <header>
+      {backgroundSnapshot ? <WatchDialogBackground snapshot={backgroundSnapshot} /> : null}
+      <section className="watch-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-dialog-title">
+        <header className="watch-preview-dialog__header">
           <div>
-            <span className="watch-dialog__eyebrow">AI monitor</span>
-            <h2 id="watch-dialog-title">Watch {probe.siteName}</h2>
-            <p>No RSS feed was found. StarIsle can build a small DOM monitor for this page.</p>
+            <h2 id="watch-dialog-title">Watch this source?</h2>
+            <p>Review what StarIsle found before subscribing.</p>
           </div>
           <button className="icon-button" type="button" aria-label="Close" title="Close" disabled={busy} onClick={onCancel}>
             <X size={18} strokeWidth={1.9} />
           </button>
         </header>
-        <div className="watch-dialog__interval">
-          <label>Check for updates</label>
-          <div role="radiogroup" aria-label="Watch interval">
-            {([1, 3, 6] as const).map((hours) => (
-              <button type="button" role="radio" aria-checked={intervalHours === hours} key={hours} onClick={() => onIntervalChange(hours)}>
-                {hours}h
-              </button>
-            ))}
-          </div>
+
+        <div className="watch-preview-dialog__body">
+          <aside className="watch-preview-source">
+            <div className="watch-preview-source__identity">
+              <span>
+                {preview.favicon ? <img src={preview.favicon} alt="" /> : <Globe2 size={18} strokeWidth={1.8} />}
+              </span>
+              <div>
+                <strong>{preview.sourceTitle || preview.siteName}</strong>
+                <small>{preview.siteName}</small>
+              </div>
+            </div>
+
+            <dl className="watch-preview-source__facts">
+              <div>
+                <dt>Base URL</dt>
+                <dd title={preview.baseUrl}>{preview.baseUrl}</dd>
+              </div>
+              <div>
+                <dt>Method</dt>
+                <dd><span data-method={preview.method}>{preview.method === "rss" ? "RSS / Atom" : "AI monitor"}</span></dd>
+              </div>
+              {preview.feedUrl ? (
+                <div>
+                  <dt>Feed</dt>
+                  <dd title={preview.feedUrl}>{watchSourceDisplayUrl(preview.feedUrl)}</dd>
+                </div>
+              ) : null}
+            </dl>
+
+            <div className="watch-dialog__interval">
+              <label>Check for updates</label>
+              <div role="radiogroup" aria-label="Watch interval">
+                {([1, 3, 6] as const).map((hours) => (
+                  <button type="button" role="radio" aria-checked={intervalHours === hours} key={hours} onClick={() => onIntervalChange(hours)}>
+                    {hours}h
+                  </button>
+                ))}
+              </div>
+            </div>
+          </aside>
+
+          <main className="watch-preview-items">
+            <header>
+              <h3>Latest articles</h3>
+            </header>
+            <div>
+              {preview.items.map((item, index) => (
+                <article className="watch-preview-item" key={`${item.url}-${index}`}>
+                  <div>
+                    <strong>{cleanWatchPreviewText(item.title)}</strong>
+                    {item.summary ? <p>{cleanWatchPreviewText(item.summary)}</p> : null}
+                    {item.publishedText ? <small>{formatWatchPreviewDate(item.publishedText)}</small> : null}
+                  </div>
+                </article>
+              ))}
+            </div>
+          </main>
         </div>
+
         {error ? <p className="watch-dialog__error">{error}</p> : null}
-        <footer>
+        <footer className="watch-preview-dialog__footer">
           <button className="watch-dialog__cancel" type="button" disabled={busy} onClick={onCancel}>Cancel</button>
           <button className="watch-dialog__confirm" type="button" disabled={busy} onClick={onConfirm}>
-            {busy ? "Building monitor..." : "Build monitor"}
+            {busy ? "Subscribing..." : "Start watching"}
           </button>
         </footer>
       </section>
@@ -5565,11 +6139,13 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const [activeThread, setActiveThread] = useState<AIThread | null>(null);
   const [collectSnapshotEffect, setCollectSnapshotEffect] = useState<CollectSnapshotEffect | null>(null);
   const [watchState, setWatchState] = useState<"idle" | "checking" | "watched" | "error">("idle");
-  const [watchAgentPrompt, setWatchAgentPrompt] = useState<WatchAgentPrompt | null>(null);
+  const [watchPreview, setWatchPreview] = useState<WatchPreview | null>(null);
+  const [watchBackgroundSnapshot, setWatchBackgroundSnapshot] = useState<BrowserBackgroundSnapshot | null>(null);
   const [watchIntervalHours, setWatchIntervalHours] = useState<1 | 3 | 6>(3);
-  const [watchAgentError, setWatchAgentError] = useState("");
-  const [watchAgentBusy, setWatchAgentBusy] = useState(false);
+  const [watchPreviewError, setWatchPreviewError] = useState("");
+  const [watchPreviewBusy, setWatchPreviewBusy] = useState(false);
   const collectEffectTimerRef = useRef<number | null>(null);
+  const watchBackgroundReleaseTimerRef = useRef<number | null>(null);
   const collectEffectMountedRef = useRef(true);
   const browserHandoffRef = useRef(false);
 
@@ -5590,6 +6166,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
 
       if (collectEffectTimerRef.current !== null) {
         window.clearTimeout(collectEffectTimerRef.current);
+      }
+      if (watchBackgroundReleaseTimerRef.current !== null) {
+        window.clearTimeout(watchBackgroundReleaseTimerRef.current);
       }
     };
   }, []);
@@ -5642,14 +6221,26 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   }, [aiPanelOpen]);
 
   useEffect(() => {
+    if (currentDocumentType !== "pdf" && panelTab === "translation") {
+      setPanelTab("assistant");
+      void window.knowledgeBrowser?.translation?.deactivatePanel?.();
+    }
+  }, [currentDocumentType, panelTab]);
+
+  useEffect(() => {
     setActiveThread(null);
     setAssistantAnnotations([]);
     setAssistantInput("");
     setAssistantRun(null);
     setCollectState("idle");
     setCollectedArticleId("");
-    setWatchAgentPrompt(null);
-    setWatchAgentError("");
+    setWatchPreview(null);
+    if (watchBackgroundReleaseTimerRef.current !== null) {
+      window.clearTimeout(watchBackgroundReleaseTimerRef.current);
+      watchBackgroundReleaseTimerRef.current = null;
+    }
+    setWatchBackgroundSnapshot(null);
+    setWatchPreviewError("");
     setWatchState("idle");
     if (inferRecentDocumentType(currentUrl) === "web") {
       void window.knowledgeBrowser?.watch.getByUrl(currentUrl).then((watch) => {
@@ -5734,6 +6325,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   useEffect(() => {
     return window.knowledgeBrowser?.translation?.onPanelEvent?.((event) => {
       if (event.type === "open") {
+        if (currentDocumentType !== "pdf") return;
         setAiPanelOpen(true);
         setPanelTab("translation");
         setTranslationPanel({
@@ -5764,7 +6356,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
         return current;
       });
     });
-  }, []);
+  }, [currentDocumentType]);
 
   useEffect(() => {
     return window.knowledgeBrowser?.assistant?.onEvent((event) => {
@@ -5978,15 +6570,31 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   async function handleWatchButtonClick() {
     if (watchState === "checking" || watchState === "watched" || currentDocumentType === "pdf") return;
     setWatchState("checking");
-    setWatchAgentError("");
-    onShowNotice("Looking for a feed...");
+    setWatchPreviewError("");
+    onShowNotice("Analyzing this source...");
 
     try {
       const result = await window.knowledgeBrowser?.watch.watchCurrentPage();
       if (!result) throw new Error("WATCH_UNAVAILABLE");
-      if (result.status === "needs-agent") {
+      if (result.status === "preview") {
+        const backgroundSnapshot = await window.knowledgeBrowser?.browser.captureBackground();
+        if (watchBackgroundReleaseTimerRef.current !== null) {
+          window.clearTimeout(watchBackgroundReleaseTimerRef.current);
+          watchBackgroundReleaseTimerRef.current = null;
+        }
+        if (backgroundSnapshot) {
+          const decoded = new Image();
+          decoded.src = backgroundSnapshot.dataUrl;
+          await decoded.decode().catch(() => undefined);
+        }
+        setWatchBackgroundSnapshot(backgroundSnapshot || null);
+        if (backgroundSnapshot) {
+          await new Promise<void>((resolve) => window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => resolve());
+          }));
+        }
         setWatchState("idle");
-        setWatchAgentPrompt(result.probe);
+        setWatchPreview(result.preview);
         onShowNotice("");
         return;
       }
@@ -6000,28 +6608,39 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     window.setTimeout(() => onShowNotice(""), 2200);
   }
 
-  async function buildAgentWatch() {
-    if (!watchAgentPrompt || watchAgentBusy) return;
-    setWatchAgentBusy(true);
-    setWatchAgentError("");
+  async function confirmWatch() {
+    if (!watchPreview || watchPreviewBusy) return;
+    setWatchPreviewBusy(true);
+    setWatchPreviewError("");
     try {
-      await window.knowledgeBrowser?.watch.createAgent({
-        url: watchAgentPrompt.url,
+      await window.knowledgeBrowser?.watch.confirm({
+        token: watchPreview.token,
         intervalHours: watchIntervalHours
       });
-      setWatchAgentPrompt(null);
+      setWatchPreview(null);
+      scheduleWatchBackgroundRelease();
       setWatchState("watched");
-      onShowNotice("AI monitor created.");
+      onShowNotice("Watching this source.");
       window.setTimeout(() => onShowNotice(""), 2200);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "WATCH_AGENT_FAILED";
-      setWatchAgentError(message.includes("OPENAI_KEY_MISSING")
-        ? "Add an OpenAI key in Settings, then try again."
-        : "The page structure could not be monitored reliably.");
+      const message = error instanceof Error ? error.message : "WATCH_CONFIRM_FAILED";
+      setWatchPreviewError(message.includes("WATCH_PREVIEW_EXPIRED")
+        ? "This preview expired. Close it and analyze the source again."
+        : "Could not subscribe to this source.");
       setWatchState("error");
     } finally {
-      setWatchAgentBusy(false);
+      setWatchPreviewBusy(false);
     }
+  }
+
+  function scheduleWatchBackgroundRelease() {
+    if (watchBackgroundReleaseTimerRef.current !== null) {
+      window.clearTimeout(watchBackgroundReleaseTimerRef.current);
+    }
+    watchBackgroundReleaseTimerRef.current = window.setTimeout(() => {
+      watchBackgroundReleaseTimerRef.current = null;
+      setWatchBackgroundSnapshot(null);
+    }, 450);
   }
 
   function removeAssistantAnnotation(annotationId: string) {
@@ -6171,7 +6790,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               title={watchState === "watched" ? "Watching" : "Watch for updates"}
               onClick={() => void handleWatchButtonClick()}
             >
-              {watchState === "watched" ? <Check size={17} strokeWidth={2} /> : <ShieldPlus size={17} strokeWidth={1.9} />}
+              {watchState === "watched" ? <Check size={17} strokeWidth={2} /> : <BellPlus size={17} strokeWidth={1.9} />}
               {watchState === "checking" ? "Checking" : watchState === "watched" ? "Watching" : "Watch"}
             </button>
           ) : null}
@@ -6214,26 +6833,41 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
         document.body
       ) : null}
 
+      {watchBackgroundSnapshot && !watchPreview ? createPortal(
+        <WatchDialogBackground snapshot={watchBackgroundSnapshot} staging />,
+        document.body
+      ) : null}
+
       <div className="browser-notice" role="status" aria-live="polite">
         {notice}
       </div>
 
-      {watchAgentPrompt ? (
-        <WatchAgentDialog
-          probe={watchAgentPrompt}
-          intervalHours={watchIntervalHours}
-          busy={watchAgentBusy}
-          error={watchAgentError}
-          onIntervalChange={setWatchIntervalHours}
-          onCancel={() => {
-            if (watchAgentBusy) return;
-            setWatchAgentPrompt(null);
-            setWatchAgentError("");
-            setWatchState("idle");
-          }}
-          onConfirm={() => void buildAgentWatch()}
-        />
-      ) : null}
+      <DialogPresence value={watchPreview ? {
+        preview: watchPreview,
+        backgroundSnapshot: watchBackgroundSnapshot,
+        intervalHours: watchIntervalHours,
+        busy: watchPreviewBusy,
+        error: watchPreviewError
+      } : null}>
+        {(dialog) => (
+          <WatchPreviewDialog
+            preview={dialog.preview}
+            backgroundSnapshot={dialog.backgroundSnapshot}
+            intervalHours={dialog.intervalHours}
+            busy={dialog.busy}
+            error={dialog.error}
+            onIntervalChange={setWatchIntervalHours}
+            onCancel={() => {
+              if (watchPreviewBusy) return;
+              setWatchPreview(null);
+              scheduleWatchBackgroundRelease();
+              setWatchPreviewError("");
+              setWatchState("idle");
+            }}
+            onConfirm={() => void confirmWatch()}
+          />
+        )}
+      </DialogPresence>
 
       <div className="browser-workspace" data-panel-open={aiPanelOpen}>
         <aside className="ai-panel" aria-label="Tools" aria-hidden={!aiPanelOpen}>
@@ -6246,9 +6880,11 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
               <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("assistant")}>
                 Assistant
               </button>
-              <button className={panelTab === "translation" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("translation")}>
-                Translation
-              </button>
+              {currentDocumentType === "pdf" ? (
+                <button className={panelTab === "translation" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("translation")}>
+                  Translation
+                </button>
+              ) : null}
               <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("excerpts")}>
                 Excerpts
               </button>

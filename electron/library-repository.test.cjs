@@ -6,6 +6,7 @@ const test = require("node:test");
 const {
   createLibraryRepository,
   normalizeEntityIdentity,
+  serializeEntityMarkdown,
   scoreEntitySimilarity
 } = require("./library-repository.cjs");
 
@@ -21,6 +22,84 @@ test("scores established aliases as exact identity matches", () => {
     { title: "RAG", aliases: ["retrieval augmented generation"] }
   );
   assert.equal(match.score, 1);
+});
+
+test("removes legacy entity locks and serializes entities without lock metadata", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "starisle-library-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, "entities"), { recursive: true });
+  await fs.writeFile(path.join(root, "entities", "entity_legacy.md"), `---\nid: "entity_legacy"\ntype: "concept"\ntitle: "Legacy"\naliases:\ncreated_at: "2026-01-01T00:00:00.000Z"\nupdated_at: "2026-01-01T00:00:00.000Z"\nlocked: true\n---\n\nLegacy is editable.\n`);
+  const repository = createLibraryRepository(() => root);
+  const entities = await repository.readEntities();
+  assert.equal(entities.get("entity_legacy").body, "Legacy is editable.");
+  assert.equal(Object.hasOwn(entities.get("entity_legacy"), "locked"), false);
+  assert.doesNotMatch(await fs.readFile(path.join(root, "entities", "entity_legacy.md"), "utf8"), /^locked:/m);
+  assert.doesNotMatch(serializeEntityMarkdown({
+    id: "entity_test",
+    type: "concept",
+    title: "Test",
+    aliases: [],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    body: "Test body."
+  }), /^locked:/m);
+});
+
+test("edits one exact entity-body occurrence", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "starisle-library-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repository = createLibraryRepository(() => root);
+  await repository.upsertEntity({
+    id: "entity_swarm",
+    title: "Agent swarm",
+    type: "concept",
+    aliases: [],
+    body: "Agent swarm is an article-relative fragment. It needs a reusable definition."
+  });
+  const result = await repository.editEntity(
+    "entity_swarm",
+    "an article-relative fragment",
+    "a multi-agent coordination pattern"
+  );
+  assert.equal(result.edited, true);
+  assert.equal(
+    (await repository.readEntities()).get("entity_swarm").body,
+    "Agent swarm is a multi-agent coordination pattern. It needs a reusable definition."
+  );
+});
+
+test("deleting an article removes only its orphan entities", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "starisle-library-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repository = createLibraryRepository(() => root);
+  await repository.upsertEntity({ id: "entity_shared", title: "Shared", type: "concept", aliases: [], body: "Shared entity." });
+  await repository.upsertEntity({ id: "entity_orphan", title: "Orphan", type: "concept", aliases: [], body: "Article-only entity." });
+  await repository.upsertEntity({ id: "entity_standalone", title: "Standalone", type: "concept", aliases: [], body: "Standalone entity." });
+
+  for (const [articleId, entityIds] of [
+    ["article_one", ["entity_shared", "entity_orphan"]],
+    ["article_two", ["entity_shared"]]
+  ]) {
+    const articleDir = repository.getArticleDir(articleId);
+    await fs.mkdir(articleDir, { recursive: true });
+    await fs.writeFile(path.join(articleDir, "artifacts.json"), JSON.stringify({
+      entityMentions: entityIds.map((entityId) => ({ entityId, role: "test", importance: 1 }))
+    }));
+  }
+  await repository.upsertEntityRelations([{
+    sourceEntityId: "entity_shared",
+    targetEntityId: "entity_orphan",
+    type: "related",
+    description: "Only supported by article one.",
+    strength: 1
+  }], "article_one");
+
+  const result = await repository.removeArticle("article_one");
+  assert.deepEqual(result.removedEntityIds, ["entity_orphan"]);
+  await assert.rejects(fs.access(path.join(root, "entities", "entity_orphan.md")));
+  await fs.access(path.join(root, "entities", "entity_shared.md"));
+  await fs.access(path.join(root, "entities", "entity_standalone.md"));
+  assert.equal((await repository.readEntityRelations()).length, 0);
 });
 
 test("finds reusable entities and deduplicates persisted relations", async (context) => {
@@ -91,4 +170,5 @@ test("finds reusable entities and deduplicates persisted relations", async (cont
   await repository.markExploreItemRead("explore_entry");
   assert.equal((await repository.readExploreItems())[0].read, true);
   assert.equal(await repository.removeWatch(watch.id), true);
+  assert.equal((await repository.readExploreItems()).length, 0);
 });

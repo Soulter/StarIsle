@@ -8,7 +8,10 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     saveOpenAIKey: (apiKey) => ipcRenderer.invoke("settings:save-openai-key", apiKey),
     saveOpenAIBase: (apiBase) => ipcRenderer.invoke("settings:save-openai-base", apiBase),
     saveOpenAIModel: (model) => ipcRenderer.invoke("settings:save-openai-model", model),
-    clearOpenAIKey: () => ipcRenderer.invoke("settings:clear-openai-key")
+    clearOpenAIKey: () => ipcRenderer.invoke("settings:clear-openai-key"),
+    getTavilyConfig: () => ipcRenderer.invoke("settings:get-tavily-config"),
+    saveTavilyKey: (apiKey) => ipcRenderer.invoke("settings:save-tavily-key", apiKey),
+    clearTavilyKey: () => ipcRenderer.invoke("settings:clear-tavily-key")
   },
   library: {
     openFolder: () => ipcRenderer.invoke("library:open-folder")
@@ -24,10 +27,11 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   watch: {
     getByUrl: (url) => ipcRenderer.invoke("watch:get-by-url", url),
     watchCurrentPage: () => ipcRenderer.invoke("watch:current-page"),
-    createAgent: (payload) => ipcRenderer.invoke("watch:create-agent", payload),
+    confirm: (payload) => ipcRenderer.invoke("watch:confirm", payload),
     list: () => ipcRenderer.invoke("watch:list"),
     refresh: () => ipcRenderer.invoke("watch:refresh"),
     markRead: (itemId) => ipcRenderer.invoke("watch:mark-read", itemId),
+    update: (payload) => ipcRenderer.invoke("watch:update", payload),
     remove: (watchId) => ipcRenderer.invoke("watch:remove", watchId),
     onChanged: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
@@ -38,6 +42,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   browser: {
     open: (url) => ipcRenderer.invoke("browser:open", url),
     hide: () => ipcRenderer.invoke("browser:hide"),
+    captureBackground: () => ipcRenderer.invoke("browser:capture-background"),
     captureSnapshot: (target) => ipcRenderer.invoke("browser:capture-snapshot", target),
     playCollectFlash: () => ipcRenderer.invoke("browser:play-collect-flash"),
     setPanelOpen: (open) => ipcRenderer.invoke("browser:set-panel-open", open),
