@@ -26,7 +26,7 @@ const execFileAsync = promisify(execFile);
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const TOOLBAR_HEIGHT = 64;
 const DEFAULT_SIDEBAR_WIDTH = 184;
-const AI_PANEL_WIDTH = 360;
+const AI_PANEL_WIDTH = 384;
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
 const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const ARTICLE_IMAGE_PROTOCOL = "kb-image";
@@ -2296,6 +2296,28 @@ function extractTitleFromHtml(html, fallbackTitle = "") {
   return stripHtmlTags(titleMatch?.[1] || fallbackTitle);
 }
 
+function sourceMarkdownLink(label, href, baseUrl) {
+  const text = stripHtmlTags(label);
+  if (!text || !href) return text;
+
+  try {
+    const url = new URL(decodeHtmlEntities(href), baseUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return text;
+    const safeLabel = text.replace(/([\\[\]])/g, "\\$1");
+    const safeUrl = url.href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return `[${safeLabel}](${safeUrl})`;
+  } catch {
+    return text;
+  }
+}
+
+function htmlTextWithLinks(value, baseUrl) {
+  const linked = String(value || "").replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_match, attributes, label) => (
+    sourceMarkdownLink(label, getHtmlAttribute(`<a ${attributes}>`, "href"), baseUrl)
+  ));
+  return stripHtmlTags(linked);
+}
+
 function extractReadableTextFromHtml(html, article) {
   const withoutNoise = String(html || "")
     .replace(/<!--[\s\S]*?-->/g, " ")
@@ -2310,7 +2332,7 @@ function extractReadableTextFromHtml(html, article) {
   const lineMatches = scope.match(/<(h[1-6]|p|li|blockquote|pre|figcaption|td|th)\b[^>]*>[\s\S]*?<\/\1>/gi) || [];
   const lines = lineMatches.map((segment) => {
     const tag = segment.match(/^<([a-z0-9]+)/i)?.[1]?.toLowerCase() || "";
-    const text = stripHtmlTags(segment);
+    const text = htmlTextWithLinks(segment, article.url);
 
     if (!text) {
       return "";
@@ -2333,7 +2355,7 @@ function extractReadableTextFromHtml(html, article) {
   let readableText = uniqueReadableLines(lines).join("\n\n");
 
   if (!readableText) {
-    readableText = stripHtmlTags(scope);
+    readableText = htmlTextWithLinks(scope, article.url);
   }
 
   const title = extractTitleFromHtml(withoutNoise, article.title);
@@ -2398,6 +2420,37 @@ function collectBrowserReadableText() {
       rect.height > 0;
   }
 
+  function normalizeInlineText(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function resolveLink(value) {
+    try {
+      const url = new URL(String(value || "").trim(), document.baseURI);
+      return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function serializeInline(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+    if (!(node instanceof Element)) return "";
+    if (node.getAttribute("aria-hidden") === "true" || node.hasAttribute("hidden")) return "";
+    const tag = node.tagName.toLowerCase();
+    if (tag === "br") return " ";
+    if (tag === "img") return node.getAttribute("alt") || "";
+    const content = Array.from(node.childNodes).map(serializeInline).join("");
+
+    if (tag !== "a") return content;
+    const label = normalizeInlineText(content || node.getAttribute("aria-label") || node.getAttribute("title"));
+    const href = resolveLink(node.getAttribute("href"));
+    if (!label || !href) return label;
+    const safeLabel = label.replace(/([\\[\]])/g, "\\$1");
+    const safeUrl = href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return `[${safeLabel}](${safeUrl})`;
+  }
+
   function rootScore(element) {
     const textLength = normalizeText(element.innerText || element.textContent || "").length;
     const noisy = element.querySelectorAll("nav, header, footer, aside, form, button, [role='navigation']").length;
@@ -2421,7 +2474,7 @@ function collectBrowserReadableText() {
     }
 
     const tag = element.tagName.toLowerCase();
-    const text = normalizeText(element.innerText || element.textContent || "");
+    const text = normalizeInlineText(serializeInline(element));
 
     if (!text || text.length < 2) {
       continue;
@@ -2445,7 +2498,7 @@ function collectBrowserReadableText() {
     .join("\n\n");
 
   if (!readableText) {
-    readableText = normalizeText(root.innerText || root.textContent || "");
+    readableText = normalizeInlineText(serializeInline(root));
   }
 
   return {
@@ -3384,6 +3437,7 @@ function installSelectionToolbar() {
   let highlightMenu = null;
   let highlightColor = "yellow";
   let selectionText = "";
+  let selectionMarkdownText = "";
   let wordbookPayload = null;
   let selectionTimer = 0;
   let hideTimer = 0;
@@ -3404,6 +3458,49 @@ function installSelectionToolbar() {
 
   function normalizeText(text) {
     return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function selectionMarkdown(selection, fallbackText) {
+    if (!selection || selection.rangeCount === 0 || window.__starislePdf?.getSelectionContext?.(fallbackText)) {
+      return normalizeText(fallbackText).slice(0, maxTextLength);
+    }
+
+    function resolveLink(value) {
+      try {
+        const url = new URL(String(value || "").trim(), document.baseURI);
+        return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+      } catch {
+        return "";
+      }
+    }
+
+    function serialize(node) {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+      const children = Array.from(node.childNodes || []).map(serialize).join("");
+      if (!(node instanceof Element)) return children;
+      if (node.getAttribute("aria-hidden") === "true" || node.hasAttribute("hidden")) return "";
+      const tag = node.tagName.toLowerCase();
+      if (tag === "br") return " ";
+      if (tag === "img") return node.getAttribute("alt") || "";
+      if (tag === "a") {
+        const label = normalizeText(children || node.getAttribute("aria-label") || node.getAttribute("title"));
+        const href = resolveLink(node.getAttribute("href"));
+        if (!label || !href) return label;
+        const safeLabel = label.replace(/([\\[\]])/g, "\\$1");
+        const safeUrl = href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+        return `[${safeLabel}](${safeUrl})`;
+      }
+      return /^(?:address|article|aside|blockquote|div|figcaption|figure|h[1-6]|li|main|p|pre|section|td|th)$/.test(tag)
+        ? ` ${children} `
+        : children;
+    }
+
+    try {
+      const fragment = selection.getRangeAt(0).cloneContents();
+      return normalizeText(serialize(fragment)).slice(0, maxTextLength) || normalizeText(fallbackText).slice(0, maxTextLength);
+    } catch {
+      return normalizeText(fallbackText).slice(0, maxTextLength);
+    }
   }
 
   function highlightName(color) {
@@ -4610,6 +4707,7 @@ function installSelectionToolbar() {
     }
 
     selectionText = text.slice(0, maxTextLength);
+    selectionMarkdownText = selectionMarkdown(selection, selectionText);
     wordbookPayload = Date.now() - lastDoubleClickAt < 750 ? buildWordbookPayload(selection, text) : null;
     const popover = ensureRoot();
     popover.dataset.visible = "true";
@@ -4646,6 +4744,7 @@ function installSelectionToolbar() {
     const payload = {
       action,
       text: selectionText,
+      markdown: selectionMarkdownText || selectionText,
       input: normalizeText(input?.value || "").slice(0, 1000),
       url: pdfContext?.url || window.location.href,
       title: pdfContext?.title || document.title,

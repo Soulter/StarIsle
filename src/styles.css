@@ -5306,7 +5306,7 @@ button {
   width: 0;
   overflow: hidden;
   border-left: 1px solid rgba(0, 0, 0, 0.06);
-  background: #fbfcfc;
+  background: #ffffff;
   color: #202124;
   opacity: 0;
   transition:
@@ -5315,7 +5315,7 @@ button {
 }
 
 .browser-workspace[data-panel-open="true"] .ai-panel {
-  width: 360px;
+  width: 384px;
   opacity: 1;
 }
 
@@ -5345,7 +5345,7 @@ button {
   top: 0;
   z-index: 1;
   padding-bottom: 2px;
-  background: #fbfcfc;
+  background: #ffffff;
 }
 
 .panel-tab {
@@ -5712,6 +5712,7 @@ button {
   min-width: 0;
   color: #20252b;
   font-size: 14px;
+  font-weight: 500;
   line-height: 1.68;
   overflow-wrap: anywhere;
 }

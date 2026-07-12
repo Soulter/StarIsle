@@ -31,6 +31,7 @@ import {
   ImageOff,
   Images,
   Library,
+  ListTree,
   Maximize2,
   MessageSquareText,
   Minus,
@@ -6097,7 +6098,7 @@ function AssistantActivityView({ reasoning, tools, running = false }: { reasonin
     <div className="assistant-activity">
       {reasoning || running ? (
         <AssistantDisclosure
-          icon={<Sparkles size={14} strokeWidth={1.9} />}
+          icon={<ListTree size={14} strokeWidth={1.9} />}
           label={running ? "Thinking" : "Reasoning"}
           running={running}
         >
@@ -6276,6 +6277,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
         const annotation: AssistantAnnotation = {
           id: `annotation-${payload.createdAt}-${Math.random().toString(36).slice(2, 7)}`,
           text: payload.text,
+          markdown: payload.markdown || payload.text,
           comment: payload.input || "",
           url: payload.url,
           title: payload.title,
