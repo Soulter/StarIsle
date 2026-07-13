@@ -4255,7 +4255,8 @@ const entityGraphColors: Record<ArticleEntity["type"], string> = {
 const knowledgeGraphSigmaSettings: Partial<SigmaSettings<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>> = {
   allowInvalidContainer: true,
   defaultNodeColor: "#7c8389",
-  defaultEdgeColor: "#d9dcde",
+  defaultEdgeColor: "#d5d5d5",
+  defaultDrawNodeHover: () => undefined,
   hideEdgesOnMove: false,
   hideLabelsOnMove: false,
   labelColor: { attribute: "labelColor", color: "#7c8389" },
@@ -4297,6 +4298,26 @@ function getGraphDisplayLabel(label: string, kind: "article" | "entity") {
   return characters.length > maxLength ? `${characters.slice(0, maxLength - 1).join("")}…` : label;
 }
 
+function mixGraphColor(from: string, to: string, progress: number) {
+  const fromMatch = /^#([0-9a-f]{6})$/i.exec(from);
+  const toMatch = /^#([0-9a-f]{6})$/i.exec(to);
+  const amount = Math.max(0, Math.min(1, progress));
+
+  if (!fromMatch || !toMatch) {
+    return amount < 0.5 ? from : to;
+  }
+
+  const fromValue = Number.parseInt(fromMatch[1], 16);
+  const toValue = Number.parseInt(toMatch[1], 16);
+  const channels = [16, 8, 0].map((shift) => {
+    const start = (fromValue >> shift) & 0xff;
+    const end = (toValue >> shift) & 0xff;
+    return Math.round(start + (end - start) * amount).toString(16).padStart(2, "0");
+  });
+
+  return `#${channels.join("")}`;
+}
+
 function buildKnowledgeGraph(data: KnowledgeGraph) {
   const graph = new Graph<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>({
     type: "undirected",
@@ -4331,7 +4352,7 @@ function buildKnowledgeGraph(data: KnowledgeGraph) {
     }
 
     graph.addUndirectedEdgeWithKey(edge.id, edge.source, edge.target, {
-      color: edge.kind === "entity-relation" ? "#cbd4d9" : "#e1e4e5",
+      color: "#d5d5d5",
       size: edge.kind === "entity-relation" ? 1.55 : 1.15,
       kind: edge.kind,
       relationType: edge.relationType,
@@ -4354,6 +4375,10 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
   const registerEvents = useRegisterEvents<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>();
   const setSettings = useSetSettings<KnowledgeGraphNodeAttributes, KnowledgeGraphEdgeAttributes>();
   const { zoomIn, zoomOut, reset, gotoNode } = useCamera({ duration: 260, factor: 1.35 });
+  const [hoveredNodeId, setHoveredNodeId] = useState("");
+  const hoveredNodeRef = useRef("");
+  const hoverProgressRef = useRef(0);
+  const hoverAnimationFrameRef = useRef<number | null>(null);
   const simulationRef = useRef<Simulation<ForceGraphNode, ForceGraphLink> | null>(null);
   const forceNodesRef = useRef(new Map<string, ForceGraphNode>());
   const draggedNodeRef = useRef("");
@@ -4430,6 +4455,61 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
   }, [sigma]);
 
   useEffect(() => {
+    function animateNodeHover(node: string, target: 0 | 1) {
+      if (target === 0 && hoveredNodeRef.current !== node) {
+        return;
+      }
+
+      if (hoverAnimationFrameRef.current !== null) {
+        window.cancelAnimationFrame(hoverAnimationFrameRef.current);
+        hoverAnimationFrameRef.current = null;
+      }
+
+      if (target === 1 && hoveredNodeRef.current !== node) {
+        hoveredNodeRef.current = node;
+        hoverProgressRef.current = 0;
+        setHoveredNodeId(node);
+      }
+
+      const startValue = hoverProgressRef.current;
+      const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? 0
+        : target === 1 ? 180 : 220;
+
+      function finish() {
+        hoverProgressRef.current = target;
+        sigma.refresh({ skipIndexation: true });
+
+        if (target === 0 && hoveredNodeRef.current === node) {
+          hoveredNodeRef.current = "";
+          setHoveredNodeId("");
+        }
+      }
+
+      if (duration === 0 || startValue === target) {
+        finish();
+        return;
+      }
+
+      const startedAt = performance.now();
+
+      function drawFrame(now: number) {
+        const elapsed = Math.min(1, (now - startedAt) / duration);
+        const eased = elapsed * elapsed * (3 - 2 * elapsed);
+        hoverProgressRef.current = startValue + (target - startValue) * eased;
+        sigma.refresh({ skipIndexation: true });
+
+        if (elapsed < 1) {
+          hoverAnimationFrameRef.current = window.requestAnimationFrame(drawFrame);
+        } else {
+          hoverAnimationFrameRef.current = null;
+          finish();
+        }
+      }
+
+      hoverAnimationFrameRef.current = window.requestAnimationFrame(drawFrame);
+    }
+
     function releaseDraggedNode() {
       if (!draggedNodeRef.current) {
         return;
@@ -4462,6 +4542,8 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
     }
 
     registerEvents({
+      enterNode: ({ node }) => animateNodeHover(node, 1),
+      leaveNode: ({ node }) => animateNodeHover(node, 0),
       clickNode: ({ node }) => {
         const suppressedClick = suppressedClickRef.current;
 
@@ -4532,7 +4614,14 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
     });
 
     window.addEventListener("pointerup", releaseDraggedNode);
-    return () => window.removeEventListener("pointerup", releaseDraggedNode);
+    return () => {
+      window.removeEventListener("pointerup", releaseDraggedNode);
+
+      if (hoverAnimationFrameRef.current !== null) {
+        window.cancelAnimationFrame(hoverAnimationFrameRef.current);
+        hoverAnimationFrameRef.current = null;
+      }
+    };
   }, [onOpenArticle, onSelectNode, registerEvents, sigma]);
 
   useEffect(() => {
@@ -4543,44 +4632,84 @@ function KnowledgeGraphController({ selectedNodeId, focusRequest, onSelectNode, 
 
   useEffect(() => {
     const graph = sigma.getGraph();
+    const hoverActive = Boolean(hoveredNodeId && graph.hasNode(hoveredNodeId));
+    const focusedNodeId = hoverActive ? hoveredNodeId : selectedNodeId;
 
-    if (!selectedNodeId || !graph.hasNode(selectedNodeId)) {
+    if (!focusedNodeId || !graph.hasNode(focusedNodeId)) {
       setSettings({ nodeReducer: null, edgeReducer: null });
       return;
     }
 
-    const neighbors = new Set(graph.neighbors(selectedNodeId));
+    const neighbors = new Set(graph.neighbors(focusedNodeId));
 
     setSettings({
       nodeReducer: (node, attributes) => {
-        if (node === selectedNodeId) {
+        const hoverProgress = hoverProgressRef.current;
+
+        if (node === focusedNodeId) {
           return {
             ...attributes,
             label: attributes.fullLabel,
             forceLabel: true,
             highlighted: true,
-            labelColor: "#25292d",
-            size: attributes.size * 1.14,
+            color: hoverActive ? mixGraphColor(attributes.color, "#806be8", hoverProgress) : attributes.color,
+            labelColor: hoverActive ? mixGraphColor(attributes.labelColor, "#27242f", hoverProgress) : "#25292d",
+            size: attributes.size * (hoverActive ? 1 + 0.18 * hoverProgress : 1.14),
             zIndex: 4
           };
         }
 
         if (neighbors.has(node)) {
-          return { ...attributes, forceLabel: true, labelColor: "#626970", zIndex: 3 };
+          return hoverActive
+            ? {
+                ...attributes,
+                color: mixGraphColor(attributes.color, "#555a5d", hoverProgress),
+                forceLabel: true,
+                labelColor: mixGraphColor(attributes.labelColor, "#34383b", hoverProgress),
+                zIndex: 3
+              }
+            : { ...attributes, forceLabel: true, labelColor: "#626970", zIndex: 3 };
         }
 
-        return { ...attributes, color: "#dfe2e3", label: "", zIndex: 0 };
+        return hoverActive
+          ? {
+              ...attributes,
+              color: mixGraphColor(attributes.color, "#dedede", hoverProgress),
+              forceLabel: false,
+              labelColor: mixGraphColor(attributes.labelColor, "#c7c9ca", hoverProgress),
+              zIndex: 0
+            }
+          : { ...attributes, color: "#dfe2e3", label: "", zIndex: 0 };
       },
       edgeReducer: (edge, attributes) => {
         const [source, target] = graph.extremities(edge);
-        const connected = source === selectedNodeId || target === selectedNodeId;
+        const connected = source === focusedNodeId || target === focusedNodeId;
+
+        if (hoverActive) {
+          const hoverProgress = hoverProgressRef.current;
+          const targetSize = connected ? Math.max(attributes.size, 1.7) : 0.45;
+
+          return connected
+            ? {
+                ...attributes,
+                color: mixGraphColor(attributes.color, "#9a86ee", hoverProgress),
+                size: attributes.size + (targetSize - attributes.size) * hoverProgress,
+                zIndex: 2
+              }
+            : {
+                ...attributes,
+                color: mixGraphColor(attributes.color, "#eeeeee", hoverProgress),
+                size: attributes.size + (targetSize - attributes.size) * hoverProgress,
+                zIndex: 0
+              };
+        }
 
         return connected
           ? { ...attributes, color: "#8f9ba3", size: 2, zIndex: 2 }
           : { ...attributes, color: "#eceeef", size: 0.45, zIndex: 0 };
       }
     });
-  }, [selectedNodeId, setSettings, sigma]);
+  }, [hoveredNodeId, selectedNodeId, setSettings, sigma]);
 
   return (
     <div className="knowledge-graph__camera-controls" aria-label="Graph view controls">
