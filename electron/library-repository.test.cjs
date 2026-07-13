@@ -172,3 +172,41 @@ test("finds reusable entities and deduplicates persisted relations", async (cont
   assert.equal(await repository.removeWatch(watch.id), true);
   assert.equal((await repository.readExploreItems()).length, 0);
 });
+
+test("preserves assistant-created entity mentions on an unindexed article", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "starisle-library-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repository = createLibraryRepository(() => root);
+  await repository.upsertEntity({
+    id: "entity_gae",
+    title: "Generalized Advantage Estimation",
+    type: "method",
+    aliases: ["GAE"],
+    body: "Generalized Advantage Estimation is an advantage-estimation method."
+  });
+  const articleDir = repository.getArticleDir("article_reading");
+  await fs.mkdir(articleDir, { recursive: true });
+  await fs.writeFile(path.join(articleDir, "meta.json"), JSON.stringify({
+    id: "article_reading",
+    url: "https://example.com/reading",
+    title: "Reading",
+    indexStatus: "pending",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  }));
+  await fs.writeFile(path.join(articleDir, "artifacts.json"), JSON.stringify({
+    entityMentions: [{
+      entityId: "entity_gae",
+      role: "The article explains token-level GAE.",
+      importance: 0.7,
+      source: "assistant"
+    }]
+  }));
+
+  const store = await repository.readStore();
+  assert.equal(store.articleIndexes[0].status, "pending");
+  assert.equal(store.articleIndexes[0].entities[0].source, "assistant");
+  await repository.writeStore(store);
+  const artifacts = JSON.parse(await fs.readFile(path.join(articleDir, "artifacts.json"), "utf8"));
+  assert.equal(artifacts.entityMentions[0].source, "assistant");
+});

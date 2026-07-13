@@ -5896,6 +5896,117 @@ button {
   line-height: 1.5;
 }
 
+.assistant-entity-proposal {
+  margin-top: 13px;
+  padding: 13px;
+  border-radius: 16px;
+  background: #f4f5f3;
+  color: #30353a;
+}
+
+.assistant-entity-proposal__heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.assistant-entity-proposal__heading > span {
+  display: grid;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #666d72;
+}
+
+.assistant-entity-proposal__heading > div {
+  min-width: 0;
+}
+
+.assistant-entity-proposal strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.assistant-entity-proposal__heading p {
+  margin: 4px 0 0;
+  color: #777d82;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.assistant-entity-proposal__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+  margin-top: 12px;
+}
+
+.assistant-entity-proposal__actions button {
+  min-width: 62px;
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: #e5e7e4;
+  color: #555b60;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.assistant-entity-proposal__actions button:last-child {
+  background: #292c2f;
+  color: #ffffff;
+}
+
+.assistant-entity-proposal__actions button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.assistant-entity-proposal__error {
+  margin: 9px 0 0;
+  color: #b94242;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.assistant-entity-proposal[data-status="accepted"] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  color: #4f5b52;
+}
+
+.assistant-entity-proposal[data-status="accepted"] > svg {
+  flex: 0 0 auto;
+}
+
+.assistant-entity-proposal[data-status="accepted"] > div {
+  min-width: 0;
+}
+
+.assistant-entity-proposal[data-status="accepted"] strong,
+.assistant-entity-proposal[data-status="accepted"] span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-entity-proposal[data-status="accepted"] span {
+  display: block;
+  margin-top: 1px;
+  color: #858b87;
+  font-size: 10.5px;
+}
+
 .assistant-composer {
   position: relative;
   flex: 0 0 auto;

@@ -104,6 +104,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   },
   assistant: {
     send: (payload) => ipcRenderer.invoke("assistant:send", payload),
+    resolveEntityProposal: (payload) => ipcRenderer.invoke("assistant:resolve-entity-proposal", payload),
     onEvent: (listener) => {
       const wrapped = (_event, payload) => listener(payload);
       ipcRenderer.on("assistant:event", wrapped);

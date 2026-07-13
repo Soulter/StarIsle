@@ -788,7 +788,8 @@ function createLibraryRepository(getRootPath) {
             entityCreatedAt: canonical?.createdAt || "",
             entityUpdatedAt: canonical?.updatedAt || "",
             role: String(mention.role || ""),
-            importance: Number.isFinite(mention.importance) ? mention.importance : 0.5
+            importance: Number.isFinite(mention.importance) ? mention.importance : 0.5,
+            source: mention.source === "assistant" ? "assistant" : "indexing"
           };
         });
 
@@ -850,7 +851,8 @@ function createLibraryRepository(getRootPath) {
         entityMentions.push({
           entityId: canonical.id,
           role: String(entityRecord.role || entityRecord.description || "").trim(),
-          importance: Number.isFinite(entityRecord.importance) ? entityRecord.importance : 0.5
+          importance: Number.isFinite(entityRecord.importance) ? entityRecord.importance : 0.5,
+          source: entityRecord.source === "assistant" ? "assistant" : "indexing"
         });
       }
 

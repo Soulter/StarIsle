@@ -6152,6 +6152,61 @@ function AssistantActivityView({ reasoning, tools, running = false }: { reasonin
   );
 }
 
+function stripAssistantEntityProposalMarkup(value: string) {
+  const source = String(value || "");
+  const marker = "<entity_proposal>";
+  const markerIndex = source.toLocaleLowerCase().indexOf(marker);
+
+  if (markerIndex >= 0) return source.slice(0, markerIndex).trim();
+  const lowerSource = source.toLocaleLowerCase();
+  for (let length = marker.length - 1; length > 0; length -= 1) {
+    if (lowerSource.endsWith(marker.slice(0, length))) {
+      return source.slice(0, -length).trim();
+    }
+  }
+  return source.trim();
+}
+
+function AssistantEntityProposalCard({ proposal, busy, error, onDecision }: {
+  proposal: AssistantEntityProposal;
+  busy: boolean;
+  error: string;
+  onDecision: (decision: "accept" | "decline") => void;
+}) {
+  if (proposal.status === "declined") return null;
+
+  if (proposal.status === "accepted") {
+    return (
+      <div className="assistant-entity-proposal" data-status="accepted">
+        <Check size={16} strokeWidth={2} aria-hidden="true" />
+        <div>
+          <strong>Added to Entities</strong>
+          <span>{proposal.entityTitle || proposal.term}</span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="assistant-entity-proposal" data-status="pending">
+      <div className="assistant-entity-proposal__heading">
+        <span aria-hidden="true"><Sparkles size={15} strokeWidth={1.9} /></span>
+        <div>
+          <strong>Add “{proposal.term}” to Entities?</strong>
+          <p>StarIsle will create its Markdown entity and connect it to this article.</p>
+        </div>
+      </div>
+      {error ? <p className="assistant-entity-proposal__error">{error}</p> : null}
+      <div className="assistant-entity-proposal__actions">
+        <button type="button" disabled={busy} onClick={() => onDecision("decline")}>No</button>
+        <button type="button" disabled={busy} onClick={() => onDecision("accept")}>
+          {busy ? "Adding…" : "Yes, add"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpenUrl, onCurrentUrlChange, onOpenCollectedArticle, onShowNotice }: BrowserPageProps) {
   const addressInputRef = useRef<HTMLInputElement>(null);
   const collectButtonRef = useRef<HTMLButtonElement>(null);
@@ -6175,6 +6230,8 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const [assistantInput, setAssistantInput] = useState("");
   const [annotationsExpanded, setAnnotationsExpanded] = useState(true);
   const [assistantRun, setAssistantRun] = useState<AssistantRunState | null>(null);
+  const [assistantProposalBusyId, setAssistantProposalBusyId] = useState("");
+  const [assistantProposalErrors, setAssistantProposalErrors] = useState<Record<string, string>>({});
   const [focusedExcerptId, setFocusedExcerptId] = useState("");
   const [collectState, setCollectState] = useState<"idle" | "collecting" | "collected" | "error">("idle");
   const [collectedArticleId, setCollectedArticleId] = useState("");
@@ -6193,9 +6250,12 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const collectEffectTimerRef = useRef<number | null>(null);
   const watchBackgroundReleaseTimerRef = useRef<number | null>(null);
   const collectEffectMountedRef = useRef(true);
+  const collectRequestActiveRef = useRef(false);
   const browserHandoffRef = useRef(false);
+  const artifactsRequestIdRef = useRef(0);
 
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
+  const visibleAssistantRunContent = stripAssistantEntityProposalMarkup(assistantRun?.content || "");
 
   function selectPanelTab(nextTab: PanelTab) {
     setPanelTab(nextTab);
@@ -6220,13 +6280,16 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   }, []);
 
   async function refreshArtifacts(url = currentUrl, title = "") {
+    const requestId = artifactsRequestIdRef.current + 1;
+    artifactsRequestIdRef.current = requestId;
     const snapshot = await window.knowledgeBrowser?.artifacts?.getSnapshot({
       url,
       title
     });
 
-    if (snapshot) {
+    if (snapshot && requestId === artifactsRequestIdRef.current) {
       setArtifactsSnapshot(snapshot);
+      setActiveThread(snapshot.currentArticleArtifacts.aiThreads[0] || null);
     }
   }
 
@@ -6278,6 +6341,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     setAssistantAnnotations([]);
     setAssistantInput("");
     setAssistantRun(null);
+    setAssistantProposalBusyId("");
+    setAssistantProposalErrors({});
+    collectRequestActiveRef.current = false;
     setCollectState("idle");
     setCollectedArticleId("");
     setWatchPreview(null);
@@ -6306,12 +6372,17 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   }, [currentDocumentType, currentUrl]);
 
   useEffect(() => {
+    const indexStatus = artifactsSnapshot?.currentArticleIndex?.status;
+    if (collectRequestActiveRef.current && indexStatus !== "ready" && indexStatus !== "failed") {
+      setCollectState("collecting");
+      return;
+    }
+
     if (artifactsSnapshot?.currentArticleIsIndexing) {
       setCollectState("collecting");
       return;
     }
 
-    const indexStatus = artifactsSnapshot?.currentArticleIndex?.status;
     setCollectState(indexStatus === "ready" ? "collected" : indexStatus === "failed" ? "error" : "idle");
     setCollectedArticleId(indexStatus === "ready" ? artifactsSnapshot?.currentArticle?.id || "" : "");
   }, [artifactsSnapshot?.currentArticle?.id, artifactsSnapshot?.currentArticleIndex?.status, artifactsSnapshot?.currentArticleIsIndexing]);
@@ -6568,11 +6639,12 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   }
 
   async function collectCurrentArticle() {
-    if (collectState === "collecting") {
+    if (collectState === "collecting" || collectRequestActiveRef.current) {
       return;
     }
 
     void playCollectSnapshotEffect();
+    collectRequestActiveRef.current = true;
     setCollectState("collecting");
     onShowNotice("Collecting and indexing article...");
 
@@ -6583,6 +6655,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
         throw new Error("COLLECT_UNAVAILABLE");
       }
 
+      collectRequestActiveRef.current = false;
       void refreshArtifacts(currentUrl, detail.article.title);
 
       if (detail.index?.status === "ready") {
@@ -6596,6 +6669,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
           : "Article collected, but indexing did not finish.");
       }
     } catch {
+      collectRequestActiveRef.current = false;
       setCollectState("error");
       onShowNotice("Could not collect this article.");
     }
@@ -6747,6 +6821,31 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     setAssistantAnnotations((current) => current.filter((annotation) => annotation.id !== annotationId));
   }
 
+  async function resolveAssistantEntityProposal(message: AIMessage, decision: "accept" | "decline") {
+    const proposal = message.entityProposal;
+    if (!activeThread || !proposal || assistantProposalBusyId) return;
+    setAssistantProposalBusyId(proposal.id);
+    setAssistantProposalErrors((current) => ({ ...current, [proposal.id]: "" }));
+
+    try {
+      const result = await window.knowledgeBrowser?.assistant.resolveEntityProposal({
+        threadId: activeThread.id,
+        messageId: message.id,
+        decision
+      });
+      if (!result) throw new Error("ASSISTANT_ENTITY_DECISION_UNAVAILABLE");
+      setActiveThread(result.thread);
+      void refreshArtifacts(result.thread.sourceUrl, result.thread.sourceTitle || "");
+    } catch {
+      setAssistantProposalErrors((current) => ({
+        ...current,
+        [proposal.id]: decision === "accept" ? "Could not create this entity." : "Could not dismiss this suggestion."
+      }));
+    } finally {
+      setAssistantProposalBusyId("");
+    }
+  }
+
   async function updateExcerptColor(excerptId: string, highlightColor: HighlightColor) {
     setArtifactsSnapshot((current) => current ? {
       ...current,
@@ -6787,9 +6886,14 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     setAnnotationsExpanded(false);
 
     try {
+      const currentArticleId = artifactsSnapshot?.currentArticle?.id || "";
+      const activeThreadMatchesArticle = Boolean(activeThread && (
+        (currentArticleId && activeThread.articleId === currentArticleId)
+        || restoreOriginalPageUrl(activeThread.sourceUrl) === restoreOriginalPageUrl(currentUrl)
+      ));
       await window.knowledgeBrowser?.assistant.send({
         runId,
-        threadId: activeThread?.sourceUrl === currentUrl ? activeThread.id : undefined,
+        threadId: activeThreadMatchesArticle ? activeThread?.id : undefined,
         url: currentUrl,
         title: currentTitle || activeThread?.sourceTitle || "",
         question,
@@ -7049,6 +7153,14 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
                       >
                         {message.content}
                       </Streamdown>
+                      {message.entityProposal ? (
+                        <AssistantEntityProposalCard
+                          proposal={message.entityProposal}
+                          busy={assistantProposalBusyId === message.entityProposal.id}
+                          error={assistantProposalErrors[message.entityProposal.id] || ""}
+                          onDecision={(decision) => void resolveAssistantEntityProposal(message, decision)}
+                        />
+                      ) : null}
                     </article>
                   ))}
 
@@ -7072,9 +7184,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
                         <AssistantActivityView
                           reasoning={assistantRun.reasoning}
                           tools={assistantRun.tools}
-                          running={assistantRun.status === "running" && !assistantRun.content}
+                          running={assistantRun.status === "running" && !visibleAssistantRunContent}
                         />
-                        {assistantRun.content ? (
+                        {visibleAssistantRunContent ? (
                           <Streamdown
                             animated={{
                               animation: "slideUp",
@@ -7090,7 +7202,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
                             mode={assistantRun.status === "running" ? "streaming" : "static"}
                             plugins={assistantStreamdownPlugins}
                           >
-                            {assistantRun.content}
+                            {visibleAssistantRunContent}
                           </Streamdown>
                         ) : null}
                         {assistantRun.error ? <p className="assistant-run-error">{assistantRun.error}</p> : null}

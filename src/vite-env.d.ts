@@ -148,7 +148,21 @@ declare global {
     content: string;
     annotations?: AssistantAnnotation[];
     activity?: AssistantActivity;
+    entityProposal?: AssistantEntityProposal;
     createdAt: number;
+  };
+
+  type AssistantEntityProposal = {
+    id: string;
+    term: string;
+    type: ArticleEntity["type"];
+    aliases: string[];
+    markdownBody: string;
+    role: string;
+    status: "pending" | "accepted" | "declined";
+    entityId?: string;
+    entityTitle?: string;
+    resolvedAt?: number;
   };
 
   type AIThread = {
@@ -184,6 +198,7 @@ declare global {
     aliases?: string[];
     entityCreatedAt?: string;
     entityUpdatedAt?: string;
+    source?: "indexing" | "assistant";
   };
 
   type ArticleSourceText = {
@@ -558,6 +573,15 @@ declare global {
           question: string;
           annotations: AssistantAnnotation[];
         }) => Promise<{ runId: string }>;
+        resolveEntityProposal: (payload: {
+          threadId: string;
+          messageId: string;
+          decision: "accept" | "decline";
+        }) => Promise<{
+          thread: AIThread;
+          entity: ArticleEntity | null;
+          reused: boolean;
+        }>;
         onEvent: (listener: (event: AssistantAgentEvent) => void) => () => void;
       };
       wordbook: {
