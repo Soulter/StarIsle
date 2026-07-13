@@ -6389,6 +6389,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const addressInputRef = useRef<HTMLInputElement>(null);
   const collectButtonRef = useRef<HTMLButtonElement>(null);
   const assistantConversationRef = useRef<HTMLDivElement>(null);
+  const assistantInputRef = useRef<HTMLTextAreaElement>(null);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [currentTitle, setCurrentTitle] = useState("");
   const [addressInput, setAddressInput] = useState(initialUrl);
@@ -6431,6 +6432,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   const collectRequestActiveRef = useRef(false);
   const browserHandoffRef = useRef(false);
   const artifactsRequestIdRef = useRef(0);
+  const assistantNewConversationRef = useRef(false);
 
   const currentExcerpts = artifactsSnapshot?.currentArticleArtifacts.excerpts ?? [];
   const visibleAssistantRunContent = stripAssistantEntityProposalMarkup(assistantRun?.content || "");
@@ -6467,7 +6469,9 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
 
     if (snapshot && requestId === artifactsRequestIdRef.current) {
       setArtifactsSnapshot(snapshot);
-      setActiveThread(snapshot.currentArticleArtifacts.aiThreads[0] || null);
+      if (!assistantNewConversationRef.current) {
+        setActiveThread(snapshot.currentArticleArtifacts.aiThreads[0] || null);
+      }
     }
   }
 
@@ -6515,6 +6519,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   }, [currentDocumentType, panelTab]);
 
   useEffect(() => {
+    assistantNewConversationRef.current = false;
     setActiveThread(null);
     setAssistantAnnotations([]);
     setAssistantInput("");
@@ -6660,6 +6665,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
   useEffect(() => {
     return window.knowledgeBrowser?.assistant?.onEvent((event) => {
       if (event.type === "done" && event.thread) {
+        assistantNewConversationRef.current = false;
         setActiveThread(event.thread);
         setAssistantRun(null);
         void refreshArtifacts(event.thread.sourceUrl, event.thread.sourceTitle || "");
@@ -6999,6 +7005,19 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
     setAssistantAnnotations((current) => current.filter((annotation) => annotation.id !== annotationId));
   }
 
+  function startNewAssistantConversation() {
+    if (assistantRun?.status === "running") return;
+    assistantNewConversationRef.current = true;
+    setActiveThread(null);
+    setAssistantRun(null);
+    setAssistantInput("");
+    setAssistantAnnotations([]);
+    setAnnotationsExpanded(false);
+    setAssistantProposalBusyId("");
+    setAssistantProposalErrors({});
+    window.requestAnimationFrame(() => assistantInputRef.current?.focus());
+  }
+
   async function resolveAssistantEntityProposal(message: AIMessage, decision: "accept" | "decline") {
     const proposal = message.entityProposal;
     if (!activeThread || !proposal || assistantProposalBusyId) return;
@@ -7280,18 +7299,33 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
             : panelTab === "assistant"
               ? "ai-panel__body ai-panel__body--assistant"
               : "ai-panel__body"}>
-            <div className="panel-tabs" role="tablist" aria-label="Reading tools">
-              <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("assistant")}>
-                Assistant
-              </button>
-              {currentDocumentType === "pdf" ? (
-                <button className={panelTab === "translation" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("translation")}>
-                  Translation
+            <div className="panel-tabs">
+              <div className="panel-tabs__list" role="tablist" aria-label="Reading tools">
+                <button className={panelTab === "assistant" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("assistant")}>
+                  Assistant
+                </button>
+                {currentDocumentType === "pdf" ? (
+                  <button className={panelTab === "translation" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => setPanelTab("translation")}>
+                    Translation
+                  </button>
+                ) : null}
+                <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("excerpts")}>
+                  Excerpts
+                </button>
+              </div>
+              {panelTab === "assistant" ? (
+                <button
+                  className="assistant-new-conversation"
+                  type="button"
+                  aria-label="New conversation"
+                  title="New conversation"
+                  disabled={assistantRun?.status === "running" || (!activeThread && !assistantRun && !assistantInput && assistantAnnotations.length === 0)}
+                  onClick={startNewAssistantConversation}
+                >
+                  <Plus size={14} strokeWidth={2} />
+                  New chat
                 </button>
               ) : null}
-              <button className={panelTab === "excerpts" ? "panel-tab panel-tab--active" : "panel-tab"} type="button" onClick={() => selectPanelTab("excerpts")}>
-                Excerpts
-              </button>
             </div>
 
             {panelTab === "assistant" ? (
@@ -7414,6 +7448,7 @@ function BrowserPage({ initialUrl, revealToolbar = false, notice, onHome, onOpen
                   ) : null}
                   <div className="assistant-composer__input">
                     <textarea
+                      ref={assistantInputRef}
                       value={assistantInput}
                       rows={1}
                       placeholder="Ask about this article"
