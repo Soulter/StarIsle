@@ -874,10 +874,15 @@ function toRendererArticle(store, article) {
 
   return {
     ...article,
+    isCollected: articleIsCollected(store, article.id),
     imageLocalUrl: createArticleImageLocalUrl(article),
     faviconLocalUrl: createArticleFaviconLocalUrl(article),
     counts: getArticleCounts(store, article.id)
   };
+}
+
+function articleIsCollected(store, articleId) {
+  return store.articleIndexes.some((item) => item.articleId === articleId && item.status === "ready");
 }
 
 function articleHasArtifacts(store, articleId) {

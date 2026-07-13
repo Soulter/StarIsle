@@ -68,6 +68,7 @@ type ReadRoute = { name: "home" } | { name: "browser"; url: string; revealToolba
 type CollectionRoute = { name: "collection"; articleId?: string; sourcePreviewUrl?: string };
 type AppRoute = ReadRoute | CollectionRoute | { name: "explore" } | { name: "settings" };
 type CollectionTab = "articles" | "graph" | "excerpts" | "words";
+type CollectionArticleFilter = "collected" | "all";
 type PanelTab = "assistant" | "translation" | "excerpts";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 type WallpaperSource = "bing-daily" | "local";
@@ -1549,6 +1550,7 @@ type ArtifactDeleteTarget =
 
 function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, initialArticleId = "", initialSourcePreviewUrl = "", animateBrowserHandoff = false }: CollectionPageProps) {
   const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
+  const [articleFilter, setArticleFilter] = useState<CollectionArticleFilter>("collected");
   const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState(initialArticleId);
   const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
@@ -1719,6 +1721,22 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       setArticleDetail(null);
       setDetailError("");
     }
+  }
+
+  function selectArticleFilter(filter: CollectionArticleFilter) {
+    if (filter === articleFilter) {
+      return;
+    }
+
+    if (filter === "collected" && selectedArticleId) {
+      const selectedArticle = snapshot?.articles.find((article) => article.id === selectedArticleId);
+
+      if (selectedArticle && !selectedArticle.isCollected) {
+        closeArticleDetail();
+      }
+    }
+
+    setArticleFilter(filter);
   }
 
   function openEntityPanel(entityId: string) {
@@ -2162,6 +2180,10 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   }, [entityPanelId]);
 
   const articles = snapshot?.articles ?? [];
+  const visibleArticles = articleFilter === "collected"
+    ? articles.filter((article) => article.isCollected)
+    : articles;
+  const hasArticleFilterChoice = articles.some((article) => !article.isCollected);
   const excerpts = snapshot?.excerpts ?? [];
   const words = snapshot?.words ?? [];
   const entityPanelGraphNode = entityPanelId
@@ -2201,19 +2223,41 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       <div className="collection-shell">
         <header className="collection-header">
           <h1>Collection</h1>
-          <div className="collection-tabs" role="tablist" aria-label="Collection sections">
-            <button className={activeTab === "articles" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("articles")}>
-              Articles
-            </button>
-            <button className={activeTab === "graph" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("graph")}>
-              Graph
-            </button>
-            <button className={activeTab === "excerpts" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("excerpts")}>
-              Excerpts
-            </button>
-            <button className={activeTab === "words" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("words")}>
-              Words
-            </button>
+          <div className="collection-header__controls">
+            <div className="collection-tabs" role="tablist" aria-label="Collection sections">
+              <button className={activeTab === "articles" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("articles")}>
+                Articles
+              </button>
+              <button className={activeTab === "graph" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("graph")}>
+                Graph
+              </button>
+              <button className={activeTab === "excerpts" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("excerpts")}>
+                Excerpts
+              </button>
+              <button className={activeTab === "words" ? "collection-tab collection-tab--active" : "collection-tab"} type="button" onClick={() => selectCollectionTab("words")}>
+                Words
+              </button>
+            </div>
+            {activeTab === "articles" && hasArticleFilterChoice ? (
+              <div className="segmented-control collection-article-filter" role="group" aria-label="Filter articles">
+                <button
+                  className={articleFilter === "collected" ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                  type="button"
+                  aria-pressed={articleFilter === "collected"}
+                  onClick={() => selectArticleFilter("collected")}
+                >
+                  Collected
+                </button>
+                <button
+                  className={articleFilter === "all" ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
+                  type="button"
+                  aria-pressed={articleFilter === "all"}
+                  onClick={() => selectArticleFilter("all")}
+                >
+                  All
+                </button>
+              </div>
+            ) : null}
           </div>
         </header>
 
@@ -2225,7 +2269,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           <div className="collection-list">
           <div className={activeTab === "graph" ? "collection-list__content collection-list__content--graph" : "collection-list__content"}>
           {activeTab === "articles" ? (
-            articles.length > 0 ? articles.map((article) => (
+            visibleArticles.length > 0 ? visibleArticles.map((article) => (
               <button
                 className={selectedArticleId === article.id ? "artifact-row artifact-row--article artifact-row--button artifact-row--selected" : "artifact-row artifact-row--article artifact-row--button"}
                 key={article.id}
@@ -2281,7 +2325,12 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                 </div>
               </button>
             )) : (
-              <EmptyCollectionState title="No articles yet." body="Open a page from Read to start collecting." />
+              <EmptyCollectionState
+                title={articleFilter === "collected" ? "No collected articles yet." : "No articles yet."}
+                body={articleFilter === "collected"
+                  ? "Collect an article from Read to add it here."
+                  : "Save an excerpt, word, or AI chat from Read to add an article here."}
+              />
             )
           ) : null}
 

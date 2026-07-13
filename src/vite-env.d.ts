@@ -94,6 +94,7 @@ declare global {
     createdAt: number;
     lastOpenedAt: number;
     collectionIds: string[];
+    isCollected: boolean;
     counts?: {
       words: number;
       excerpts: number;

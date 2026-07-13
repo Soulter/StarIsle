@@ -921,6 +921,22 @@ button {
   letter-spacing: 0;
 }
 
+.collection-header__controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-width: 0;
+}
+
+.collection-article-filter {
+  flex: 0 0 auto;
+}
+
+.collection-article-filter .segmented-control__item {
+  min-width: 72px;
+}
+
 .explore-header {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
