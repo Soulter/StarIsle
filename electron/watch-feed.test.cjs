@@ -1,6 +1,33 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { parseWatchFeed } = require("./watch-feed.cjs");
+const { fetchWatchFeed, parseWatchFeed, watchFeedRequestHeaders } = require("./watch-feed.cjs");
+
+test("uses a browser identity when fetching feeds", async () => {
+  const userAgent = "Mozilla/5.0 StarIsleBrowser/1.0";
+  const calls = [];
+  const raw = `<?xml version="1.0"?><rss><channel><title>Engineering</title><link>https://example.com/engineering</link><item><guid>one</guid><title>First</title><link>https://example.com/first</link></item></channel></rss>`;
+  const feed = await fetchWatchFeed("https://example.com/engineering/rss.xml", {
+    userAgent,
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return new Response(raw, {
+        headers: { "content-type": "application/rss+xml" }
+      });
+    }
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://example.com/engineering/rss.xml");
+  assert.equal(calls[0].options.headers["User-Agent"], userAgent);
+  assert.match(calls[0].options.headers.Accept, /application\/rss\+xml/);
+  assert.equal(feed.entries.length, 1);
+});
+
+test("omits an empty user agent from feed headers", () => {
+  assert.deepEqual(watchFeedRequestHeaders(""), {
+    Accept: "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, application/json;q=0.9, */*;q=0.2"
+  });
+});
 
 test("parses RSS source metadata and resolves relative links", () => {
   const feed = parseWatchFeed(`<?xml version="1.0"?><rss xmlns:atom="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>Notes</title><link>https://example.com/notes</link><atom:link rel="self" href="https://example.com/canonical.xml"/><item><guid>one</guid><title>First</title><link>/first</link><media:thumbnail url="/covers/first.jpg"/><pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item></channel></rss>`, "https://example.com/feed.xml");

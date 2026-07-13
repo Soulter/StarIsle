@@ -8,6 +8,26 @@ const parser = new XMLParser({
   trimValues: true
 });
 
+const MAX_WATCH_FEED_BYTES = 5 * 1024 * 1024;
+const WATCH_FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, application/json;q=0.9, */*;q=0.2";
+
+function normalizedFeedUrl(value) {
+  try {
+    const url = new URL(String(value || "").trim());
+    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : "";
+  } catch {
+    return "";
+  }
+}
+
+function watchFeedRequestHeaders(userAgent = "") {
+  const normalizedUserAgent = String(userAgent || "").trim();
+  return {
+    Accept: WATCH_FEED_ACCEPT,
+    ...(normalizedUserAgent ? { "User-Agent": normalizedUserAgent } : {})
+  };
+}
+
 function asArray(value) {
   if (Array.isArray(value)) return value;
   return value === undefined || value === null ? [] : [value];
@@ -169,7 +189,31 @@ function parseWatchFeed(raw, feedUrl, contentType = "") {
   };
 }
 
+async function fetchWatchFeed(feedUrl, options = {}) {
+  const requestUrl = normalizedFeedUrl(feedUrl);
+  if (!requestUrl) throw new Error("WATCH_FEED_URL_INVALID");
+
+  const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : globalThis.fetch;
+  if (typeof fetchImpl !== "function") throw new Error("WATCH_FEED_FETCH_UNAVAILABLE");
+
+  const response = await fetchImpl(requestUrl, {
+    headers: watchFeedRequestHeaders(options.userAgent),
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!response.ok) throw new Error(`WATCH_FEED_REQUEST_FAILED:${response.status}`);
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_WATCH_FEED_BYTES) throw new Error("WATCH_FEED_TOO_LARGE");
+  const raw = await response.text();
+  if (raw.length > MAX_WATCH_FEED_BYTES) throw new Error("WATCH_FEED_TOO_LARGE");
+  const parsed = parseWatchFeed(raw, requestUrl, response.headers.get("content-type") || "");
+  if (parsed.entries.length === 0) throw new Error("WATCH_FEED_HAS_NO_ENTRIES");
+  return parsed;
+}
+
 module.exports = {
+  fetchWatchFeed,
   normalizeFeedDate,
-  parseWatchFeed
+  parseWatchFeed,
+  watchFeedRequestHeaders
 };

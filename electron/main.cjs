@@ -13,7 +13,7 @@ const { encodeCachedCoverImage } = require("./image-cache.cjs");
 const { tavilyFetch, tavilySearch } = require("./tavily.cjs");
 const { executeToolCallsInReadOnlyBatches } = require("./tool-batching.cjs");
 const { createTranslationCache } = require("./translation-cache.cjs");
-const { parseWatchFeed } = require("./watch-feed.cjs");
+const { fetchWatchFeed: fetchParsedWatchFeed } = require("./watch-feed.cjs");
 const {
   assessWatchEntries,
   canonicalWatchUrl,
@@ -7544,21 +7544,11 @@ function absoluteHttpUrl(value, baseUrl) {
 }
 
 async function fetchWatchFeed(feedUrl) {
-  const requestUrl = normalizedHttpUrl(feedUrl);
-  if (!requestUrl) throw new Error("WATCH_FEED_URL_INVALID");
-  const response = await fetch(requestUrl, {
-    headers: { Accept: "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml, application/json;q=0.9, */*;q=0.2" },
-    signal: AbortSignal.timeout(12000)
+  const browserSession = session.fromPartition("persist:knowledge-browser");
+  return fetchParsedWatchFeed(feedUrl, {
+    fetchImpl: (requestUrl, options) => browserSession.fetch(requestUrl, options),
+    userAgent: browserSession.getUserAgent()
   });
-
-  if (!response.ok) throw new Error(`WATCH_FEED_REQUEST_FAILED:${response.status}`);
-  const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > 5 * 1024 * 1024) throw new Error("WATCH_FEED_TOO_LARGE");
-  const raw = await response.text();
-  if (raw.length > 5 * 1024 * 1024) throw new Error("WATCH_FEED_TOO_LARGE");
-  const parsed = parseWatchFeed(raw, requestUrl, response.headers.get("content-type") || "");
-  if (parsed.entries.length === 0) throw new Error("WATCH_FEED_HAS_NO_ENTRIES");
-  return parsed;
 }
 
 async function collectWatchProbeFromWebContents(contents) {
