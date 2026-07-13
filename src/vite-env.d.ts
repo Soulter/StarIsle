@@ -541,6 +541,7 @@ declare global {
         }) => Promise<{
           collected: number;
           translated?: number;
+          cached?: number;
           applied: number;
         }>;
         clear: () => Promise<boolean>;

@@ -12,6 +12,7 @@ const { createLibraryRepository, normalizeEntityIdentity } = require("./library-
 const { encodeCachedCoverImage } = require("./image-cache.cjs");
 const { tavilyFetch, tavilySearch } = require("./tavily.cjs");
 const { executeToolCallsInReadOnlyBatches } = require("./tool-batching.cjs");
+const { createTranslationCache } = require("./translation-cache.cjs");
 const { parseWatchFeed } = require("./watch-feed.cjs");
 const {
   assessWatchEntries,
@@ -48,6 +49,8 @@ const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
 const MAX_ARTICLE_COVER_CANDIDATES = 72;
 const ARTICLE_COVER_DOWNLOAD_CONCURRENCY = 12;
 const MAX_ARTICLE_INDEX_AGENT_ROUNDS = 64;
+const IMMERSIVE_TRANSLATION_CACHE_VERSION = 1;
+const MAX_IMMERSIVE_TRANSLATION_CACHE_ENTRIES = 3000;
 const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
 const BROWSER_SCROLLBAR_CSS = `
   * {
@@ -116,6 +119,7 @@ let artifactsCache = null;
 let libraryRepository = null;
 let libraryWatcher = null;
 let libraryRefreshTimer = null;
+let immersiveTranslationCache = null;
 let activeBrowserDocument = { kind: "web", sourceUrl: "" };
 let watchSchedulerTimer = null;
 let watchScanRunning = false;
@@ -296,6 +300,20 @@ function animateToolsPanelBounds(duration = 420) {
 
 function getSettingsPath() {
   return path.join(app.getPath("userData"), "settings.json");
+}
+
+function getImmersiveTranslationCache() {
+  if (!immersiveTranslationCache) {
+    immersiveTranslationCache = createTranslationCache(
+      () => path.join(app.getPath("userData"), "translation-cache.json"),
+      {
+        version: IMMERSIVE_TRANSLATION_CACHE_VERSION,
+        maxEntries: MAX_IMMERSIVE_TRANSLATION_CACHE_ENTRIES
+      }
+    );
+  }
+
+  return immersiveTranslationCache;
 }
 
 function getLibraryRepository() {
@@ -5314,6 +5332,15 @@ function cacheTranslationLanguageDecision(key, decision) {
   }
 }
 
+function immersiveTranslationCacheKey(block, targetLanguage, model) {
+  return hashSourceText(JSON.stringify({
+    targetLanguage: String(targetLanguage || "").trim().toLowerCase(),
+    model: String(model || "").trim(),
+    tag: String(block?.tag || "").trim().toLowerCase(),
+    text: String(block?.text || "").trim()
+  }));
+}
+
 async function translateBlocksWithOpenAI({ blocks, targetLanguage, model }) {
   const apiKey = await getOpenAIKey();
   const apiBase = await getOpenAIBase();
@@ -8884,6 +8911,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
   const targetLanguage = truncatePayloadText(options.targetLanguage, 120) || "Simplified Chinese";
   const decisionKey = `${normalizeArticleUrl(getCurrentBrowserSourceUrl())}\n${targetLanguage.toLowerCase()}`;
   const cachedDecision = translationLanguageDecisions.get(decisionKey);
+  const isInitialBatch = !cachedDecision;
 
   if (cachedDecision?.sameLanguage) {
     return {
@@ -8895,12 +8923,12 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     };
   }
 
-  const blocks = await browserView.webContents.executeJavaScript(
+  const candidateBlocks = await browserView.webContents.executeJavaScript(
     `(${collectVisibleTranslatableBlocks.toString()})(6)`,
     true
   );
 
-  if (!blocks.length) {
+  if (!candidateBlocks.length) {
     return {
       collected: 0,
       applied: 0
@@ -8914,7 +8942,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     );
     const detection = await detectPageLanguage({
       declaredLanguage,
-      sample: blocks.map((block) => block.text).join("\n").slice(0, 12000)
+      sample: candidateBlocks.map((block) => block.text).join("\n").slice(0, 12000)
     });
     const sameLanguage = Boolean(detection.language) && languagesMatch(detection.language, targetLanguage);
     const decision = {
@@ -8930,13 +8958,57 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
         true
       );
       return {
-        collected: blocks.length,
+        collected: candidateBlocks.length,
         translated: 0,
         applied: 0,
         skipped: "same-language",
         sourceLanguage: detection.language
       };
     }
+  }
+
+  const model = options.model || await getOpenAIModel();
+  const cacheKeyById = new Map(candidateBlocks.map((block) => [
+    block.id,
+    immersiveTranslationCacheKey(block, targetLanguage, model)
+  ]));
+  const cachedByKey = await getImmersiveTranslationCache().getMany(cacheKeyById.values());
+  const cachedTranslations = [];
+  const uncachedBlocks = [];
+
+  for (const block of candidateBlocks) {
+    const translation = cachedByKey.get(cacheKeyById.get(block.id));
+
+    if (translation) {
+      cachedTranslations.push({ id: block.id, translation });
+    } else {
+      uncachedBlocks.push(block);
+    }
+  }
+
+  let cachedApplied = 0;
+
+  if (cachedTranslations.length > 0) {
+    cachedApplied = await browserView.webContents.executeJavaScript(
+      `(${applyVisibleTranslations.toString()})(${JSON.stringify({
+        translations: cachedTranslations,
+        sourceIds: cachedTranslations.map((item) => item.id)
+      })})`,
+      true
+    );
+  }
+
+  // Cached blocks can render immediately. Keep only the first uncached model request
+  // small so the reader sees newly translated content sooner as well.
+  const blocks = isInitialBatch ? uncachedBlocks.slice(0, 2) : uncachedBlocks;
+
+  if (!blocks.length) {
+    return {
+      collected: cachedTranslations.length,
+      translated: 0,
+      cached: cachedTranslations.length,
+      applied: cachedApplied
+    };
   }
 
   const sourceIds = blocks.map((block) => block.id);
@@ -8950,7 +9022,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     const translated = await translateBlocksWithOpenAI({
       blocks,
       targetLanguage,
-      model: options.model || await getOpenAIModel()
+      model
     });
 
     const translations = (translated.translations || []).filter((item) =>
@@ -8962,10 +9034,16 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
       true
     );
 
+    await getImmersiveTranslationCache().setMany(translations.map((item) => ({
+      key: cacheKeyById.get(item.id),
+      translation: item.translation
+    }))).catch(() => undefined);
+
     return {
-      collected: blocks.length,
+      collected: cachedTranslations.length + blocks.length,
       translated: translations.length,
-      applied
+      cached: cachedTranslations.length,
+      applied: cachedApplied + applied
     };
   } catch (error) {
     try {
