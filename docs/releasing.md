@@ -24,6 +24,8 @@ Do not paste certificate material or passwords into source files or workflow YAM
 
 Signing is enough for Electron to verify and install macOS updates, but public distribution on macOS 10.15+ also requires notarization. To enable the already-supported notarization path, configure all three additional secrets: `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`. If none are set, CI signs without notarizing; if only some are set, it fails instead of silently publishing a partial configuration.
 
+The signing hook submits the app without holding a long-lived connection, records Apple's submission ID, and polls that same submission with retryable short requests. Transient runner or Apple network failures therefore resume instead of creating an incomplete release. After Apple accepts the submission, CI staples and validates the ticket before creating the DMG and update ZIP.
+
 ## Publish a release
 
 1. Update the version in both `package.json` and `package-lock.json`:

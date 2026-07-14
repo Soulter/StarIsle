@@ -112,7 +112,7 @@ jobs:
               echo "APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be configured together."
               exit 1
             fi
-            npm run dist:macos -- -c.forceCodeSigning=true -c.mac.notarize=true
+            npm run dist:macos -- -c.forceCodeSigning=true
           else
             npm run dist:macos -- -c.forceCodeSigning=true
           fi

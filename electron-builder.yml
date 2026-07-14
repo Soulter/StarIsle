@@ -2,6 +2,7 @@ appId: com.knowledgebrowser.desktop
 productName: Knowledge Browser
 artifactName: "Knowledge-Browser-${version}-${arch}.${ext}"
 asar: true
+afterSign: scripts/notarize-macos.cjs
 
 publish:
   provider: github
@@ -47,6 +48,7 @@ nsis:
 mac:
   category: public.app-category.productivity
   hardenedRuntime: true
+  notarize: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.inherit.plist
   target:
