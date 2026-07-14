@@ -9,6 +9,30 @@ export default defineConfig({
     conditions: [...defaultClientConditions, "onnxruntime-web-use-extern-wasm"]
   },
   build: {
+    chunkSizeWarningLimit: 1300,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "editor-vendor",
+              test: /node_modules[\\/](@blocknote|@mantine|prosemirror|@tiptap)[\\/]/,
+              priority: 30
+            },
+            {
+              name: "graph-vendor",
+              test: /node_modules[\\/](@react-sigma|graphology|sigma|d3-)[\\/]/,
+              priority: 25
+            },
+            {
+              name: "document-vendor",
+              test: /node_modules[\\/](streamdown|katex|mermaid|shiki|micromark|remark|rehype)[\\/]/,
+              priority: 20
+            }
+          ]
+        }
+      }
+    },
     rollupOptions: {
       input: {
         main: resolve(__dirname, "index.html"),

@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   watch: {
     getByUrl: (url) => ipcRenderer.invoke("watch:get-by-url", url),
     watchCurrentPage: (options) => ipcRenderer.invoke("watch:current-page", options),
+    getRecommendations: () => ipcRenderer.invoke("watch:recommendations"),
+    prepareRecommendation: (sourceId) => ipcRenderer.invoke("watch:prepare-recommendation", sourceId),
     confirm: (payload) => ipcRenderer.invoke("watch:confirm", payload),
     list: () => ipcRenderer.invoke("watch:list"),
     refresh: () => ipcRenderer.invoke("watch:refresh"),
@@ -124,6 +126,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
     getSnapshot: (payload) => ipcRenderer.invoke("artifacts:snapshot", payload),
     getArticleDetail: (articleId) => ipcRenderer.invoke("artifacts:article-detail", articleId),
     getArticleSourceText: (articleId) => ipcRenderer.invoke("artifacts:article-source-text", articleId),
+    searchArticles: (query) => ipcRenderer.invoke("artifacts:search-articles", query),
     generateArticleIndex: (articleId) => ipcRenderer.invoke("artifacts:generate-article-index", articleId),
     collectAndIndexCurrent: (payload) => ipcRenderer.invoke("artifacts:collect-and-index-current", payload),
     getCoverCandidates: (articleId) => ipcRenderer.invoke("artifacts:cover-candidates", articleId),

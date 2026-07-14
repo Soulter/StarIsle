@@ -1,0 +1,58 @@
+appId: com.knowledgebrowser.desktop
+productName: Knowledge Browser
+artifactName: "Knowledge-Browser-${version}-${arch}.${ext}"
+asar: true
+
+publish:
+  provider: github
+  owner: Soulter
+  repo: StarIsle
+  private: true
+
+directories:
+  output: release
+
+files:
+  - dist/**/*
+  - electron/**/*.cjs
+  - "!electron/*.test.cjs"
+  - package.json
+
+extraResources:
+  - from: data
+    to: data
+    filter:
+      - "**/*"
+
+linux:
+  category: Utility
+  target:
+    - target: AppImage
+      arch:
+        - x64
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+
+mac:
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  target:
+    - target: dmg
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64

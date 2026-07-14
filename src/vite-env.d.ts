@@ -272,8 +272,10 @@ declare global {
     siteName: string;
     siteKey?: string;
     sourceKey?: string;
+    recommendationId?: string;
     favicon?: string;
     mode: "rss" | "agent";
+    scriptOrigin?: "curated" | "generated";
     feedUrl?: string;
     intervalHours: 1 | 3 | 6;
     enabled: boolean;
@@ -317,6 +319,7 @@ declare global {
     siteName: string;
     favicon?: string;
     method: "rss" | "agent";
+    monitorKind?: "built-in" | "ai";
     feedUrl?: string;
     items: Array<{
       title: string;
@@ -333,6 +336,23 @@ declare global {
     favicon?: string;
   };
 
+  type WatchRecommendationSource = {
+    id: string;
+    title: string;
+    url: string;
+    iconUrl: string;
+    description: string;
+    method: "rss" | "page";
+    watched: boolean;
+  };
+
+  type WatchRecommendationList = {
+    id: string;
+    title: string;
+    description: string;
+    sources: WatchRecommendationSource[];
+  };
+
   type ArticleDetail = {
     article: Article;
     isIndexing: boolean;
@@ -344,6 +364,13 @@ declare global {
       aiThreads: AIThread[];
     };
     referencedBy: Article[];
+  };
+
+  type ArticleSearchResult = {
+    articleId: string;
+    score: number;
+    match: "title" | "metadata" | "note" | "qa" | "source";
+    snippet: string;
   };
 
   type ArticleCoverCandidate = {
@@ -493,6 +520,11 @@ declare global {
           | { status: "preview"; preview: WatchPreview }
           | { status: "agent-consent"; consent: WatchAgentConsent }
         >;
+        getRecommendations: () => Promise<WatchRecommendationList[]>;
+        prepareRecommendation: (sourceId: string) => Promise<
+          { status: "watched"; watch: WatchSubscription }
+          | { status: "preview"; preview: WatchPreview }
+        >;
         confirm: (payload: { token: string; intervalHours: 1 | 3 | 6 }) => Promise<{ status: "watched"; watch: WatchSubscription }>;
         list: () => Promise<ExploreSnapshot>;
         refresh: () => Promise<ExploreSnapshot>;
@@ -600,6 +632,7 @@ declare global {
         }) => Promise<ArtifactsSnapshot>;
         getArticleDetail?: (articleId: string) => Promise<ArticleDetail | null>;
         getArticleSourceText?: (articleId: string) => Promise<ArticleSourceText | null>;
+        searchArticles?: (query: string) => Promise<ArticleSearchResult[]>;
         generateArticleIndex?: (articleId: string) => Promise<ArticleDetail | null>;
         collectAndIndexCurrent?: (payload: { url: string }) => Promise<ArticleDetail | null>;
         getCoverCandidates?: (articleId: string) => Promise<ArticleCoverCandidate[]>;

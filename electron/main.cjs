@@ -7,13 +7,22 @@ const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { extractAssistantEntityProposal } = require("./assistant-entity-proposal.cjs");
+const { searchArticles } = require("./article-search.cjs");
 const { citationResearchPromptLines } = require("./reading-assistant-policy.cjs");
 const { createLibraryRepository, normalizeEntityIdentity } = require("./library-repository.cjs");
 const { encodeCachedCoverImage } = require("./image-cache.cjs");
+const { createPendingArticleIndexPatch } = require("./indexing-state.cjs");
+const { chooseReadingProgressTop } = require("./reading-progress.cjs");
 const { tavilyFetch, tavilySearch } = require("./tavily.cjs");
 const { executeToolCallsInReadOnlyBatches } = require("./tool-batching.cjs");
 const { createTranslationCache } = require("./translation-cache.cjs");
+const { prioritizeTranslationBlocks } = require("./translation-priority.cjs");
+const { startAutoUpdates, stopAutoUpdates } = require("./auto-updater.cjs");
 const { fetchWatchFeed: fetchParsedWatchFeed } = require("./watch-feed.cjs");
+const {
+  findWatchRecommendation,
+  publicWatchRecommendationLists
+} = require("./watch-recommendations.cjs");
 const {
   assessWatchEntries,
   canonicalWatchUrl,
@@ -113,6 +122,10 @@ let toolbarHeight = TOOLBAR_HEIGHT;
 let browserBoundsOverride = null;
 let browserBoundsAnimationTimer = null;
 let browserScrollbarCssKey = "";
+let readingProgressTimer = null;
+let readingProgressCaptureRunning = false;
+let readingProgressRestoreToken = 0;
+let readingProgressRestoringUntil = 0;
 let settingsCache = null;
 let dictionaryCache = null;
 let artifactsCache = null;
@@ -340,7 +353,12 @@ async function startLibraryWatcher() {
     return;
   }
 
-  libraryWatcher = nodeFs.watch(repository.getRoot(), { recursive: true }, () => {
+  libraryWatcher = nodeFs.watch(repository.getRoot(), { recursive: true }, (_eventType, fileName) => {
+    const changedPath = String(fileName || "");
+    if (changedPath === "reading-progress.json" || changedPath.startsWith("reading-progress.json.")) {
+      return;
+    }
+
     if (libraryRefreshTimer) {
       clearTimeout(libraryRefreshTimer);
     }
@@ -3209,6 +3227,90 @@ async function installBrowserScrollbarStyles() {
   }
 }
 
+function currentReadingProgressUrl() {
+  if (!browserView || browserView.webContents.isDestroyed()) return "";
+  const url = browserView.webContents.getURL();
+  return /^https?:\/\//i.test(url) ? normalizeArticleUrl(url) : "";
+}
+
+async function captureCurrentReadingProgress() {
+  if (
+    readingProgressCaptureRunning
+    || Date.now() < readingProgressRestoringUntil
+    || !browserView
+    || browserView.webContents.isDestroyed()
+    || browserView.webContents.isLoading()
+  ) return null;
+
+  const url = currentReadingProgressUrl();
+  if (!url) return null;
+  readingProgressCaptureRunning = true;
+
+  try {
+    const position = await browserView.webContents.executeJavaScript(`(() => {
+      const root = document.scrollingElement || document.documentElement;
+      const scrollHeight = Math.max(root?.scrollHeight || 0, document.body?.scrollHeight || 0);
+      const viewportHeight = Math.max(0, window.innerHeight || 0);
+      const maxScroll = Math.max(0, scrollHeight - viewportHeight);
+      const scrollY = Math.max(0, Math.min(maxScroll, window.scrollY || root?.scrollTop || 0));
+      return { scrollY, scrollHeight, viewportHeight };
+    })()`, true);
+
+    if (url !== currentReadingProgressUrl()) return null;
+    return getLibraryRepository().upsertReadingProgress({ url, ...position });
+  } catch {
+    return null;
+  } finally {
+    readingProgressCaptureRunning = false;
+  }
+}
+
+function scheduleReadingProgressRestore(rawUrl) {
+  const token = ++readingProgressRestoreToken;
+  let explicitAnchor = false;
+
+  try {
+    explicitAnchor = Boolean(new URL(rawUrl).hash);
+  } catch {
+    return;
+  }
+
+  if (explicitAnchor || !/^https?:\/\//i.test(rawUrl)) return;
+  const url = normalizeArticleUrl(rawUrl);
+  readingProgressRestoringUntil = Date.now() + 1200;
+
+  setTimeout(async () => {
+    if (token !== readingProgressRestoreToken || url !== currentReadingProgressUrl() || !browserView) return;
+    const progress = await getLibraryRepository().getReadingProgress(url).catch(() => null);
+    if (!progress || (Number(progress.scrollY) < 80 && Number(progress.ratio) < 0.01)) return;
+
+    try {
+      const viewport = await browserView.webContents.executeJavaScript(`(() => {
+        const root = document.scrollingElement || document.documentElement;
+        return {
+          scrollHeight: Math.max(root?.scrollHeight || 0, document.body?.scrollHeight || 0),
+          viewportHeight: Math.max(0, window.innerHeight || 0),
+          scrollY: Math.max(0, window.scrollY || root?.scrollTop || 0)
+        };
+      })()`, true);
+      if (token !== readingProgressRestoreToken || url !== currentReadingProgressUrl()) return;
+      if (Number(viewport.scrollY) > 80) return;
+      const top = chooseReadingProgressTop(progress, viewport);
+      if (top < 80) return;
+      await browserView.webContents.executeJavaScript(`window.scrollTo({ top: ${top}, behavior: "auto" })`, true);
+    } catch {
+      // Navigation and protected documents can make page scripting unavailable.
+    }
+  }, 220);
+}
+
+function startReadingProgressTracker() {
+  if (readingProgressTimer) return;
+  readingProgressTimer = setInterval(() => {
+    if (browserVisible) void captureCurrentReadingProgress();
+  }, 5000);
+}
+
 function createBrowserView() {
   if (!mainWindow) {
     return null;
@@ -3242,6 +3344,7 @@ function createBrowserView() {
   browserView.webContents.on("did-stop-loading", () => {
     sendBrowserState();
     void syncBrowserHighlights();
+    scheduleReadingProgressRestore(browserView.webContents.getURL());
     setTimeout(() => void syncBrowserHighlights(), 360);
     setTimeout(() => void syncBrowserHighlights(), 1200);
   });
@@ -3252,6 +3355,9 @@ function createBrowserView() {
     }
     sendBrowserState();
     void syncBrowserHighlights();
+  });
+  browserView.webContents.on("will-navigate", () => {
+    void captureCurrentReadingProgress();
   });
   browserView.webContents.on("did-navigate-in-page", () => {
     translationLanguageDecisions.clear();
@@ -3268,6 +3374,7 @@ function createBrowserView() {
   });
 
   mainWindow.contentView.addChildView(browserView);
+  startReadingProgressTracker();
   updateBrowserBounds();
 
   return browserView;
@@ -4910,7 +5017,7 @@ function installSelectionToolbar() {
   return true;
 }
 
-function collectVisibleTranslatableBlocks(maxBlocks = 6) {
+function collectVisibleTranslatableBlocks(maxBlocks = 48) {
   const translatedClass = "__kb_translation";
   const progressClass = "__kb_translation_progress";
   const selectors = [
@@ -5063,7 +5170,7 @@ function collectVisibleTranslatableBlocks(maxBlocks = 6) {
     return true;
   });
 
-  for (const element of visibleCandidates) {
+  for (const [order, element] of visibleCandidates.entries()) {
     if (blocks.length >= maxBlocks) {
       break;
     }
@@ -5093,10 +5200,15 @@ function collectVisibleTranslatableBlocks(maxBlocks = 6) {
       continue;
     }
 
+    const rect = element.getBoundingClientRect();
     blocks.push({
       id: element.dataset.kbTranslateId,
       tag: element.tagName.toLowerCase(),
-      text
+      text,
+      top: rect.top,
+      bottom: rect.bottom,
+      order,
+      viewportHeight: window.innerHeight
     });
   }
 
@@ -6457,12 +6569,8 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
 
     state.noteMarkdown = markdown;
     state.qaMarkdown = qaMarkdown;
-    await Promise.all([
-      getLibraryRepository().writeArticleNote(articleId, markdown),
-      getLibraryRepository().writeArticleQA(articleId, qaMarkdown)
-    ]);
     return {
-      written: true,
+      staged: true,
       noteCharacters: markdown.length,
       qaCharacters: qaMarkdown.length,
       paths: [`articles/${articleId}/note.md`, `articles/${articleId}/qa.md`]
@@ -6494,8 +6602,7 @@ async function executeIndexAgentTool({ toolCall, state, articleId }) {
     }
 
     state.noteMarkdown = nextMarkdown;
-    await getLibraryRepository().writeArticleNote(articleId, state.noteMarkdown);
-    return { edited: true, characters: state.noteMarkdown.length };
+    return { edited: true, staged: true, characters: state.noteMarkdown.length };
   }
 
   if (name === "submit_index") {
@@ -7035,21 +7142,16 @@ async function runArticleIndex(articleId) {
 
     store = await readArtifactsStore();
     const currentArticle = findArticle(store, articleId) || article;
-    const retainedAssistantEntities = assistantLinkedEntities(findArticleIndex(store, articleId));
+    const previousIndex = findArticleIndex(store, articleId);
     sourceText = saveArticleSourceTextRecord(store, currentArticle, extracted);
-    updateArticleIndexRecord(store, articleId, {
-      status: "pending",
+    updateArticleIndexRecord(store, articleId, createPendingArticleIndexPatch(previousIndex, {
       articleKind: inferArticleKind({
         title: currentArticle.title,
         url: currentArticle.url,
         readableText: sourceText.readableText
       }),
-      sourceTextId: sourceText.id,
-      entities: retainedAssistantEntities,
-      markdown: "",
-      qaMarkdown: "",
-      error: ""
-    });
+      sourceTextId: sourceText.id
+    }));
     await writeArtifactsStore(store);
 
     imageManifest = await captureArticleIndexImages(currentArticle).catch(async () => {
@@ -7852,6 +7954,7 @@ async function regenerateAgentWatch(watch) {
       ...watch,
       script: generated.script,
       scriptVersion: 2,
+      scriptOrigin: "generated",
       validation: generated.validation,
       lastError: ""
     });
@@ -7887,6 +7990,25 @@ function findWatchBySource(watches, source) {
     : null;
 }
 
+function findWatchForRecommendation(watches, recommendation) {
+  const enabledWatches = asArray(watches).filter((watch) => watch.enabled);
+  const tagged = enabledWatches.find((watch) => watch.recommendationId === recommendation.id);
+  if (tagged) return tagged;
+
+  const source = withWatchIdentity({
+    mode: recommendation.mode,
+    url: recommendation.url,
+    feedUrl: recommendation.feedUrl || ""
+  });
+  return findWatchBySource(enabledWatches, source)
+    || enabledWatches.find((watch) => normalizeArticleUrl(watch.url) === normalizeArticleUrl(recommendation.url))
+    || null;
+}
+
+function watchRecommendationSnapshot(watches) {
+  return publicWatchRecommendationLists((recommendation) => Boolean(findWatchForRecommendation(watches, recommendation)));
+}
+
 function resolveFeedSourceUrl(feed, fallbackUrl) {
   const homeUrl = canonicalWatchUrl(feed?.homeUrl);
   return homeUrl && sameSiteUrl(homeUrl, fallbackUrl)
@@ -7904,6 +8026,7 @@ function createRssWatchDraft(probe, discovered) {
     favicon: probe.favicon,
     mode: "rss",
     feedUrl,
+    ...(probe.recommendationId ? { recommendationId: probe.recommendationId } : {}),
     intervalHours: 3,
     enabled: true
   });
@@ -7937,6 +8060,7 @@ function cacheWatchPreview(draft, entries) {
     siteName: draft.siteName,
     favicon: draft.favicon,
     method: draft.mode,
+    ...(draft.mode === "agent" ? { monitorKind: draft.scriptOrigin === "curated" ? "built-in" : "ai" } : {}),
     feedUrl: draft.feedUrl || "",
     items: normalizedEntries.slice(0, 5).map((entry) => watchPreviewItem(entry, draft.url))
   };
@@ -7970,11 +8094,67 @@ async function prepareAgentWatchPreview(repository, sourceProbe) {
     mode: "agent",
     script: extracted.script,
     scriptVersion: 2,
+    scriptOrigin: "generated",
     validation: extracted.validation,
     intervalHours: 3,
     enabled: true
   });
   return { status: "preview", preview: cacheWatchPreview(draft, extracted.entries) };
+}
+
+async function prepareRecommendedWatch(sourceId) {
+  const recommendation = findWatchRecommendation(sourceId);
+  if (!recommendation) throw new Error("WATCH_RECOMMENDATION_NOT_FOUND");
+
+  const repository = getLibraryRepository();
+  const existing = findWatchForRecommendation(await repository.readWatches(), recommendation);
+  if (existing) return { status: "watched", watch: existing };
+
+  if (recommendation.mode === "rss") {
+    const feed = await fetchWatchFeed(recommendation.feedUrl);
+    return prepareRssWatchPreview(repository, {
+      url: recommendation.url,
+      title: recommendation.title,
+      siteName: watchSiteKey(recommendation.url),
+      favicon: recommendation.iconUrl,
+      recommendationId: recommendation.id
+    }, {
+      feedUrl: recommendation.feedUrl,
+      feed
+    });
+  }
+
+  const extracted = await withHiddenWatchPage(recommendation.url, async (contents) => {
+    const probe = await collectWatchProbeFromWebContents(contents);
+    const rawEntries = await executeWatchExtractor(contents, recommendation.extractor);
+    const expectDates = watchProbeExpectsDates(probe);
+    const report = assessWatchEntries(rawEntries, {
+      sourceUrl: recommendation.url,
+      expectDates
+    });
+    if (!report.valid) throw new Error(`WATCH_RECOMMENDATION_VALIDATION_FAILED:${report.errors.join("; ")}`);
+    return { probe, report, expectDates };
+  });
+  const draft = withWatchIdentity({
+    url: canonicalWatchUrl(recommendation.url),
+    title: recommendation.title,
+    siteName: extracted.probe.siteName || watchSiteKey(recommendation.url),
+    favicon: recommendation.iconUrl || extracted.probe.favicon,
+    mode: "agent",
+    recommendationId: recommendation.id,
+    script: recommendation.extractor,
+    scriptVersion: 2,
+    scriptOrigin: "curated",
+    validation: {
+      ...extracted.report.metrics,
+      expectDates: extracted.expectDates,
+      validatedAt: new Date().toISOString(),
+      rounds: 0
+    },
+    intervalHours: 3,
+    enabled: true
+  });
+  return { status: "preview", preview: cacheWatchPreview(draft, extracted.report.entries) };
 }
 
 async function confirmWatchPreview(payload = {}) {
@@ -8313,6 +8493,14 @@ ipcMain.handle("watch:current-page", async (_event, options = {}) => watchCurren
   allowAgent: options?.allowAgent === true
 }));
 
+ipcMain.handle("watch:recommendations", async () => {
+  return watchRecommendationSnapshot(await getLibraryRepository().readWatches());
+});
+
+ipcMain.handle("watch:prepare-recommendation", async (_event, sourceId) => {
+  return prepareRecommendedWatch(truncatePayloadText(sourceId, 120));
+});
+
 ipcMain.handle("watch:confirm", async (_event, payload = {}) => confirmWatchPreview(payload));
 
 ipcMain.handle("watch:list", async () => {
@@ -8372,6 +8560,10 @@ ipcMain.handle("browser:open", async (_event, url) => {
     return;
   }
 
+  if (currentReadingProgressUrl() && currentReadingProgressUrl() !== normalizeArticleUrl(url)) {
+    await captureCurrentReadingProgress();
+  }
+
   browserVisible = true;
   syncBrowserVisibility();
   updateBrowserBounds();
@@ -8396,6 +8588,7 @@ ipcMain.handle("browser:open", async (_event, url) => {
 });
 
 ipcMain.handle("browser:hide", () => {
+  void captureCurrentReadingProgress();
   stopBrowserBoundsAnimation();
   browserVisible = false;
   syncBrowserVisibility();
@@ -8918,10 +9111,11 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     };
   }
 
-  const candidateBlocks = await browserView.webContents.executeJavaScript(
-    `(${collectVisibleTranslatableBlocks.toString()})(6)`,
+  const collectedBlocks = await browserView.webContents.executeJavaScript(
+    `(${collectVisibleTranslatableBlocks.toString()})(48)`,
     true
   );
+  const candidateBlocks = prioritizeTranslationBlocks(collectedBlocks, 6);
 
   if (!candidateBlocks.length) {
     return {
@@ -8937,7 +9131,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     );
     const detection = await detectPageLanguage({
       declaredLanguage,
-      sample: candidateBlocks.map((block) => block.text).join("\n").slice(0, 12000)
+      sample: collectedBlocks.map((block) => block.text).join("\n").slice(0, 12000)
     });
     const sameLanguage = Boolean(detection.language) && languagesMatch(detection.language, targetLanguage);
     const decision = {
@@ -8953,7 +9147,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
         true
       );
       return {
-        collected: candidateBlocks.length,
+        collected: collectedBlocks.length,
         translated: 0,
         applied: 0,
         skipped: "same-language",
@@ -9779,6 +9973,12 @@ ipcMain.handle("artifacts:article-source-text", async (_event, articleId) => {
   return findArticleSourceText(store, truncatePayloadText(articleId, 160));
 });
 
+ipcMain.handle("artifacts:search-articles", async (_event, query) => {
+  const normalizedQuery = String(query || "").normalize("NFKC").trim().slice(0, 240);
+  if (!normalizedQuery) return [];
+  return searchArticles(await readArtifactsStore(), normalizedQuery, { limit: 200 });
+});
+
 ipcMain.handle("artifacts:generate-article-index", async (_event, articleId) => {
   return generateArticleIndex(truncatePayloadText(articleId, 160));
 });
@@ -9831,6 +10031,7 @@ app.whenReady().then(() => {
   registerPdfProtocol(session.fromPartition("persist:knowledge-browser").protocol);
   registerArticleImageProtocol();
   createMainWindow();
+  startAutoUpdates(() => mainWindow);
   void startLibraryWatcher();
   startWatchScheduler();
 
@@ -9842,6 +10043,8 @@ app.whenReady().then(() => {
 });
 
 app.on("before-quit", () => {
+  void captureCurrentReadingProgress();
+  stopAutoUpdates();
   libraryWatcher?.close();
   libraryWatcher = null;
 
@@ -9853,6 +10056,11 @@ app.on("before-quit", () => {
   if (watchSchedulerTimer) {
     clearTimeout(watchSchedulerTimer);
     watchSchedulerTimer = null;
+  }
+
+  if (readingProgressTimer) {
+    clearInterval(readingProgressTimer);
+    readingProgressTimer = null;
   }
 });
 

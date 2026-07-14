@@ -1,0 +1,159 @@
+name: Package and release desktop app
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+            artifact-name: knowledge-browser-linux-x64
+            artifact-path: |
+              release/*.AppImage
+              release/latest-linux.yml
+          - platform: windows
+            os: windows-latest
+            artifact-name: knowledge-browser-windows-x64
+            artifact-path: |
+              release/*.exe
+              release/*.exe.blockmap
+              release/latest.yml
+          - platform: macos
+            os: macos-latest
+            artifact-name: knowledge-browser-macos-x64
+            artifact-path: |
+              release/*.dmg
+              release/*.dmg.blockmap
+              release/*.zip
+              release/*.zip.blockmap
+              release/latest-mac.yml
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/validate-release-tag.mjs "$GITHUB_REF_NAME"
+        shell: bash
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Install Apple Developer ID G2 certificate chain
+        if: matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          certificate="$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          keychain="$HOME/Library/Keychains/login.keychain-db"
+          if ! security find-certificate -a -Z "$keychain" | grep -q "F16CD3C54C7F83CEA4BF1A3E6A0819C8AAA8E4A1528FD144715F350643D2DF3A"; then
+            curl --fail --silent --show-error --location \
+              https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer \
+              --output "$certificate"
+            security import "$certificate" -k "$keychain"
+          fi
+
+      - name: Build installer
+        if: matrix.platform != 'macos'
+        run: npm run dist:${{ matrix.platform }}
+
+      - name: Build macOS installer
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          CSC_LINK: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" && -z "$CSC_LINK" ]]; then
+            echo "MAC_CSC_LINK is required for release tags."
+            exit 1
+          fi
+
+          if [[ -z "$CSC_LINK" ]]; then
+            npm run dist:macos -- -c.mac.identity=null -c.mac.hardenedRuntime=false
+            exit 0
+          fi
+
+          if [[ -n "$APPLE_ID" || -n "$APPLE_APP_SPECIFIC_PASSWORD" || -n "$APPLE_TEAM_ID" ]]; then
+            if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+              echo "APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be configured together."
+              exit 1
+            fi
+            npm run dist:macos -- -c.forceCodeSigning=true -c.mac.notarize=true
+          else
+            npm run dist:macos -- -c.forceCodeSigning=true
+          fi
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact-name }}
+          path: ${{ matrix.artifact-path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: knowledge-browser-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --verify-tag \
+              --generate-notes \
+              --title "Knowledge Browser $GITHUB_REF_NAME"
+          fi

@@ -62,6 +62,7 @@ import "@blocknote/mantine/style.css";
 import "@react-sigma/core/lib/style.css";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
+import { rankKnowledgeConnections } from "./lib/knowledge-connections";
 import { normalizeInputToUrl, restoreOriginalPageUrl } from "./lib/url";
 
 type ReadRoute = { name: "home" } | { name: "browser"; url: string; revealToolbar?: boolean };
@@ -73,6 +74,14 @@ type PanelTab = "assistant" | "translation" | "excerpts";
 type WallpaperMode = "plain" | "bing-daily" | "custom" | "gradient";
 type WallpaperSource = "bing-daily" | "local";
 type DialogAnimationState = "open" | "closing";
+
+const articleSearchMatchLabels: Record<ArticleSearchResult["match"], string> = {
+  title: "title",
+  metadata: "source",
+  note: "overview",
+  qa: "Q&A",
+  source: "article text"
+};
 
 const DialogAnimationContext = createContext<DialogAnimationState>("open");
 
@@ -723,6 +732,73 @@ function persistTranslationSettings(settings: TranslationSettings) {
   window.localStorage.setItem(translationSettingsKey, JSON.stringify(settings));
 }
 
+function useImageLoadAnimations() {
+  useEffect(() => {
+    function revealImage(image: HTMLImageElement) {
+      if (image.dataset.imageLoadState !== "loaded") {
+        image.dataset.imageLoadState = "loaded";
+      }
+    }
+
+    function prepareImage(image: HTMLImageElement, restart = false) {
+      if (restart || !image.dataset.imageLoadState) {
+        image.dataset.imageLoadState = "loading";
+      }
+
+      if (image.complete) {
+        window.queueMicrotask(() => {
+          if (image.complete) revealImage(image);
+        });
+      }
+    }
+
+    function prepareImagesInNode(node: Node) {
+      if (node instanceof HTMLImageElement) {
+        prepareImage(node);
+        return;
+      }
+
+      if (node instanceof Element) {
+        node.querySelectorAll<HTMLImageElement>("img").forEach((image) => prepareImage(image));
+      }
+    }
+
+    function handleImageFinished(event: Event) {
+      if (event.target instanceof HTMLImageElement) {
+        revealImage(event.target);
+      }
+    }
+
+    document.querySelectorAll<HTMLImageElement>("img").forEach((image) => prepareImage(image));
+    document.addEventListener("load", handleImageFinished, true);
+    document.addEventListener("error", handleImageFinished, true);
+
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "attributes" && record.target instanceof HTMLImageElement) {
+          prepareImage(record.target, true);
+          continue;
+        }
+
+        record.addedNodes.forEach(prepareImagesInNode);
+      }
+    });
+
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["src", "srcset"],
+      childList: true,
+      subtree: true
+    });
+
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("load", handleImageFinished, true);
+      document.removeEventListener("error", handleImageFinished, true);
+    };
+  }, []);
+}
+
 function normalizeFallbackWallpaper(data: {
   url?: string;
   title?: string;
@@ -744,6 +820,7 @@ function normalizeFallbackWallpaper(data: {
 }
 
 function App() {
+  useImageLoadAnimations();
   const [route, setRoute] = useState<AppRoute>({ name: "home" });
   const [lastReadRoute, setLastReadRoute] = useState<ReadRoute>({ name: "home" });
   const [recentItems, setRecentItems] = useState<RecentItem[]>(loadRecentHistory);
@@ -1551,6 +1628,12 @@ type ArtifactDeleteTarget =
 function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, initialArticleId = "", initialSourcePreviewUrl = "", animateBrowserHandoff = false }: CollectionPageProps) {
   const [activeTab, setActiveTab] = useState<CollectionTab>("articles");
   const [articleFilter, setArticleFilter] = useState<CollectionArticleFilter>("collected");
+  const [collectionQuery, setCollectionQuery] = useState("");
+  const [articleSearch, setArticleSearch] = useState<{ query: string; results: ArticleSearchResult[]; loading: boolean }>({
+    query: "",
+    results: [],
+    loading: false
+  });
   const [snapshot, setSnapshot] = useState<ArtifactsSnapshot | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState(initialArticleId);
   const [articleDetail, setArticleDetail] = useState<ArticleDetail | null>(null);
@@ -1575,6 +1658,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   const [artifactDeleteError, setArtifactDeleteError] = useState("");
   const [entityPanelId, setEntityPanelId] = useState("");
   const coverRequestIdRef = useRef(0);
+  const articleSearchRequestIdRef = useRef(0);
   const browserPaneRef = useRef<HTMLDivElement>(null);
   const previewWasOpenRef = useRef(false);
   const previewCloseTimerRef = useRef<number | null>(null);
@@ -1987,6 +2071,32 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   }, []);
 
   useEffect(() => {
+    const query = collectionQuery.trim();
+    const requestId = ++articleSearchRequestIdRef.current;
+
+    if (activeTab !== "articles" || !query) {
+      setArticleSearch({ query: "", results: [], loading: false });
+      return;
+    }
+
+    setArticleSearch({ query, results: [], loading: true });
+    const timer = window.setTimeout(async () => {
+      try {
+        const results = await window.knowledgeBrowser?.artifacts?.searchArticles?.(query);
+        if (articleSearchRequestIdRef.current === requestId) {
+          setArticleSearch({ query, results: results || [], loading: false });
+        }
+      } catch {
+        if (articleSearchRequestIdRef.current === requestId) {
+          setArticleSearch({ query, results: [], loading: false });
+        }
+      }
+    }, 180);
+
+    return () => window.clearTimeout(timer);
+  }, [activeTab, collectionQuery, snapshot]);
+
+  useEffect(() => {
     onSourcePreviewOpenChange(sourcePreviewOpen);
 
     return () => onSourcePreviewOpenChange(false);
@@ -2180,12 +2290,45 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   }, [entityPanelId]);
 
   const articles = snapshot?.articles ?? [];
-  const visibleArticles = articleFilter === "collected"
+  const articleSearchQuery = collectionQuery.trim();
+  const normalizedCollectionQuery = collectionQuery.trim().toLocaleLowerCase();
+  const matchesCollectionQuery = (...values: Array<string | undefined>) => !normalizedCollectionQuery || values.some((value) => (
+    String(value || "").toLocaleLowerCase().includes(normalizedCollectionQuery)
+  ));
+  const filteredArticles = articleFilter === "collected"
     ? articles.filter((article) => article.isCollected)
     : articles;
+  const filteredArticleIds = new Set(filteredArticles.map((article) => article.id));
+  const articleById = new Map(articles.map((article) => [article.id, article]));
+  const articleSearchCurrent = Boolean(articleSearchQuery) && articleSearch.query === articleSearchQuery;
+  const articleSearchLoading = Boolean(articleSearchQuery) && (!articleSearchCurrent || articleSearch.loading);
+  const articleSearchMatches = articleSearchCurrent ? articleSearch.results : [];
+  const articleSearchMatchById = new Map(articleSearchMatches.map((result) => [result.articleId, result]));
+  const visibleArticles = articleSearchQuery
+    ? articleSearchMatches
+        .filter((result) => filteredArticleIds.has(result.articleId))
+        .map((result) => articleById.get(result.articleId))
+        .filter((article): article is Article => Boolean(article))
+    : filteredArticles;
   const hasArticleFilterChoice = articles.some((article) => !article.isCollected);
   const excerpts = snapshot?.excerpts ?? [];
   const words = snapshot?.words ?? [];
+  const visibleExcerpts = excerpts.filter((item) => matchesCollectionQuery(
+    item.selectedText,
+    item.note,
+    item.article?.title,
+    item.sourceTitle,
+    item.sourceUrl
+  ));
+  const visibleWords = words.filter((item) => matchesCollectionQuery(
+    item.word,
+    item.phonetic,
+    item.translation,
+    item.definition,
+    item.sourceSentence,
+    item.article?.title,
+    item.sourceTitle
+  ));
   const entityPanelGraphNode = entityPanelId
     ? snapshot?.knowledgeGraph.nodes.find((node) => node.kind === "entity" && node.entityId === entityPanelId) || null
     : null;
@@ -2238,8 +2381,32 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                 Words
               </button>
             </div>
-            {activeTab === "articles" && hasArticleFilterChoice ? (
-              <div className="segmented-control collection-article-filter" role="group" aria-label="Filter articles">
+            <div className="collection-header__tools">
+              {activeTab !== "graph" ? (
+                <div className="collection-search" role="search">
+                  <Search size={14} strokeWidth={1.9} aria-hidden="true" />
+                  <input
+                    value={collectionQuery}
+                    aria-label={`Search ${activeTab}`}
+                    aria-busy={activeTab === "articles" && articleSearchLoading}
+                    placeholder={activeTab === "articles" ? "Search article text" : `Search ${activeTab}`}
+                    onChange={(event) => setCollectionQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        setCollectionQuery("");
+                        event.currentTarget.blur();
+                      }
+                    }}
+                  />
+                  {collectionQuery ? (
+                    <button type="button" aria-label="Clear collection search" title="Clear" onClick={() => setCollectionQuery("")}>
+                      <X size={13} strokeWidth={1.9} />
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {activeTab === "articles" && hasArticleFilterChoice ? (
+                <div className="segmented-control collection-article-filter" role="group" aria-label="Filter articles">
                 <button
                   className={articleFilter === "collected" ? "segmented-control__item segmented-control__item--active" : "segmented-control__item"}
                   type="button"
@@ -2256,8 +2423,9 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                 >
                   All
                 </button>
-              </div>
-            ) : null}
+                </div>
+              ) : null}
+            </div>
           </div>
         </header>
 
@@ -2269,7 +2437,16 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           <div className="collection-list">
           <div className={activeTab === "graph" ? "collection-list__content collection-list__content--graph" : "collection-list__content"}>
           {activeTab === "articles" ? (
-            visibleArticles.length > 0 ? visibleArticles.map((article) => (
+            articleSearchLoading ? (
+              <EmptyCollectionState
+                title="Searching articles..."
+                body="Checking titles, complete article text, overviews, and Q&A."
+              />
+            ) : visibleArticles.length > 0 ? visibleArticles.map((article) => {
+              const searchMatch = articleSearchMatchById.get(article.id);
+              const showSearchMatch = searchMatch && searchMatch.match !== "title" && searchMatch.match !== "metadata";
+
+              return (
               <button
                 className={selectedArticleId === article.id ? "artifact-row artifact-row--article artifact-row--button artifact-row--selected" : "artifact-row artifact-row--article artifact-row--button"}
                 key={article.id}
@@ -2318,18 +2495,27 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                       {getArticleDocumentType(article) === "pdf" ? "PDF" : "Web"}
                     </span>
                   </div>
+                  {showSearchMatch ? (
+                    <div className="artifact-search-match">
+                      <span>Matched in {articleSearchMatchLabels[searchMatch.match]}</span>
+                      <p>{searchMatch.snippet}</p>
+                    </div>
+                  ) : null}
                 </div>
                 <div className="artifact-row__side">
                   <span>{article.counts?.excerpts ?? 0} excerpts · {article.counts?.words ?? 0} words · {article.counts?.aiThreads ?? 0} AI chats</span>
                   <span>Last opened {formatTimestamp(article.lastOpenedAt)}</span>
                 </div>
               </button>
-            )) : (
+              );
+            }) : (
               <EmptyCollectionState
-                title={articleFilter === "collected" ? "No collected articles yet." : "No articles yet."}
-                body={articleFilter === "collected"
-                  ? "Collect an article from Read to add it here."
-                  : "Save an excerpt, word, or AI chat from Read to add an article here."}
+                title={normalizedCollectionQuery ? "No matching articles." : articleFilter === "collected" ? "No collected articles yet." : "No articles yet."}
+                body={normalizedCollectionQuery
+                  ? "Try words from the title, complete article text, overview, or Q&A."
+                  : articleFilter === "collected"
+                    ? "Collect an article from Read to add it here."
+                    : "Save an excerpt, word, or AI chat from Read to add an article here."}
               />
             )
           ) : null}
@@ -2343,7 +2529,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           ) : null}
 
           {activeTab === "excerpts" ? (
-            excerpts.length > 0 ? excerpts.map((item) => (
+            visibleExcerpts.length > 0 ? visibleExcerpts.map((item) => (
               <button
                 className="artifact-row artifact-row--excerpt artifact-row--button artifact-row--deletable"
                 data-highlight-color={item.highlightColor || "yellow"}
@@ -2365,12 +2551,15 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                 </div>
               </button>
             )) : (
-              <EmptyCollectionState title="No excerpts yet." body="Select text while reading and save your thoughts." />
+              <EmptyCollectionState
+                title={normalizedCollectionQuery ? "No matching excerpts." : "No excerpts yet."}
+                body={normalizedCollectionQuery ? "Try words from the excerpt, note, or source." : "Select text while reading and save your thoughts."}
+              />
             )
           ) : null}
 
           {activeTab === "words" ? (
-            words.length > 0 ? words.map((item) => (
+            visibleWords.length > 0 ? visibleWords.map((item) => (
               <button
                 className="artifact-row artifact-row--button artifact-row--deletable"
                 key={item.id}
@@ -2389,7 +2578,10 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
                 </div>
               </button>
             )) : (
-              <EmptyCollectionState title="No words yet." body="Select a word while reading and add it to your wordbook." />
+              <EmptyCollectionState
+                title={normalizedCollectionQuery ? "No matching words." : "No words yet."}
+                body={normalizedCollectionQuery ? "Try a word, definition, sentence, or source." : "Select a word while reading and add it to your wordbook."}
+              />
             )
           ) : null}
 
@@ -2410,6 +2602,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           <ArticleDetailPanel
             detail={articleDetail}
             articles={snapshot?.articles || []}
+            knowledgeGraph={snapshot?.knowledgeGraph || { nodes: [], edges: [] }}
             loading={detailLoading}
             generating={indexGeneratingArticleId === selectedArticleId}
             error={detailError}
@@ -2721,6 +2914,7 @@ function ArtifactDeleteDialog({ target, deleting, error, onClose, onConfirm }: A
 type ArticleDetailPanelProps = {
   detail: ArticleDetail | null;
   articles: Article[];
+  knowledgeGraph: KnowledgeGraph;
   loading: boolean;
   generating: boolean;
   error: string;
@@ -2733,17 +2927,29 @@ type ArticleDetailPanelProps = {
   onOpenEntityPanel: (entityId: string) => void;
 };
 
-function ArticleDetailPanel({ detail, articles, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview, onOpenArticle, onOpenEntityPanel }: ArticleDetailPanelProps) {
+function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generating, error, open, onClose, onGenerate, onUpdateIndex, onOpenSourcePreview, onOpenArticle, onOpenEntityPanel }: ArticleDetailPanelProps) {
   const article = detail?.article;
   const index = detail?.index;
   const sourceText = detail?.sourceText;
   const isReady = index?.status === "ready";
+  const hasUsableIndex = Boolean(index?.markdown?.trim());
+  const canShowIndex = isReady || hasUsableIndex;
   const isPending = (generating || detail?.isIndexing === true) && !isReady;
   const hasStalePendingIndex = !isPending && index?.status === "pending";
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [rawSourceText, setRawSourceText] = useState<ArticleSourceText | null>(null);
   const [sourceDialogLoading, setSourceDialogLoading] = useState(false);
   const [sourceDialogError, setSourceDialogError] = useState("");
+  const localConnections = useMemo(() => article
+    ? rankKnowledgeConnections(article.id, knowledgeGraph, { limit: 4 }) as Array<{
+        articleId: string;
+        title: string;
+        siteName: string;
+        score: number;
+        explicit: boolean;
+        sharedEntities: Array<{ id: string; label: string }>;
+      }>
+    : [], [article?.id, knowledgeGraph]);
 
   useEffect(() => {
     setSourceDialogOpen(false);
@@ -2822,7 +3028,7 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
                 {article?.title || "Article"}
               </button>
             </h2>
-            {isReady && index ? (
+            {canShowIndex && index ? (
               <EntityChips
                 entities={index.entities}
                 onChange={(entities) => onUpdateIndex({ entities })}
@@ -2880,7 +3086,7 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
               </div>
             ) : null}
 
-            {!isReady && !isPending ? (
+            {!canShowIndex && !isPending ? (
               <div className="article-detail__empty article-detail__empty--overview">
                 <strong>No article overview yet.</strong>
                 <span>Generate an overview to turn this article into a reusable knowledge object.</span>
@@ -2890,11 +3096,11 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
             {index?.status === "failed" && index.error ? (
               <div className="article-detail__status article-detail__status--error">
                 <strong>Generation failed.</strong>
-                <span>{index.error.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key in Settings first." : index.error}</span>
+                <span>{index.error.includes("OPENAI_KEY_MISSING") ? "Save an OpenAI API key in Settings first." : index.error}{hasUsableIndex ? " Your previous overview is still available below." : ""}</span>
               </div>
             ) : null}
 
-            {isReady ? (
+            {canShowIndex && index ? (
               <div className="article-detail__content">
                 <section className="article-detail-section article-detail-section--document">
                   <ArticleBlockEditor
@@ -2918,6 +3124,30 @@ function ArticleDetailPanel({ detail, articles, loading, generating, error, open
                       onOpenArticle={onOpenArticle}
                     />
                   </CollapsibleDetail>
+                ) : null}
+
+                {localConnections.length > 0 ? (
+                  <section className="article-connections" aria-labelledby={`article-connections-${article.id}`}>
+                    <div className="article-connections__heading">
+                      <h3 id={`article-connections-${article.id}`}>Nearby in your library</h3>
+                      <span>Based on your knowledge graph</span>
+                    </div>
+                    <div className="article-connections__list">
+                      {localConnections.map((connection) => (
+                        <button key={connection.articleId} type="button" onClick={() => onOpenArticle(connection.articleId)}>
+                          <span className="article-connections__body">
+                            <strong>{connection.title}</strong>
+                            <small>{connection.siteName || (connection.explicit ? "Linked note" : "Local article")}</small>
+                          </span>
+                          <span className="article-connections__reason">
+                            {connection.explicit ? <i>Linked</i> : null}
+                            {connection.sharedEntities.map((entity) => <i key={entity.id}>{entity.label}</i>)}
+                          </span>
+                          <ChevronRight size={15} strokeWidth={1.8} aria-hidden="true" />
+                        </button>
+                      ))}
+                    </div>
+                  </section>
                 ) : null}
 
                 {detail.referencedBy.length > 0 ? (
@@ -4971,24 +5201,80 @@ function watchSourceDisplayUrl(value: string) {
   }
 }
 
-function WatchSourcesDialog({ watches, onClose, onOpenUrl, onChanged }: {
+function RecommendedWatchlists({ lists, busySourceId, onWatch }: {
+  lists: WatchRecommendationList[];
+  busySourceId: string;
+  onWatch: (source: WatchRecommendationSource) => void;
+}) {
+  return (
+    <div className="recommended-watchlists">
+      {lists.map((list) => (
+        <section className="recommended-watchlist" key={list.id}>
+          <header>
+            <h2>{list.title}</h2>
+            <span>{list.sources.length} sources</span>
+          </header>
+          <div className="recommended-watchlist__sources">
+            {list.sources.map((source) => {
+              const busy = busySourceId === source.id;
+              return (
+                <article className="recommended-watch-source" data-watched={source.watched ? "true" : "false"} key={source.id}>
+                  <span className="recommended-watch-source__mark" aria-hidden="true">
+                    <img
+                      src={source.iconUrl}
+                      alt=""
+                      loading="lazy"
+                      draggable="false"
+                      onError={(event) => { event.currentTarget.hidden = true; }}
+                    />
+                    <Globe2 size={17} strokeWidth={1.8} />
+                  </span>
+                  <div className="recommended-watch-source__body">
+                    <strong>{source.title}</strong>
+                    <p>{source.description}</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={source.watched || Boolean(busySourceId)}
+                    aria-label={source.watched ? `${source.title} is already watched` : `Watch ${source.title}`}
+                    onClick={() => onWatch(source)}
+                  >
+                    {source.watched ? <Check size={14} strokeWidth={2.1} /> : busy ? <RefreshCw size={14} strokeWidth={2} className="explore-refresh-icon--active" /> : <Plus size={14} strokeWidth={2.1} />}
+                    {source.watched ? "Watching" : busy ? "Preparing" : "Watch"}
+                  </button>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+function WatchSourcesDialog({ watches, recommendations, recommendationBusySourceId, recommendationError, onClose, onOpenUrl, onChanged, onWatch }: {
   watches: WatchSubscription[];
+  recommendations: WatchRecommendationList[];
+  recommendationBusySourceId: string;
+  recommendationError: string;
   onClose: () => void;
   onOpenUrl: (url: string) => void;
   onChanged: () => void;
+  onWatch: (source: WatchRecommendationSource) => void;
 }) {
   const animationState = useDialogAnimationState();
   const [busyWatchId, setBusyWatchId] = useState("");
   const [removeTarget, setRemoveTarget] = useState<WatchSubscription | null>(null);
   const [error, setError] = useState("");
+  const dialogBusy = busyWatchId || recommendationBusySourceId;
 
   useEffect(() => {
     function handleKeyDown(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape" && !busyWatchId) onClose();
+      if (event.key === "Escape" && !dialogBusy) onClose();
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [busyWatchId, onClose]);
+  }, [dialogBusy, onClose]);
 
   async function updateInterval(watch: WatchSubscription, intervalHours: 1 | 3 | 6) {
     if (watch.intervalHours === intervalHours || busyWatchId) return;
@@ -5021,71 +5307,79 @@ function WatchSourcesDialog({ watches, onClose, onOpenUrl, onChanged }: {
 
   return createPortal(
     <div className="watch-sources-backdrop" data-dialog-state={animationState} role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget && !busyWatchId) onClose();
+      if (event.target === event.currentTarget && !dialogBusy) onClose();
     }}>
-      <section className="watch-sources-dialog" role="dialog" aria-modal="true" aria-labelledby="watch-sources-title">
+      <section className="watch-sources-dialog watch-sources-dialog--catalog" role="dialog" aria-modal="true" aria-labelledby="watch-sources-title">
         <header className="watch-sources-dialog__header">
-          <div>
-            <h2 id="watch-sources-title">Watch sources</h2>
-            <p>{watches.length} active {watches.length === 1 ? "source" : "sources"}</p>
-          </div>
-          <button className="icon-button" type="button" aria-label="Close watch sources" title="Close" disabled={Boolean(busyWatchId)} onClick={onClose}>
+          <h2 id="watch-sources-title">Sources</h2>
+          <button className="icon-button" type="button" aria-label="Close sources" title="Close" disabled={Boolean(dialogBusy)} onClick={onClose}>
             <X size={18} strokeWidth={1.9} />
           </button>
         </header>
 
-        <div className="watch-sources-list">
-          {watches.length === 0 ? (
-            <div className="watch-sources-list__empty">No watched sources yet.</div>
-          ) : null}
-          {watches.map((watch) => (
-            <div className="watch-source-row" data-error={watch.lastError ? "true" : "false"} key={watch.id}>
-              <button className="watch-source-row__identity" type="button" title={`Open ${watch.url}`} onClick={() => {
-                onClose();
-                onOpenUrl(watch.url);
-              }}>
-                <span className="watch-source-row__favicon">
-                  {watch.favicon ? <img src={watch.favicon} alt="" /> : <Globe2 size={16} strokeWidth={1.8} />}
-                </span>
-                <span>
-                  <strong>{watch.title || watch.siteName}</strong>
-                  <small>{watchSourceDisplayUrl(watch.url)}</small>
-                </span>
-              </button>
-
-              <div className="watch-source-row__status">
-                <span data-mode={watch.mode}>{watch.mode === "rss" ? "RSS" : "AI"}</span>
-                <small>{watch.lastError
-                  ? "Needs attention"
-                  : watch.lastCheckedAt
-                    ? `Checked ${relativeExploreTime(watch.lastCheckedAt)}`
-                    : "Not checked yet"}</small>
-              </div>
-
-              <div className="watch-source-row__interval" role="radiogroup" aria-label={`Check interval for ${watch.title}`}>
-                {([1, 3, 6] as const).map((hours) => (
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={watch.intervalHours === hours}
-                    disabled={busyWatchId === watch.id}
-                    key={hours}
-                    onClick={() => void updateInterval(watch, hours)}
-                  >
-                    {hours}h
+        <div className="watch-sources-dialog__body">
+          {watches.length ? <section className="watch-sources-dialog__active">
+            <header>
+              <h3>Watching</h3>
+              <span>{watches.length}</span>
+            </header>
+            <div className="watch-sources-list">
+              {watches.map((watch) => (
+                <div className="watch-source-row" data-error={watch.lastError ? "true" : "false"} key={watch.id}>
+                  <button className="watch-source-row__identity" type="button" title={`Open ${watch.url}`} onClick={() => {
+                    onClose();
+                    onOpenUrl(watch.url);
+                  }}>
+                    <span className="watch-source-row__favicon">
+                      {watch.favicon ? <img src={watch.favicon} alt="" /> : <Globe2 size={16} strokeWidth={1.8} />}
+                    </span>
+                    <span>
+                      <strong>{watch.title || watch.siteName}</strong>
+                      <small>{watchSourceDisplayUrl(watch.url)}</small>
+                    </span>
                   </button>
-                ))}
-              </div>
 
-              <button className="watch-source-row__remove" type="button" aria-label={`Remove ${watch.title}`} title="Stop watching" disabled={Boolean(busyWatchId)} onClick={() => setRemoveTarget(watch)}>
-                <Trash2 size={15} strokeWidth={1.8} />
-              </button>
-              {watch.lastError ? <div className="watch-source-row__error">{watch.lastError}</div> : null}
+                  <div className="watch-source-row__status">
+                    <span data-mode={watch.mode}>{watch.mode === "rss" ? "RSS" : watch.scriptOrigin === "curated" ? "Page" : "AI"}</span>
+                    <small>{watch.lastError
+                      ? "Needs attention"
+                      : watch.lastCheckedAt
+                        ? `Checked ${relativeExploreTime(watch.lastCheckedAt)}`
+                        : "Not checked yet"}</small>
+                  </div>
+
+                  <div className="watch-source-row__interval" role="radiogroup" aria-label={`Check interval for ${watch.title}`}>
+                    {([1, 3, 6] as const).map((hours) => (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={watch.intervalHours === hours}
+                        disabled={busyWatchId === watch.id}
+                        key={hours}
+                        onClick={() => void updateInterval(watch, hours)}
+                      >
+                        {hours}h
+                      </button>
+                    ))}
+                  </div>
+
+                  <button className="watch-source-row__remove" type="button" aria-label={`Remove ${watch.title}`} title="Stop watching" disabled={Boolean(busyWatchId)} onClick={() => setRemoveTarget(watch)}>
+                    <Trash2 size={15} strokeWidth={1.8} />
+                  </button>
+                  {watch.lastError ? <div className="watch-source-row__error">{watch.lastError}</div> : null}
+                </div>
+              ))}
             </div>
-          ))}
+          </section> : null}
+
+          <section className="watch-sources-dialog__recommendations">
+            {recommendations.length
+              ? <RecommendedWatchlists lists={recommendations} busySourceId={recommendationBusySourceId} onWatch={onWatch} />
+              : <div className="explore-loading">Loading recommendations...</div>}
+          </section>
         </div>
 
-        {error ? <div className="watch-sources-dialog__error">{error}</div> : null}
+        {error || recommendationError ? <div className="watch-sources-dialog__error">{error || recommendationError}</div> : null}
         {removeTarget ? (
           <footer className="watch-sources-dialog__confirm">
             <div>
@@ -5110,9 +5404,16 @@ function ExplorePage({ onOpenUrl, onPreviewOpenChange, onReturnToRead }: {
   onReturnToRead: (url: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<ExploreSnapshot>({ watches: [], items: [] });
+  const [recommendationLists, setRecommendationLists] = useState<WatchRecommendationList[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [recommendationBusySourceId, setRecommendationBusySourceId] = useState("");
+  const [recommendationError, setRecommendationError] = useState("");
+  const [watchPreview, setWatchPreview] = useState<WatchPreview | null>(null);
+  const [watchPreviewBusy, setWatchPreviewBusy] = useState(false);
+  const [watchPreviewError, setWatchPreviewError] = useState("");
+  const [watchIntervalHours, setWatchIntervalHours] = useState<1 | 3 | 6>(3);
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewItemId, setPreviewItemId] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -5134,10 +5435,61 @@ function ExplorePage({ onOpenUrl, onPreviewOpenChange, onReturnToRead }: {
     }
   }
 
+  async function loadRecommendations() {
+    const lists = await window.knowledgeBrowser?.watch.getRecommendations();
+    if (lists) setRecommendationLists(lists);
+  }
+
   useEffect(() => {
     void loadSnapshot();
-    return window.knowledgeBrowser?.watch.onChanged(() => void loadSnapshot());
+    void loadRecommendations();
+    return window.knowledgeBrowser?.watch.onChanged(() => {
+      void loadSnapshot();
+      void loadRecommendations();
+    });
   }, []);
+
+  async function prepareRecommendation(source: WatchRecommendationSource) {
+    if (recommendationBusySourceId || source.watched) return;
+    setRecommendationBusySourceId(source.id);
+    setRecommendationError("");
+    setWatchPreviewError("");
+    try {
+      const result = await window.knowledgeBrowser?.watch.prepareRecommendation(source.id);
+      if (!result) throw new Error("WATCH_RECOMMENDATION_UNAVAILABLE");
+      if (result.status === "watched") {
+        await loadRecommendations();
+        return;
+      }
+      setSourcesOpen(false);
+      setWatchPreview(result.preview);
+    } catch {
+      setRecommendationError(`Could not prepare ${source.title}. Please try again.`);
+    } finally {
+      setRecommendationBusySourceId("");
+    }
+  }
+
+  async function confirmRecommendedWatch() {
+    if (!watchPreview || watchPreviewBusy) return;
+    setWatchPreviewBusy(true);
+    setWatchPreviewError("");
+    try {
+      await window.knowledgeBrowser?.watch.confirm({
+        token: watchPreview.token,
+        intervalHours: watchIntervalHours
+      });
+      setWatchPreview(null);
+      await Promise.all([loadSnapshot(), loadRecommendations()]);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "WATCH_CONFIRM_FAILED";
+      setWatchPreviewError(message.includes("WATCH_PREVIEW_EXPIRED")
+        ? "This preview expired. Close it and prepare the source again."
+        : "Could not subscribe to this source.");
+    } finally {
+      setWatchPreviewBusy(false);
+    }
+  }
 
   function syncExploreBrowserBounds() {
     const pane = browserPaneRef.current;
@@ -5242,7 +5594,10 @@ function ExplorePage({ onOpenUrl, onPreviewOpenChange, onReturnToRead }: {
             <span>{snapshot.watches.length} watched {snapshot.watches.length === 1 ? "source" : "sources"}</span>
           </div>
           <div className="explore-header__actions">
-            <button className="explore-sources-button" type="button" onClick={() => setSourcesOpen(true)}>
+            <button className="explore-sources-button" type="button" onClick={() => {
+              setRecommendationError("");
+              setSourcesOpen(true);
+            }}>
               <SettingsIcon size={15} strokeWidth={1.8} />
               Sources
             </button>
@@ -5256,10 +5611,19 @@ function ExplorePage({ onOpenUrl, onPreviewOpenChange, onReturnToRead }: {
             {loading ? (
               <div className="explore-loading">Checking watched sources...</div>
             ) : snapshot.items.length === 0 ? (
-              <EmptyCollectionState
-                title={snapshot.watches.length ? "No updates yet." : "Nothing is being watched yet."}
-                body={snapshot.watches.length ? "New posts will appear here after the next check." : "Open a web page in Read and choose Watch."}
-              />
+              <div className="explore-onboarding">
+                <div className="explore-onboarding__intro">
+                  <h2>{snapshot.watches.length ? "No updates yet." : "Build your first watchlist."}</h2>
+                </div>
+                {recommendationLists.length ? (
+                  <RecommendedWatchlists
+                    lists={recommendationLists}
+                    busySourceId={recommendationBusySourceId}
+                    onWatch={(source) => void prepareRecommendation(source)}
+                  />
+                ) : <div className="explore-loading">Loading recommendations...</div>}
+                {recommendationError ? <div className="explore-recommendation-error">{recommendationError}</div> : null}
+              </div>
             ) : (
               <div className="explore-timeline" aria-label="Watched updates">
                 {snapshot.items.map((item) => (
@@ -5306,12 +5670,43 @@ function ExplorePage({ onOpenUrl, onPreviewOpenChange, onReturnToRead }: {
         {() => (
           <WatchSourcesDialog
             watches={snapshot.watches}
-            onClose={() => setSourcesOpen(false)}
+            recommendations={recommendationLists}
+            recommendationBusySourceId={recommendationBusySourceId}
+            recommendationError={recommendationError}
+            onClose={() => {
+              if (recommendationBusySourceId) return;
+              setSourcesOpen(false);
+              setRecommendationError("");
+            }}
             onOpenUrl={(url) => {
               setSourcesOpen(false);
               window.setTimeout(() => onOpenUrl(url), 300);
             }}
-            onChanged={() => void loadSnapshot()}
+            onChanged={() => void Promise.all([loadSnapshot(), loadRecommendations()])}
+            onWatch={(source) => void prepareRecommendation(source)}
+          />
+        )}
+      </DialogPresence>
+      <DialogPresence value={watchPreview ? {
+        preview: watchPreview,
+        intervalHours: watchIntervalHours,
+        busy: watchPreviewBusy,
+        error: watchPreviewError
+      } : null}>
+        {(dialog) => (
+          <WatchPreviewDialog
+            preview={dialog.preview}
+            backgroundSnapshot={null}
+            intervalHours={dialog.intervalHours}
+            busy={dialog.busy}
+            error={dialog.error}
+            onIntervalChange={setWatchIntervalHours}
+            onCancel={() => {
+              if (watchPreviewBusy) return;
+              setWatchPreview(null);
+              setWatchPreviewError("");
+            }}
+            onConfirm={() => void confirmRecommendedWatch()}
           />
         )}
       </DialogPresence>
@@ -6199,7 +6594,7 @@ function WatchPreviewDialog({ preview, backgroundSnapshot, intervalHours, busy, 
               </div>
               <div>
                 <dt>Method</dt>
-                <dd><span data-method={preview.method}>{preview.method === "rss" ? "RSS / Atom" : "AI monitor"}</span></dd>
+                <dd><span data-method={preview.method}>{preview.method === "rss" ? "RSS / Atom" : preview.monitorKind === "built-in" ? "Page monitor" : "AI monitor"}</span></dd>
               </div>
               {preview.feedUrl ? (
                 <div>

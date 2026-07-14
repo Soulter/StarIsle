@@ -210,3 +210,29 @@ test("preserves assistant-created entity mentions on an unindexed article", asyn
   const artifacts = JSON.parse(await fs.readFile(path.join(articleDir, "artifacts.json"), "utf8"));
   assert.equal(artifacts.entityMentions[0].source, "assistant");
 });
+
+test("persists and bounds portable reading progress", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "starisle-library-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const repository = createLibraryRepository(() => root);
+
+  await repository.upsertReadingProgress({
+    url: "https://example.com/paper",
+    scrollY: 2400,
+    scrollHeight: 6000,
+    viewportHeight: 1000
+  });
+  const saved = await repository.getReadingProgress("https://example.com/paper");
+  assert.equal(saved.scrollY, 2400);
+  assert.equal(saved.ratio, 0.48);
+
+  await repository.upsertReadingProgress({
+    url: "https://example.com/paper",
+    scrollY: 9000,
+    scrollHeight: 4000,
+    viewportHeight: 1000
+  });
+  const updated = await repository.getReadingProgress("https://example.com/paper");
+  assert.equal(updated.scrollY, 3000);
+  assert.equal(updated.ratio, 1);
+});

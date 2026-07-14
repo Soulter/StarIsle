@@ -613,6 +613,59 @@ function createLibraryRepository(getRootPath) {
     return item;
   }
 
+  async function readReadingProgress() {
+    await ensureLibrary();
+    const data = await readJson(path.join(getRoot(), "reading-progress.json"), { version: 1, entries: [] });
+    return Array.isArray(data?.entries) ? data.entries : [];
+  }
+
+  async function getReadingProgress(url) {
+    const key = String(url || "").trim();
+    if (!key) return null;
+    return (await readReadingProgress()).find((entry) => entry.url === key) || null;
+  }
+
+  async function upsertReadingProgress(input = {}) {
+    const url = String(input.url || "").trim().slice(0, 4000);
+    if (!url) return null;
+
+    const entries = await readReadingProgress();
+    const index = entries.findIndex((entry) => entry.url === url);
+    const scrollHeight = Math.max(0, Number(input.scrollHeight) || 0);
+    const viewportHeight = Math.max(0, Number(input.viewportHeight) || 0);
+    const maxScroll = Math.max(0, scrollHeight - viewportHeight);
+    const scrollY = Math.max(0, Math.min(maxScroll, Number(input.scrollY) || 0));
+    const ratio = Math.max(0, Math.min(1, maxScroll > 0 ? scrollY / maxScroll : 0));
+    const existing = index >= 0 ? entries[index] : null;
+
+    if (
+      existing
+      && Math.abs((Number(existing.scrollY) || 0) - scrollY) <= 8
+      && Math.abs((Number(existing.scrollHeight) || 0) - scrollHeight) <= 8
+      && Math.abs((Number(existing.viewportHeight) || 0) - viewportHeight) <= 8
+    ) {
+      return existing;
+    }
+
+    const entry = {
+      url,
+      scrollY,
+      ratio,
+      scrollHeight,
+      viewportHeight,
+      updatedAt: new Date().toISOString()
+    };
+
+    if (index >= 0) entries[index] = entry;
+    else entries.push(entry);
+
+    const nextEntries = entries
+      .sort((left, right) => Date.parse(right.updatedAt || 0) - Date.parse(left.updatedAt || 0))
+      .slice(0, 500);
+    await atomicWriteJson(path.join(getRoot(), "reading-progress.json"), { version: 1, entries: nextEntries });
+    return entry;
+  }
+
   async function removeExploreItems(itemIds) {
     const ids = new Set((Array.isArray(itemIds) ? itemIds : []).map((itemId) => safeId(itemId, "explore")));
     if (ids.size === 0) return 0;
@@ -1064,6 +1117,9 @@ function createLibraryRepository(getRootPath) {
     readExploreItems,
     upsertExploreItems,
     markExploreItemRead,
+    readReadingProgress,
+    getReadingProgress,
+    upsertReadingProgress,
     removeExploreItems,
     readStore,
     writeStore,
