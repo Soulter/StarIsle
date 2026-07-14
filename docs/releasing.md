@@ -22,9 +22,20 @@ unzip -p /path/to/certificate.zip certificate.p12 \
 
 Do not paste certificate material or passwords into source files or workflow YAML.
 
-Signing is enough for Electron to verify and install macOS updates, but public distribution on macOS 10.15+ also requires notarization. To enable the already-supported notarization path, configure all three additional secrets: `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`. If none are set, CI signs without notarizing; if only some are set, it fails instead of silently publishing a partial configuration.
+Signing is enough for Electron to verify and install macOS updates, but public distribution on macOS 10.15+ also requires notarization. Release tags require all three additional secrets: `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`; branch and pull request builds remain unsigned verification artifacts.
 
-The signing hook submits the app without holding a long-lived connection, records Apple's submission ID, and polls that same submission with retryable short requests. Transient runner or Apple network failures therefore resume instead of creating an incomplete release. After Apple accepts the submission, CI staples and validates the ticket before creating the DMG and update ZIP.
+The tag workflow signs the app, submits it without holding a long-lived connection, and stores both the unchanged signed app and Apple's submission ID as a private Actions artifact for 30 days. A separate job polls that same submission with retryable short requests. After Apple accepts it, CI staples and validates the ticket before creating the DMG and update ZIP. The release job remains blocked until this succeeds.
+
+Apple may hold a new Developer ID or application for extended analysis. If the finalize job reaches its polling limit, do not move the tag or submit the same build again. Resume the original submission and signed app from the failed tag run:
+
+```sh
+gh workflow run resume-release.yml --repo Soulter/StarIsle \
+  -f source_run_id=RUN_ID \
+  -f release_tag=v0.0.1 \
+  -f max_wait_minutes=300
+```
+
+The recovery workflow verifies that the saved app came from the tagged commit, continues polling the existing submission, and publishes all three platforms after notarization. It can be rerun against the same source run while the pending artifact is retained.
 
 ## Publish a release
 

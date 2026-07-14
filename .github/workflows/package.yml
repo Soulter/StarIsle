@@ -21,7 +21,7 @@ jobs:
   package:
     name: Package (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -39,15 +39,43 @@ jobs:
               release/*.exe
               release/*.exe.blockmap
               release/latest.yml
-          - platform: macos
-            os: macos-latest
-            artifact-name: knowledge-browser-macos-x64
-            artifact-path: |
-              release/*.dmg
-              release/*.dmg.blockmap
-              release/*.zip
-              release/*.zip.blockmap
-              release/latest-mac.yml
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/validate-release-tag.mjs "$GITHUB_REF_NAME"
+        shell: bash
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build installer
+        run: npm run dist:${{ matrix.platform }}
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact-name }}
+          path: ${{ matrix.artifact-path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  package-macos:
+    name: Sign and submit (macos)
+    runs-on: macos-latest
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
@@ -71,7 +99,7 @@ jobs:
         run: npm test
 
       - name: Install Apple Developer ID G2 certificate chain
-        if: matrix.platform == 'macos' && startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
           certificate="$RUNNER_TEMP/DeveloperIDG2CA.cer"
@@ -83,12 +111,7 @@ jobs:
             security import "$certificate" -k "$keychain"
           fi
 
-      - name: Build installer
-        if: matrix.platform != 'macos'
-        run: npm run dist:${{ matrix.platform }}
-
-      - name: Build macOS installer
-        if: matrix.platform == 'macos'
+      - name: Build or submit macOS app
         shell: bash
         env:
           CSC_LINK: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MAC_CSC_LINK || '' }}
@@ -97,38 +120,119 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" && -z "$CSC_LINK" ]]; then
-            echo "MAC_CSC_LINK is required for release tags."
-            exit 1
-          fi
-
-          if [[ -z "$CSC_LINK" ]]; then
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
             npm run dist:macos -- -c.mac.identity=null -c.mac.hardenedRuntime=false
             exit 0
           fi
 
-          if [[ -n "$APPLE_ID" || -n "$APPLE_APP_SPECIFIC_PASSWORD" || -n "$APPLE_TEAM_ID" ]]; then
-            if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
-              echo "APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be configured together."
-              exit 1
-            fi
-            npm run dist:macos -- -c.forceCodeSigning=true
-          else
-            npm run dist:macos -- -c.forceCodeSigning=true
+          if [[ -z "$CSC_LINK" ]]; then
+            echo "MAC_CSC_LINK is required for release tags."
+            exit 1
           fi
+          if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID are required for release tags."
+            exit 1
+          fi
+
+          pending="$RUNNER_TEMP/macos-notarization-pending"
+          mkdir -p "$pending"
+          export MAC_NOTARIZATION_MODE=submit
+          export MAC_NOTARIZATION_RESULT="$pending/submission.json"
+          npm run build
+          npx electron-builder --mac --x64 --dir --publish never -c.forceCodeSigning=true
+          test -s "$MAC_NOTARIZATION_RESULT"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "release/mac/Knowledge Browser.app" \
+            "$pending/signed-app.zip"
+
+      - name: Upload pending notarization bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-notarization-pending
+          path: ${{ runner.temp }}/macos-notarization-pending/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload unsigned branch installer
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: knowledge-browser-macos-x64
+          path: |
+            release/*.dmg
+            release/*.dmg.blockmap
+            release/*.zip
+            release/*.zip.blockmap
+            release/latest-mac.yml
+          if-no-files-found: error
+          retention-days: 14
+
+  finalize-macos:
+    name: Notarize and package (macos)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package-macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download signed macOS app
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-notarization-pending
+          path: notarization-pending
+
+      - name: Finish notarization and build installer
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MAC_NOTARIZATION_MAX_WAIT_MINUTES: 45
+        run: |
+          mkdir -p release/mac
+          ditto -x -k notarization-pending/signed-app.zip release/mac
+          app_path=$(find release/mac -maxdepth 1 -type d -name '*.app' -print -quit)
+          submission_id=$(node -p "JSON.parse(require('fs').readFileSync('notarization-pending/submission.json')).submissionId")
+          source_commit=$(node -p "JSON.parse(require('fs').readFileSync('notarization-pending/submission.json')).sourceCommit")
+          test -n "$app_path"
+          test "$source_commit" = "$GITHUB_SHA"
+          node scripts/notarize-macos.cjs finish "$app_path" "$submission_id"
+          npx electron-builder --mac dmg zip --x64 \
+            --prepackaged "$app_path" \
+            --publish never
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact-name }}
-          path: ${{ matrix.artifact-path }}
+          name: knowledge-browser-macos-x64
+          path: |
+            release/*.dmg
+            release/*.dmg.blockmap
+            release/*.zip
+            release/*.zip.blockmap
+            release/latest-mac.yml
           if-no-files-found: error
           retention-days: 14
 
   release:
     name: Publish GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: package
+    needs:
+      - package
+      - finalize-macos
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -140,7 +244,7 @@ jobs:
       - name: Download packaged artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: knowledge-browser-*
+          pattern: knowledge-browser-*-x64
           path: release-assets
           merge-multiple: true
 

@@ -1,0 +1,119 @@
+name: Resume delayed macOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Tag workflow run containing the signed app and Linux/Windows artifacts
+        required: true
+        type: string
+      release_tag:
+        description: Existing release tag to publish
+        required: true
+        default: v0.0.1
+        type: string
+      max_wait_minutes:
+        description: Maximum time to poll the existing Apple submission in this run
+        required: true
+        default: "300"
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: resume-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  resume:
+    name: Resume notarization and publish
+    runs-on: macos-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/validate-release-tag.mjs "$RELEASE_TAG"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download signed macOS app
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-notarization-pending
+          path: notarization-pending
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.source_run_id }}
+
+      - name: Resume notarization and build installer
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MAC_NOTARIZATION_MAX_WAIT_MINUTES: ${{ inputs.max_wait_minutes }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p release/mac
+          ditto -x -k notarization-pending/signed-app.zip release/mac
+          app_path=$(find release/mac -maxdepth 1 -type d -name '*.app' -print -quit)
+          submission_id=$(node -p "JSON.parse(require('fs').readFileSync('notarization-pending/submission.json')).submissionId")
+          source_commit=$(node -p "JSON.parse(require('fs').readFileSync('notarization-pending/submission.json')).sourceCommit")
+          release_tag=$(node -p "JSON.parse(require('fs').readFileSync('notarization-pending/submission.json')).releaseTag")
+          tag_commit=$(git rev-parse HEAD)
+          test -n "$app_path"
+          test "$release_tag" = "$RELEASE_TAG"
+          test "$source_commit" = "$tag_commit"
+          node scripts/notarize-macos.cjs finish "$app_path" "$submission_id"
+          npx electron-builder --mac dmg zip --x64 \
+            --prepackaged "$app_path" \
+            --publish never
+
+      - name: Download Linux and Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: knowledge-browser-*-x64
+          path: release-assets
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.source_run_id }}
+
+      - name: Collect macOS artifacts
+        shell: bash
+        run: |
+          cp release/*.dmg release-assets/
+          cp release/*.dmg.blockmap release-assets/
+          cp release/*.zip release-assets/
+          cp release/*.zip.blockmap release-assets/
+          cp release/latest-mac.yml release-assets/
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --verify-tag \
+              --generate-notes \
+              --title "Knowledge Browser $RELEASE_TAG"

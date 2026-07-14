@@ -2,12 +2,12 @@
 
 const { randomUUID } = require("node:crypto");
 const { spawn } = require("node:child_process");
-const { mkdir, readdir, rm } = require("node:fs/promises");
+const { mkdir, readdir, rm, writeFile } = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 
 const POLL_INTERVAL_MS = 60_000;
-const MAX_WAIT_MS = 105 * 60_000;
+const DEFAULT_MAX_WAIT_MINUTES = 45;
 const SUBMIT_ATTEMPTS = 5;
 const STAPLE_ATTEMPTS = 10;
 const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -117,6 +117,29 @@ function authenticationArgs() {
   ];
 }
 
+function validateCredentials() {
+  const credentials = [
+    process.env.APPLE_ID,
+    process.env.APPLE_APP_SPECIFIC_PASSWORD,
+    process.env.APPLE_TEAM_ID,
+  ];
+  const configured = credentials.filter(Boolean).length;
+  if (configured === 0) return false;
+  if (configured !== credentials.length) {
+    throw new Error("APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be configured together.");
+  }
+  return true;
+}
+
+function maxWaitMilliseconds() {
+  const rawValue = process.env.MAC_NOTARIZATION_MAX_WAIT_MINUTES || String(DEFAULT_MAX_WAIT_MINUTES);
+  const minutes = Number(rawValue);
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    throw new Error("MAC_NOTARIZATION_MAX_WAIT_MINUTES must be a positive number.");
+  }
+  return minutes * 60_000;
+}
+
 async function findApp(appOutDir, productFilename) {
   const expected = path.join(appOutDir, `${productFilename}.app`);
   const entries = await readdir(appOutDir, { withFileTypes: true });
@@ -179,7 +202,8 @@ async function fetchNotarizationLog(submissionId, authArgs) {
 }
 
 async function waitForAcceptance(submissionId, authArgs) {
-  const deadline = Date.now() + MAX_WAIT_MS;
+  const maxWaitMs = maxWaitMilliseconds();
+  const deadline = Date.now() + maxWaitMs;
   let transientFailures = 0;
 
   while (Date.now() < deadline) {
@@ -216,7 +240,7 @@ async function waitForAcceptance(submissionId, authArgs) {
     await sleep(POLL_INTERVAL_MS);
   }
 
-  throw new Error(`Notarization submission ${submissionId} did not finish within ${MAX_WAIT_MS / 60_000} minutes.`);
+  throw new Error(`Notarization submission ${submissionId} did not finish within ${maxWaitMs / 60_000} minutes.`);
 }
 
 async function stapleApp(appPath) {
@@ -244,18 +268,14 @@ async function stapleApp(appPath) {
 module.exports = async function notarizeMacos(context) {
   if (process.platform !== "darwin") return;
 
-  const credentials = [
-    process.env.APPLE_ID,
-    process.env.APPLE_APP_SPECIFIC_PASSWORD,
-    process.env.APPLE_TEAM_ID,
-  ];
-  const configured = credentials.filter(Boolean).length;
-  if (configured === 0) {
+  if (!validateCredentials()) {
     console.log("Skipping macOS notarization because Apple credentials are not configured.");
     return;
   }
-  if (configured !== credentials.length) {
-    throw new Error("APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be configured together.");
+
+  const mode = process.env.MAC_NOTARIZATION_MODE || "wait";
+  if (!["submit", "wait"].includes(mode)) {
+    throw new Error("MAC_NOTARIZATION_MODE must be either submit or wait.");
   }
 
   const appPath = await findApp(context.appOutDir, context.packager.appInfo.productFilename);
@@ -268,6 +288,25 @@ module.exports = async function notarizeMacos(context) {
     console.log(`Preparing signed app for Apple notarization: ${path.basename(appPath)}`);
     await createArchive(appPath, archivePath);
     const submissionId = await submitArchive(archivePath, authArgs);
+    if (process.env.MAC_NOTARIZATION_RESULT) {
+      const resultPath = path.resolve(process.env.MAC_NOTARIZATION_RESULT);
+      await mkdir(path.dirname(resultPath), { recursive: true });
+      await writeFile(
+        resultPath,
+        `${JSON.stringify({
+          submissionId,
+          appName: path.basename(appPath),
+          sourceCommit: process.env.GITHUB_SHA || null,
+          releaseTag: process.env.GITHUB_REF_NAME || null,
+        }, null, 2)}\n`,
+        { mode: 0o600 }
+      );
+      console.log(`Saved notarization submission metadata to ${resultPath}.`);
+    }
+    if (mode === "submit") {
+      console.log(`Submission ${submissionId} will be completed by the macOS finalize job.`);
+      return;
+    }
     await waitForAcceptance(submissionId, authArgs);
     await stapleApp(appPath);
   } finally {
@@ -275,8 +314,37 @@ module.exports = async function notarizeMacos(context) {
   }
 };
 
+async function finishFromCommandLine() {
+  const [command, appPathValue, submissionId] = process.argv.slice(2);
+  if (command !== "finish" || !appPathValue || !submissionId) {
+    throw new Error("Usage: node scripts/notarize-macos.cjs finish <app-path> <submission-id>");
+  }
+  if (process.platform !== "darwin") {
+    throw new Error("Finishing Apple notarization requires macOS.");
+  }
+  if (!validateCredentials()) {
+    throw new Error("Apple notarization credentials are required.");
+  }
+  if (!new RegExp(`^${UUID_PATTERN}$`, "i").test(submissionId)) {
+    throw new Error("The notarization submission ID is invalid.");
+  }
+
+  const appPath = path.resolve(appPathValue);
+  await waitForAcceptance(submissionId, authenticationArgs());
+  await stapleApp(appPath);
+}
+
+if (require.main === module) {
+  finishFromCommandLine().catch((error) => {
+    console.error(redact(error?.stack || error));
+    process.exitCode = 1;
+  });
+}
+
 module.exports._internal = {
   isTransient,
+  maxWaitMilliseconds,
   parseJson,
   submissionIdFrom,
+  validateCredentials,
 };
