@@ -1734,6 +1734,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
   function openArticleDetail(article: Article) {
     setActiveTab("articles");
+    setEntityPanelId("");
     setSelectedArticleId(article.id);
     void loadArticleDetail(article.id);
   }
@@ -1755,6 +1756,8 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   }
 
   function openArticleSourcePreview(url: string) {
+    setEntityPanelId("");
+
     if (sourcePreviewOpen && sourcePreviewUrl === url) {
       syncCollectionBrowserBounds();
       void window.knowledgeBrowser?.browser.open(url);
@@ -1825,6 +1828,8 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
   function openEntityPanel(entityId: string) {
     closeArticleSourcePreview();
+    void window.knowledgeBrowser?.browser.hide();
+    void window.knowledgeBrowser?.browser.setBounds(null);
     setEntityPanelId(entityId);
   }
 
@@ -2432,6 +2437,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
         <div
           className="collection-content"
           data-detail-open={Boolean(selectedArticleId) && activeTab === "articles"}
+          data-entity-open={Boolean(entityPanelEntity)}
           data-source-preview={sourcePreviewOpen ? "true" : "false"}
         >
           <div className="collection-list">
@@ -2586,13 +2592,16 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           ) : null}
 
           </div>
-          {sourcePreviewOpen ? (
+          {sourcePreviewOpen || entityPanelEntity ? (
             <button
               className="collection-list-expander"
               type="button"
               aria-label="Show article list"
               title="Show article list"
-              onClick={closeArticleSourcePreview}
+              onClick={() => {
+                if (entityPanelEntity) setEntityPanelId("");
+                else closeArticleSourcePreview();
+              }}
             >
               <PanelLeftOpen size={18} strokeWidth={1.8} />
             </button>
@@ -2617,17 +2626,25 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           <div
             ref={browserPaneRef}
             className="collection-browser-pane"
-            aria-hidden={!sourcePreviewOpen}
-          />
-          {entityPanelEntity ? (
-            <EntityDetailPanel
-              className="collection-entity-panel"
-              entity={entityPanelEntity}
-              connections={entityPanelConnections}
-              onClose={() => setEntityPanelId("")}
-              onOpenArticle={openArticleDetailById}
-            />
-          ) : null}
+            data-entity-open={entityPanelEntity ? "true" : "false"}
+            aria-hidden={!sourcePreviewOpen && !entityPanelEntity}
+          >
+            {entityPanelEntity ? (
+              <EntityDetailPanel
+                variant="collection"
+                className="collection-entity-panel"
+                entity={entityPanelEntity}
+                connections={entityPanelConnections}
+                articles={articles}
+                entities={(snapshot?.knowledgeGraph.nodes || [])
+                  .filter((node) => node.kind === "entity" && node.entityId)
+                  .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
+                onClose={() => setEntityPanelId("")}
+                onOpenArticle={openArticleDetailById}
+                onOpenEntity={openEntityPanel}
+              />
+            ) : null}
+          </div>
         </div>
       </div>
 
@@ -3016,7 +3033,7 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
                 ) : null}
                 <Globe2 className="artifact-favicon-fallback" size={13} strokeWidth={1.9} />
               </span>
-              <span>{article?.siteName || (article ? getHostLabel(article.url) : "Article")}</span>
+              <span>Article Note · {article?.siteName || (article ? getHostLabel(article.url) : "Source")}</span>
             </div>
             <h2>
               <button
@@ -3103,25 +3120,35 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
             {canShowIndex && index ? (
               <div className="article-detail__content">
                 <section className="article-detail-section article-detail-section--document">
-                  <ArticleBlockEditor
+                  <KnowledgeDocumentEditor
                     key={`${article.id}-document`}
-                    articleId={article.id}
+                    documentId={article.id}
+                    documentKind="article"
                     markdown={normalizeArticleDocumentMarkdown(index.markdown || "")}
                     articles={articles}
+                    entities={knowledgeGraph.nodes
+                      .filter((node) => node.kind === "entity" && node.entityId)
+                      .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
                     onCommit={(markdown) => onUpdateIndex({ markdown })}
                     onOpenArticle={onOpenArticle}
+                    onOpenEntity={onOpenEntityPanel}
                   />
                 </section>
 
                 {index.qaMarkdown ? (
                   <CollapsibleDetail title="Questions & Answers">
-                    <ArticleBlockEditor
+                    <KnowledgeDocumentEditor
                       key={`${article.id}-qa`}
-                      articleId={article.id}
+                      documentId={article.id}
+                      documentKind="article"
                       markdown={index.qaMarkdown}
                       articles={articles}
+                      entities={knowledgeGraph.nodes
+                        .filter((node) => node.kind === "entity" && node.entityId)
+                        .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
                       onCommit={(qaMarkdown) => onUpdateIndex({ qaMarkdown })}
                       onOpenArticle={onOpenArticle}
+                      onOpenEntity={onOpenEntityPanel}
                     />
                   </CollapsibleDetail>
                 ) : null}
@@ -3314,10 +3341,24 @@ function splitTextWithInlineMath(node: Record<string, unknown>, inlineMath: Map<
   return result;
 }
 
-function addMathNodesToInlineContent(
+function parseKnowledgeDocumentHref(href: string, currentKind: KnowledgeDocumentKind): { kind: KnowledgeDocumentKind; id: string } | null {
+  const normalizedHref = href.split("#", 1)[0];
+  const explicitArticle = normalizedHref.match(/^\.\.\/\.\.\/articles\/([^/]+)\/note\.md$/);
+  if (explicitArticle) return { kind: "article", id: explicitArticle[1] };
+
+  const explicitEntity = normalizedHref.match(/^\.\.\/\.\.\/entities\/([^/]+)(?:\/note)?\.md$/);
+  if (explicitEntity) return { kind: "entity", id: explicitEntity[1] };
+
+  const sibling = normalizedHref.match(/^\.\.\/([^/]+)\/note\.md$/);
+  return sibling ? { kind: currentKind, id: sibling[1] } : null;
+}
+
+function addKnowledgeNodesToInlineContent(
   content: unknown,
   inlineMath: Map<string, string>,
-  articleReferences: Map<string, Article>
+  articleReferences: Map<string, Article>,
+  entityReferences: Map<string, KnowledgeEntityReference>,
+  documentKind: KnowledgeDocumentKind
 ): Record<string, any>[] {
   if (!Array.isArray(content)) {
     return [];
@@ -3330,10 +3371,11 @@ function addMathNodesToInlineContent(
 
     if (item?.type === "link") {
       const href = String(item.href || item.props?.href || "");
-      const articleMatch = href.match(/^\.\.\/([^/]+)\/note\.md(?:#.*)?$/);
-      const article = articleMatch ? articleReferences.get(articleMatch[1]) : null;
+      const reference = parseKnowledgeDocumentHref(href, documentKind);
+      const article = reference?.kind === "article" ? articleReferences.get(reference.id) : null;
+      const entity = reference?.kind === "entity" ? entityReferences.get(reference.id) : null;
 
-      if (articleMatch && article) {
+      if (article) {
         return [{
           type: "articleReference",
           props: {
@@ -3344,12 +3386,24 @@ function addMathNodesToInlineContent(
           }
         }];
       }
+
+      if (entity) {
+        return [{
+          type: "entityReference",
+          props: {
+            entityId: entity.id,
+            title: entity.title || serializeArticleInlineContent(item.content) || entity.id,
+            entityType: entity.type,
+            href
+          }
+        }];
+      }
     }
 
     if (Array.isArray(item?.content)) {
       return [{
         ...item,
-        content: addMathNodesToInlineContent(item.content, inlineMath, articleReferences)
+        content: addKnowledgeNodesToInlineContent(item.content, inlineMath, articleReferences, entityReferences, documentKind)
       }];
     }
 
@@ -3357,10 +3411,12 @@ function addMathNodesToInlineContent(
   });
 }
 
-function addMathNodesToTableContent(
+function addKnowledgeNodesToTableContent(
   content: Record<string, any>,
   inlineMath: Map<string, string>,
-  articleReferences: Map<string, Article>
+  articleReferences: Map<string, Article>,
+  entityReferences: Map<string, KnowledgeEntityReference>,
+  documentKind: KnowledgeDocumentKind
 ) {
   if (content?.type !== "tableContent" || !Array.isArray(content.rows)) {
     return content;
@@ -3373,12 +3429,12 @@ function addMathNodesToTableContent(
       cells: Array.isArray(row.cells)
         ? row.cells.map((cell: Record<string, any>[] | Record<string, any>) => {
             if (Array.isArray(cell)) {
-              return addMathNodesToInlineContent(cell, inlineMath, articleReferences);
+              return addKnowledgeNodesToInlineContent(cell, inlineMath, articleReferences, entityReferences, documentKind);
             }
 
             return {
               ...cell,
-              content: addMathNodesToInlineContent(cell?.content, inlineMath, articleReferences)
+              content: addKnowledgeNodesToInlineContent(cell?.content, inlineMath, articleReferences, entityReferences, documentKind)
             };
           })
         : []
@@ -3386,11 +3442,13 @@ function addMathNodesToTableContent(
   };
 }
 
-function addMathNodesToBlock(
+function addKnowledgeNodesToBlock(
   block: Record<string, any>,
   displayMath: Map<string, string>,
   inlineMath: Map<string, string>,
-  articleReferences: Map<string, Article>
+  articleReferences: Map<string, Article>,
+  entityReferences: Map<string, KnowledgeEntityReference>,
+  documentKind: KnowledgeDocumentKind
 ): Record<string, any> {
   const hasInlineContent = Array.isArray(block.content);
   const content = hasInlineContent ? block.content : [];
@@ -3408,30 +3466,32 @@ function addMathNodesToBlock(
   return {
     ...block,
     ...(hasInlineContent ? {
-      content: addMathNodesToInlineContent(content, inlineMath, articleReferences)
+      content: addKnowledgeNodesToInlineContent(content, inlineMath, articleReferences, entityReferences, documentKind)
     } : block.content?.type === "tableContent" ? {
-      content: addMathNodesToTableContent(block.content, inlineMath, articleReferences)
+      content: addKnowledgeNodesToTableContent(block.content, inlineMath, articleReferences, entityReferences, documentKind)
     } : {}),
     children: Array.isArray(block.children)
-      ? block.children.map((child: Record<string, any>) => addMathNodesToBlock(child, displayMath, inlineMath, articleReferences))
+      ? block.children.map((child: Record<string, any>) => addKnowledgeNodesToBlock(child, displayMath, inlineMath, articleReferences, entityReferences, documentKind))
       : []
   };
 }
 
-function parseArticleMarkdownToBlocks(
+function parseKnowledgeMarkdownToBlocks(
   editor: { tryParseMarkdownToBlocks: (markdown: string) => Record<string, any>[] },
   markdown: string,
   articleReferences: Map<string, Article>,
-  articleId = ""
+  entityReferences: Map<string, KnowledgeEntityReference>,
+  documentKind: KnowledgeDocumentKind,
+  documentId = ""
 ) {
   const displayMath = new Map<string, string>();
   const inlineMath = new Map<string, string>();
   const withResolvedImages = String(markdown || "").replace(
     /(!\[[^\]]*\]\()((?:\.\/)?images\/[^)\s]+)(\))/g,
     (_match, prefix: string, imagePath: string, suffix: string) => {
-      if (!articleId) return `${prefix}${imagePath}${suffix}`;
+      if (!documentId) return `${prefix}${imagePath}${suffix}`;
       const normalizedPath = imagePath.replace(/^\.\//, "");
-      const encodedPath = ["articles", articleId, ...normalizedPath.split("/")]
+      const encodedPath = [`${documentKind}s`, documentId, ...normalizedPath.split("/")]
         .map((segment) => encodeURIComponent(segment))
         .join("/");
       return `${prefix}kb-image://library/${encodedPath}${suffix}`;
@@ -3450,7 +3510,7 @@ function parseArticleMarkdownToBlocks(
 
   return editor
     .tryParseMarkdownToBlocks(preparedMarkdown)
-    .map((block) => addMathNodesToBlock(block, displayMath, inlineMath, articleReferences));
+    .map((block) => addKnowledgeNodesToBlock(block, displayMath, inlineMath, articleReferences, entityReferences, documentKind));
 }
 
 type MathEditorPopoverProps = {
@@ -3696,6 +3756,35 @@ const ArticleReferenceContent = createReactInlineContentSpec(
   }
 );
 
+const EntityReferenceContent = createReactInlineContentSpec(
+  {
+    type: "entityReference",
+    propSchema: {
+      entityId: { default: "" },
+      title: { default: "" },
+      entityType: { default: "other" },
+      href: { default: "" }
+    },
+    content: "none"
+  },
+  {
+    render: ({ inlineContent }) => (
+      <a
+        className="article-reference-chip entity-reference-chip"
+        href={inlineContent.props.href}
+        data-entity-id={inlineContent.props.entityId}
+        title={inlineContent.props.title}
+      >
+        <span className="entity-reference-chip__icon" aria-hidden="true">
+          <ListTree size={12} strokeWidth={2} />
+        </span>
+        <span className="article-reference-chip__title">{inlineContent.props.title}</span>
+        <small>{inlineContent.props.entityType}</small>
+      </a>
+    )
+  }
+);
+
 const MathBlock = createReactBlockSpec(
   {
     type: "mathBlock",
@@ -3709,7 +3798,7 @@ const MathBlock = createReactBlockSpec(
   }
 );
 
-const articleEditorSchema = BlockNoteSchema.create({
+const knowledgeDocumentEditorSchema = BlockNoteSchema.create({
   blockSpecs: {
     ...defaultBlockSpecs,
     mathBlock: MathBlock()
@@ -3717,17 +3806,29 @@ const articleEditorSchema = BlockNoteSchema.create({
   inlineContentSpecs: {
     ...defaultInlineContentSpecs,
     inlineMath: InlineMathContent,
-    articleReference: ArticleReferenceContent
+    articleReference: ArticleReferenceContent,
+    entityReference: EntityReferenceContent
   },
   styleSpecs: defaultStyleSpecs
 });
 
-type ArticleBlockEditorProps = {
-  articleId?: string;
+type KnowledgeDocumentKind = "article" | "entity";
+
+type KnowledgeEntityReference = {
+  id: string;
+  title: string;
+  type: ArticleEntity["type"];
+};
+
+type KnowledgeDocumentEditorProps = {
+  documentId?: string;
+  documentKind?: KnowledgeDocumentKind;
   markdown: string;
   articles?: Article[];
+  entities?: KnowledgeEntityReference[];
   onCommit: (markdown: string) => void | Promise<void>;
   onOpenArticle: (articleId: string) => void;
+  onOpenEntity?: (entityId: string) => void;
   editable?: boolean;
 };
 
@@ -3742,6 +3843,12 @@ function serializeArticleInlineContent(content: unknown): string {
     }
 
     if (item?.type === "articleReference") {
+      const title = String(item.props?.title || "").replace(/([\\\[\]])/g, "\\$1");
+      const href = String(item.props?.href || "").replace(/\)/g, "\\)");
+      return `[${title}](${href})`;
+    }
+
+    if (item?.type === "entityReference") {
       const title = String(item.props?.title || "").replace(/([\\\[\]])/g, "\\$1");
       const href = String(item.props?.href || "").replace(/\)/g, "\\)");
       return `[${title}](${href})`;
@@ -3801,12 +3908,12 @@ function serializeArticleTable(content: Record<string, any>) {
     .join("\n");
 }
 
-function serializeArticleImageUrl(value: string, articleId = "") {
-  if (!articleId) return value;
+function serializeKnowledgeDocumentImageUrl(value: string, documentKind: KnowledgeDocumentKind, documentId = "") {
+  if (!documentId) return value;
 
   try {
     const url = new URL(value);
-    const expectedPrefix = `/articles/${articleId}/`;
+    const expectedPrefix = `/${documentKind}s/${documentId}/`;
     const pathname = decodeURIComponent(url.pathname);
     return url.protocol === "kb-image:" && url.hostname === "library" && pathname.startsWith(expectedPrefix)
       ? pathname.slice(expectedPrefix.length)
@@ -3816,10 +3923,10 @@ function serializeArticleImageUrl(value: string, articleId = "") {
   }
 }
 
-function serializeArticleBlock(block: Record<string, any>, depth = 0, articleId = ""): string {
+function serializeKnowledgeDocumentBlock(block: Record<string, any>, depth = 0, documentKind: KnowledgeDocumentKind = "article", documentId = ""): string {
   const content = serializeArticleInlineContent(block.content);
   const children = Array.isArray(block.children)
-    ? block.children.map((child: Record<string, any>) => serializeArticleBlock(child, depth + 1, articleId)).filter(Boolean)
+    ? block.children.map((child: Record<string, any>) => serializeKnowledgeDocumentBlock(child, depth + 1, documentKind, documentId)).filter(Boolean)
     : [];
   let own = "";
 
@@ -3854,7 +3961,7 @@ function serializeArticleBlock(block: Record<string, any>, depth = 0, articleId 
       own = serializeArticleTable(block.content);
       break;
     case "image": {
-      const imageUrl = serializeArticleImageUrl(String(block.props?.url || ""), articleId).replace(/\)/g, "\\)");
+      const imageUrl = serializeKnowledgeDocumentImageUrl(String(block.props?.url || ""), documentKind, documentId).replace(/\)/g, "\\)");
       const caption = String(block.props?.caption || block.props?.name || "").replace(/\]/g, "\\]");
       own = imageUrl ? `![${caption}](${imageUrl})` : "";
       break;
@@ -3875,13 +3982,13 @@ function serializeArticleBlock(block: Record<string, any>, depth = 0, articleId 
   return own ? `${own}\n${nested}` : nested;
 }
 
-function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[], articleId = "") {
+function serializeKnowledgeDocumentToMarkdown(blocks: readonly Record<string, any>[], documentKind: KnowledgeDocumentKind, documentId = "") {
   const listTypes = new Set(["bulletListItem", "numberedListItem", "checkListItem"]);
   let markdown = "";
   let previousType = "";
 
   for (const block of blocks) {
-    const serialized = serializeArticleBlock(block, 0, articleId);
+    const serialized = serializeKnowledgeDocumentBlock(block, 0, documentKind, documentId);
 
     if (!serialized.trim()) {
       continue;
@@ -3897,16 +4004,27 @@ function serializeArticleBlocksToMarkdown(blocks: readonly Record<string, any>[]
     .trim();
 }
 
-function ArticleBlockEditor({ articleId = "", markdown, articles = [], onCommit, onOpenArticle, editable = true }: ArticleBlockEditorProps) {
-  const editor = useCreateBlockNote({ schema: articleEditorSchema });
+function KnowledgeDocumentEditor({
+  documentId = "",
+  documentKind = "article",
+  markdown,
+  articles = [],
+  entities = [],
+  onCommit,
+  onOpenArticle,
+  onOpenEntity,
+  editable = true
+}: KnowledgeDocumentEditorProps) {
+  const editor = useCreateBlockNote({ schema: knowledgeDocumentEditorSchema });
   const articleReferences = useMemo(() => new Map(articles.map((article) => [article.id, article])), [articles]);
+  const entityReferences = useMemo(() => new Map(entities.map((entity) => [entity.id, entity])), [entities]);
   const hydratedRef = useRef(false);
   const lastSavedDocumentRef = useRef("");
   const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     hydratedRef.current = false;
-    const blocks = parseArticleMarkdownToBlocks(editor, markdown, articleReferences, articleId);
+    const blocks = parseKnowledgeMarkdownToBlocks(editor, markdown, articleReferences, entityReferences, documentKind, documentId);
 
     if (blocks.length > 0) {
       editor.replaceBlocks(editor.document, blocks as typeof editor.document);
@@ -3939,7 +4057,7 @@ function ArticleBlockEditor({ articleId = "", markdown, articles = [], onCommit,
     }
 
     lastSavedDocumentRef.current = serializedDocument;
-    void onCommit(serializeArticleBlocksToMarkdown(editor.document as unknown as Record<string, any>[], articleId));
+    void onCommit(serializeKnowledgeDocumentToMarkdown(editor.document as unknown as Record<string, any>[], documentKind, documentId));
   }
 
   function scheduleSave() {
@@ -3959,15 +4077,16 @@ function ArticleBlockEditor({ articleId = "", markdown, articles = [], onCommit,
   function handleLinkClick(event: ReactMouseEvent<HTMLDivElement>) {
     const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a");
     const href = anchor?.getAttribute("href") || "";
-    const articleMatch = href.match(/^\.\.\/([^/]+)\/note\.md(?:#.*)?$/);
+    const reference = parseKnowledgeDocumentHref(href, documentKind);
 
-    if (!articleMatch) {
+    if (!reference) {
       return;
     }
 
     event.preventDefault();
     event.stopPropagation();
-    onOpenArticle(articleMatch[1]);
+    if (reference.kind === "article") onOpenArticle(reference.id);
+    else onOpenEntity?.(reference.id);
   }
 
   return (
@@ -4082,8 +4201,10 @@ function EntityPreviewCard({ entity, position, onExpand, onOpenArticle }: {
         </button>
       </header>
       <div className="entity-preview-card__body">
-        <ArticleBlockEditor
+        <KnowledgeDocumentEditor
           key={`${entity.id}-preview`}
+          documentId={entity.id}
+          documentKind="entity"
           markdown={entity.markdown}
           onCommit={() => undefined}
           onOpenArticle={onOpenArticle}
@@ -4967,58 +5088,130 @@ type EntityPanelConnection = {
   meta?: string;
 };
 
-function EntityDetailPanel({ entity, connections, onClose, onOpenArticle, className = "" }: {
+function EntityDetailPanel({ entity, connections, articles = [], entities = [], onClose, onOpenArticle, onOpenEntity, className = "", variant = "graph" }: {
   entity: EntityPanelModel;
   connections: EntityPanelConnection[];
+  articles?: Article[];
+  entities?: KnowledgeEntityReference[];
   onClose: () => void;
   onOpenArticle: (articleId: string) => void;
+  onOpenEntity?: (entityId: string) => void;
   className?: string;
+  variant?: "collection" | "graph";
 }) {
   const aliases = entity.aliases.filter((alias) => alias.trim() && alias.trim().toLocaleLowerCase() !== entity.name.trim().toLocaleLowerCase());
+  const title = (
+    <div className="knowledge-graph__entity-title" data-has-aliases={aliases.length > 0 ? "true" : "false"}>
+      <h2>
+        <span
+          contentEditable
+          suppressContentEditableWarning
+          spellCheck={false}
+          tabIndex={0}
+          aria-label="Entity note title"
+          aria-describedby={aliases.length > 0 ? `entity-alias-history-${entity.id}` : undefined}
+          onPaste={(event) => insertPlainText(event, true)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.currentTarget.blur();
+            }
+
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.currentTarget.innerText = entity.name;
+              event.currentTarget.blur();
+            }
+          }}
+          onBlur={(event) => {
+            const nextTitle = event.currentTarget.innerText.replace(/\s+/g, " ").trim();
+            if (!nextTitle) event.currentTarget.innerText = entity.name;
+            else if (nextTitle !== entity.name) void window.knowledgeBrowser?.entities.updateTitle(entity.id, nextTitle);
+          }}
+        >
+          {entity.name}
+        </span>
+      </h2>
+      {aliases.length > 0 ? (
+        <div className="knowledge-graph__alias-history" id={`entity-alias-history-${entity.id}`} role="tooltip">
+          <strong>Also known as</strong>
+          <ul>
+            {aliases.map((alias) => <li key={alias}>{alias}</li>)}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+  const editor = (
+    <KnowledgeDocumentEditor
+      key={`${entity.id}-detail`}
+      documentId={entity.id}
+      documentKind="entity"
+      markdown={entity.markdown}
+      articles={articles}
+      entities={entities}
+      onCommit={(markdown) => void window.knowledgeBrowser?.entities.updateMarkdown(entity.id, markdown)}
+      onOpenArticle={onOpenArticle}
+      onOpenEntity={onOpenEntity}
+    />
+  );
+
+  if (variant === "collection") {
+    return (
+      <aside className={`article-detail article-detail--open entity-detail-panel ${className}`.trim()} aria-label={`${entity.name} details`}>
+        <div className="article-detail__inner">
+          <header className="article-detail__header">
+            <div className="article-detail__title-wrap">
+              <div className="artifact-site article-detail__site">
+                <ListTree size={14} strokeWidth={1.9} aria-hidden="true" />
+                <span>Entity Note · {entity.type}</span>
+              </div>
+              {title}
+            </div>
+            <button className="icon-button article-detail__close" type="button" aria-label="Close entity details" title="Close" onClick={onClose}>
+              <X size={18} strokeWidth={1.9} />
+            </button>
+          </header>
+          <div className="article-detail__source entity-detail-panel__metadata">
+            <span>Created {formatEntityMetadataTime(entity.createdAt)}</span>
+            <span>Updated {formatEntityMetadataTime(entity.updatedAt)}</span>
+          </div>
+          <div className="article-detail__content">
+            <section className="article-detail-section article-detail-section--document">
+              <div className="knowledge-graph__entity-editor">{editor}</div>
+            </section>
+            {connections.length > 0 ? (
+              <section className="article-backlinks entity-detail-panel__connections">
+                <h3>Articles</h3>
+                <div>
+                  {connections.map((connection) => (
+                    <button key={connection.id} type="button" title={connection.meta} onClick={() => onOpenArticle(connection.id)}>
+                      <span className="article-backlinks__favicon" aria-hidden="true"><BookOpen size={13} strokeWidth={1.9} /></span>
+                      <span className="article-backlinks__title">{connection.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+          </div>
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <aside className={`knowledge-graph__inspector entity-detail-panel ${className}`.trim()} aria-label={`${entity.name} details`}>
       <button className="knowledge-graph__inspector-close" type="button" aria-label="Close entity details" title="Close" onClick={onClose}>
         <X size={16} strokeWidth={1.9} />
       </button>
-      <div className="knowledge-graph__node-kind">{entity.type}</div>
-      <div className="knowledge-graph__entity-title" data-has-aliases={aliases.length > 0 ? "true" : "false"}>
-        <h2>
-          <span tabIndex={aliases.length > 0 ? 0 : undefined} aria-describedby={aliases.length > 0 ? `entity-alias-history-${entity.id}` : undefined}>
-            {entity.name}
-          </span>
-        </h2>
-        {aliases.length > 0 ? (
-          <div className="knowledge-graph__alias-history" id={`entity-alias-history-${entity.id}`} role="tooltip">
-            <strong>Also known as</strong>
-            <ul>
-              {aliases.map((alias) => <li key={alias}>{alias}</li>)}
-            </ul>
-          </div>
-        ) : null}
-      </div>
+      <div className="knowledge-graph__node-kind">Entity Note · {entity.type}</div>
+      {title}
       <dl className="knowledge-graph__entity-metadata">
-        <div>
-          <dt>Created</dt>
-          <dd>{formatEntityMetadataTime(entity.createdAt)}</dd>
-        </div>
-        <div>
-          <dt>Updated</dt>
-          <dd>{formatEntityMetadataTime(entity.updatedAt)}</dd>
-        </div>
-        <div className="knowledge-graph__entity-id">
-          <dt>ID</dt>
-          <dd title={entity.id}>{entity.id}</dd>
-        </div>
+        <div><dt>Created</dt><dd>{formatEntityMetadataTime(entity.createdAt)}</dd></div>
+        <div><dt>Updated</dt><dd>{formatEntityMetadataTime(entity.updatedAt)}</dd></div>
+        <div className="knowledge-graph__entity-id"><dt>ID</dt><dd title={entity.id}>{entity.id}</dd></div>
       </dl>
-      <div className="knowledge-graph__entity-editor">
-        <ArticleBlockEditor
-          key={`${entity.id}-detail`}
-          markdown={entity.markdown}
-          onCommit={(markdown) => void window.knowledgeBrowser?.entities.updateMarkdown(entity.id, markdown)}
-          onOpenArticle={onOpenArticle}
-        />
-      </div>
+      <div className="knowledge-graph__entity-editor">{editor}</div>
       {connections.length > 0 ? (
         <div className="knowledge-graph__connections">
           <h3>Articles</h3>
@@ -5114,7 +5307,7 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
             <Search size={15} strokeWidth={1.9} aria-hidden="true" />
             <input value={query} aria-label="Search graph" placeholder="Search articles and entities" onChange={(event) => setQuery(event.target.value)} />
           </form>
-          <span>{articleCount} articles · {entityCount} entities</span>
+          <span>{articleCount} article notes · {entityCount} entity notes</span>
         </div>
 
         <SigmaContainer className="knowledge-graph__canvas" graph={graph} settings={knowledgeGraphSigmaSettings}>
@@ -5127,8 +5320,8 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
         </SigmaContainer>
 
         <div className="knowledge-graph__legend" aria-label="Graph legend">
-          <span><i data-kind="article" />Article</span>
-          <span><i data-kind="entity" />Entity</span>
+          <span><i data-kind="article" />Article Note</span>
+          <span><i data-kind="entity" />Entity Note</span>
         </div>
       </div>
 
@@ -5136,8 +5329,13 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
         <EntityDetailPanel
           entity={selectedEntity}
           connections={selectedEntityConnections}
+          articles={articles}
+          entities={data.nodes
+            .filter((node) => node.kind === "entity" && node.entityId)
+            .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
           onClose={() => setSelectedNodeId("")}
           onOpenArticle={onOpenArticle}
+          onOpenEntity={(entityId) => focusNode(`entity:${entityId}`)}
         />
       ) : selectedNode ? (
         <aside className="knowledge-graph__inspector">

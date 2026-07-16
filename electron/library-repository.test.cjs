@@ -24,7 +24,7 @@ test("scores established aliases as exact identity matches", () => {
   assert.equal(match.score, 1);
 });
 
-test("removes legacy entity locks and serializes entities without lock metadata", async (context) => {
+test("reads legacy entity files and migrates them into first-class note directories on write", async (context) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "starisle-library-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, "entities"), { recursive: true });
@@ -43,6 +43,16 @@ test("removes legacy entity locks and serializes entities without lock metadata"
     updatedAt: "2026-01-01T00:00:00.000Z",
     body: "Test body."
   }), /^locked:/m);
+
+  await repository.upsertEntity({ ...entities.get("entity_legacy"), body: "Legacy is now a first-class entity note." });
+  await assert.rejects(fs.access(path.join(root, "entities", "entity_legacy.md")));
+  assert.equal(
+    await fs.readFile(path.join(root, "entities", "entity_legacy", "note.md"), "utf8"),
+    "Legacy is now a first-class entity note.\n"
+  );
+  const meta = JSON.parse(await fs.readFile(path.join(root, "entities", "entity_legacy", "meta.json"), "utf8"));
+  assert.equal(meta.id, "entity_legacy");
+  assert.equal(meta.title, "Legacy");
 });
 
 test("edits one exact entity-body occurrence", async (context) => {
@@ -75,6 +85,7 @@ test("deleting an article removes only its orphan entities", async (context) => 
   await repository.upsertEntity({ id: "entity_shared", title: "Shared", type: "concept", aliases: [], body: "Shared entity." });
   await repository.upsertEntity({ id: "entity_orphan", title: "Orphan", type: "concept", aliases: [], body: "Article-only entity." });
   await repository.upsertEntity({ id: "entity_standalone", title: "Standalone", type: "concept", aliases: [], body: "Standalone entity." });
+  assert.equal((await repository.readStore()).entities.some((entity) => entity.id === "entity_standalone"), true);
 
   for (const [articleId, entityIds] of [
     ["article_one", ["entity_shared", "entity_orphan"]],
@@ -96,9 +107,9 @@ test("deleting an article removes only its orphan entities", async (context) => 
 
   const result = await repository.removeArticle("article_one");
   assert.deepEqual(result.removedEntityIds, ["entity_orphan"]);
-  await assert.rejects(fs.access(path.join(root, "entities", "entity_orphan.md")));
-  await fs.access(path.join(root, "entities", "entity_shared.md"));
-  await fs.access(path.join(root, "entities", "entity_standalone.md"));
+  await assert.rejects(fs.access(path.join(root, "entities", "entity_orphan")));
+  await fs.access(path.join(root, "entities", "entity_shared", "note.md"));
+  await fs.access(path.join(root, "entities", "entity_standalone", "note.md"));
   assert.equal((await repository.readEntityRelations()).length, 0);
 });
 

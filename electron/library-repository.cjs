@@ -305,6 +305,7 @@ function createEmptyStore() {
     aiThreads: [],
     articleSourceTexts: [],
     articleIndexes: [],
+    entities: [],
     entityRelations: []
   };
 }
@@ -350,6 +351,53 @@ function entityFromMarkdown(fileName, markdown) {
   };
 }
 
+function entityFromDocument(entityId, meta, body) {
+  const id = safeId(meta?.id || entityId, "entity");
+
+  if (meta?.type === "redirect") {
+    return {
+      id,
+      type: "redirect",
+      redirectTo: safeId(meta.redirectTo, "entity"),
+      title: "",
+      aliases: [],
+      body: "",
+      description: ""
+    };
+  }
+
+  const markdown = String(body || "").trim();
+  return {
+    id,
+    type: normalizeEntityType(meta?.type),
+    title: String(meta?.title || id),
+    aliases: uniqueStrings(meta?.aliases),
+    body: markdown,
+    description: firstParagraph(markdown),
+    createdAt: String(meta?.createdAt || new Date().toISOString()),
+    updatedAt: String(meta?.updatedAt || meta?.createdAt || new Date().toISOString())
+  };
+}
+
+function entityDocumentMeta(entity) {
+  if (entity.redirectTo) {
+    return {
+      id: entity.id,
+      type: "redirect",
+      redirectTo: entity.redirectTo
+    };
+  }
+
+  return {
+    id: entity.id,
+    type: normalizeEntityType(entity.type),
+    title: entity.title,
+    aliases: uniqueStrings(entity.aliases).filter((alias) => alias !== entity.title),
+    createdAt: entity.createdAt,
+    updatedAt: entity.updatedAt
+  };
+}
+
 function createLibraryRepository(getRootPath) {
   let legacyEntityLockMigration = null;
 
@@ -377,7 +425,19 @@ function createLibraryRepository(getRootPath) {
     return path.join(getArticlesDir(), safeId(articleId, "article"));
   }
 
-  function getEntityPath(entityId) {
+  function getEntityDir(entityId) {
+    return path.join(getEntitiesDir(), safeId(entityId, "entity"));
+  }
+
+  function getEntityMetaPath(entityId) {
+    return path.join(getEntityDir(entityId), "meta.json");
+  }
+
+  function getEntityNotePath(entityId) {
+    return path.join(getEntityDir(entityId), "note.md");
+  }
+
+  function getLegacyEntityPath(entityId) {
     return path.join(getEntitiesDir(), `${safeId(entityId, "entity")}.md`);
   }
 
@@ -421,21 +481,29 @@ function createLibraryRepository(getRootPath) {
 
   async function readEntities() {
     await ensureLibrary();
-    let fileNames = [];
+    let entries = [];
 
     try {
-      fileNames = await fs.readdir(getEntitiesDir());
+      entries = await fs.readdir(getEntitiesDir(), { withFileTypes: true });
     } catch {
       return new Map();
     }
 
     const entities = new Map();
 
-    await Promise.all(fileNames.filter((fileName) => fileName.endsWith(".md")).map(async (fileName) => {
-      const markdown = await readText(path.join(getEntitiesDir(), fileName));
-      const entity = entityFromMarkdown(fileName, markdown);
+    for (const entry of entries.filter((candidate) => candidate.isDirectory())) {
+      const meta = await readJson(path.join(getEntitiesDir(), entry.name, "meta.json"), null);
+      if (!meta) continue;
+      const markdown = await readText(path.join(getEntitiesDir(), entry.name, "note.md"));
+      const entity = entityFromDocument(entry.name, meta, markdown);
       entities.set(entity.id, entity);
-    }));
+    }
+
+    for (const entry of entries.filter((candidate) => candidate.isFile() && candidate.name.endsWith(".md"))) {
+      const markdown = await readText(path.join(getEntitiesDir(), entry.name));
+      const entity = entityFromMarkdown(entry.name, markdown);
+      if (!entities.has(entity.id)) entities.set(entity.id, entity);
+    }
 
     return entities;
   }
@@ -690,9 +758,15 @@ function createLibraryRepository(getRootPath) {
   async function upsertEntity(input) {
     await ensureLibrary();
     const entityId = safeId(input.id, "entity");
-    const filePath = getEntityPath(entityId);
-    const existingText = await readText(filePath);
-    const existing = existingText ? entityFromMarkdown(path.basename(filePath), existingText) : null;
+    const metaPath = getEntityMetaPath(entityId);
+    const notePath = getEntityNotePath(entityId);
+    const legacyPath = getLegacyEntityPath(entityId);
+    const existingMeta = await readJson(metaPath, null);
+    const existingNote = existingMeta ? await readText(notePath) : "";
+    const legacyText = existingMeta ? "" : await readText(legacyPath);
+    const existing = existingMeta
+      ? entityFromDocument(entityId, existingMeta, existingNote)
+      : legacyText ? entityFromMarkdown(path.basename(legacyPath), legacyText) : null;
 
     const now = new Date().toISOString();
     const candidate = {
@@ -712,7 +786,7 @@ function createLibraryRepository(getRootPath) {
       JSON.stringify(existing.aliases) === JSON.stringify(candidate.aliases) &&
       existing.body === candidate.body;
 
-    if (unchanged) {
+    if (unchanged && existingMeta) {
       return existing;
     }
 
@@ -720,11 +794,11 @@ function createLibraryRepository(getRootPath) {
       ...candidate,
       updatedAt: now
     };
-    const nextText = serializeEntityMarkdown(entity);
-
-    if (nextText !== existingText) {
-      await atomicWriteFile(filePath, nextText);
-    }
+    await Promise.all([
+      atomicWriteJson(metaPath, entityDocumentMeta(entity)),
+      atomicWriteFile(notePath, entity.body ? `${entity.body}\n` : "")
+    ]);
+    if (legacyText) await fs.rm(legacyPath, { force: true });
 
     return {
       ...entity,
@@ -759,7 +833,11 @@ function createLibraryRepository(getRootPath) {
       id: safeId(fromId, "entity"),
       redirectTo: safeId(toId, "entity")
     };
-    await atomicWriteFile(getEntityPath(redirect.id), serializeEntityMarkdown(redirect));
+    await Promise.all([
+      atomicWriteJson(getEntityMetaPath(redirect.id), entityDocumentMeta(redirect)),
+      atomicWriteFile(getEntityNotePath(redirect.id), "")
+    ]);
+    await fs.rm(getLegacyEntityPath(redirect.id), { force: true });
     return redirect;
   }
 
@@ -767,6 +845,7 @@ function createLibraryRepository(getRootPath) {
     await ensureLibrary();
     const store = createEmptyStore();
     const entities = await readEntities();
+    store.entities = Array.from(entities.values()).filter((entity) => entity.type !== "redirect");
     store.entityRelations = await readEntityRelations();
     let articleIds = [];
 
@@ -1014,7 +1093,10 @@ function createLibraryRepository(getRootPath) {
     for (const entity of entities.values()) {
       const canonical = resolveEntity(entities, entity.id);
       if (!canonical || !orphanCanonicalIds.has(canonical.id)) continue;
-      await fs.rm(getEntityPath(entity.id), { force: true });
+      await Promise.all([
+        fs.rm(getEntityDir(entity.id), { recursive: true, force: true }),
+        fs.rm(getLegacyEntityPath(entity.id), { force: true })
+      ]);
       removedEntityIds.push(entity.id);
     }
 
@@ -1105,6 +1187,7 @@ function createLibraryRepository(getRootPath) {
     getMediaDir,
     getTrajectoriesDir,
     getArticleDir,
+    getEntityDir,
     ensureLibrary,
     readEntities,
     findEntityCandidates,

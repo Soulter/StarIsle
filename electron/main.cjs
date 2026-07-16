@@ -2040,6 +2040,25 @@ function createKnowledgeGraphSnapshot(store) {
   const graphIndexes = store.articleIndexes.filter((index) => index.status === "ready" || (Array.isArray(index.entities) && index.entities.length > 0));
   const readyArticleIds = new Set(readyIndexes.map((index) => index.articleId));
 
+  for (const entity of Array.isArray(store.entities) ? store.entities : []) {
+    const entityId = truncatePayloadText(entity?.id, 160);
+    const name = truncatePayloadText(entity?.title, 120);
+    if (!entityId || !name || isTrivialEntityName(name)) continue;
+    entityNodes.set(`entity:${entityId}`, {
+      id: `entity:${entityId}`,
+      kind: "entity",
+      entityId,
+      label: name,
+      entityType: normalizeEntityType(entity?.type),
+      description: truncatePayloadText(entity?.description, 360),
+      markdown: truncatePayloadText(entity?.body || entity?.description, 120000),
+      aliases: (Array.isArray(entity?.aliases) ? entity.aliases : []).map((alias) => truncatePayloadText(alias, 160)).filter(Boolean).slice(0, 16),
+      entityCreatedAt: truncatePayloadText(entity?.createdAt, 80),
+      entityUpdatedAt: truncatePayloadText(entity?.updatedAt, 80),
+      articleIds: []
+    });
+  }
+
   for (const index of graphIndexes) {
     const article = findArticle(store, index.articleId);
 
@@ -7342,47 +7361,21 @@ async function updateEntityMarkdownContent(entityId, nextMarkdown) {
     throw new Error("ENTITY_CONTENT_TOO_LARGE");
   }
 
-  const store = await readArtifactsStore();
-  const description = getLibraryRepository().firstParagraph(markdown);
-  const updatedAt = new Date().toISOString();
-  let found = false;
-
-  for (const index of store.articleIndexes) {
-    let indexFound = false;
-    index.entities = (Array.isArray(index.entities) ? index.entities : []).map((entity) => {
-      if (entity.id !== normalizedEntityId) {
-        return entity;
-      }
-
-      found = true;
-      indexFound = true;
-      return {
-        ...entity,
-        description,
-        entityMarkdown: markdown,
-        entityUpdatedAt: updatedAt
-      };
-    });
-
-    if (indexFound) {
-      index.updatedAt = Date.now();
-    }
-  }
-
-  if (!found) {
-    throw new Error("ENTITY_MISSING");
-  }
-
-  await writeArtifactsStore(store);
+  const repository = getLibraryRepository();
+  const entities = await repository.readEntities();
+  const existing = repository.resolveEntity(entities, normalizedEntityId);
+  if (!existing || existing.type === "redirect") throw new Error("ENTITY_MISSING");
+  const updated = await repository.upsertEntity({ ...existing, body: markdown });
+  artifactsCache = null;
 
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("artifacts:changed", { entityId: normalizedEntityId });
+    mainWindow.webContents.send("artifacts:changed", { entityId: updated.id });
   }
 
   return {
-    id: normalizedEntityId,
-    description,
-    markdown
+    id: updated.id,
+    description: updated.description,
+    markdown: updated.body
   };
 }
 
@@ -7394,44 +7387,22 @@ async function updateEntityTitleContent(entityId, nextTitle) {
     throw new Error("ENTITY_TITLE_INVALID");
   }
 
-  const store = await readArtifactsStore();
-  const matchingEntity = store.articleIndexes
-    .flatMap((index) => Array.isArray(index.entities) ? index.entities : [])
-    .find((entity) => entity.id === normalizedEntityId);
-
-  if (!matchingEntity) {
-    throw new Error("ENTITY_MISSING");
-  }
-
-  const updatedAt = new Date().toISOString();
-
-  for (const index of store.articleIndexes) {
-    let indexFound = false;
-    index.entities = (Array.isArray(index.entities) ? index.entities : []).map((entity) => {
-      if (entity.id !== normalizedEntityId) {
-        return entity;
-      }
-
-      indexFound = true;
-      return {
-        ...entity,
-        name: title,
-        entityUpdatedAt: updatedAt
-      };
-    });
-
-    if (indexFound) {
-      index.updatedAt = Date.now();
-    }
-  }
-
-  await writeArtifactsStore(store);
+  const repository = getLibraryRepository();
+  const entities = await repository.readEntities();
+  const existing = repository.resolveEntity(entities, normalizedEntityId);
+  if (!existing || existing.type === "redirect") throw new Error("ENTITY_MISSING");
+  const updated = await repository.upsertEntity({
+    ...existing,
+    title,
+    aliases: [...(existing.aliases || []), existing.title]
+  });
+  artifactsCache = null;
 
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("artifacts:changed", { entityId: normalizedEntityId });
+    mainWindow.webContents.send("artifacts:changed", { entityId: updated.id });
   }
 
-  return { id: normalizedEntityId, title };
+  return { id: updated.id, title: updated.title };
 }
 
 async function removeArticleCachedFiles(articleId) {

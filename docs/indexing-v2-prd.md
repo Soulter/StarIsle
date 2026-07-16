@@ -17,7 +17,7 @@ V2 将 Collection 改为文件原生的知识库：原文、文章笔记和 Enti
 2. Indexing Agent 能搜索 Collection，识别已有 Entity，并在确有帮助时参考相关旧文章。
 3. 每篇文章抽取少量高信息量 Entity；跨文章 Entity Resolution 与自动合并延后实现。
 4. 每篇文章都生成一段忠实原文、信息充分的自然段总结，以及适合该文章的知识笔记。
-5. 文章与 Entity 都能在 StarIsle 中以 Notion 式块编辑体验直接修改，同时 Markdown 文件仍是唯一事实源。
+5. Article Note 与 Entity Note 是平级的一等知识文档，共用 Notion 式块编辑、内部链接、搜索和 Backlink 能力，同时 Markdown 文件仍是唯一正文事实源。
 6. Indexing 新文章不会改写已经 Indexing 的旧文章笔记。
 
 ## 3. 核心原则
@@ -25,7 +25,7 @@ V2 将 Collection 改为文件原生的知识库：原文、文章笔记和 Enti
 ### 3.1 文件是唯一事实源
 
 - 文章知识内容以 `note.md` 为准。
-- Entity 知识内容以 `entities/<entityId>.md` 为准。
+- Entity 知识内容以 `entities/<entityId>/note.md` 为准。
 - 块节点只用于编辑器运行时，不持久化为第二套内容。
 - 不再保存 `contentNodes`，不再使用 `reading-artifacts.json` 作为主存储。
 
@@ -80,7 +80,9 @@ StarIsle Library/
       qa.md
       artifacts.json
   entities/
-    <entityId>.md
+    <entityId>/
+      meta.json
+      note.md
   trajectories/
     <trajectoryId>.json
   media/
@@ -144,7 +146,7 @@ Library 默认位于 Electron `userData` 下。设置页提供 `Open Library Fol
 内部链接使用稳定 ID 路径，而不是标题：
 
 ```md
-[Harness Engineering](../../entities/ent_01.md)
+[Harness Engineering](../../entities/ent_01/note.md)
 [另一篇相关文章](../article_02/note.md)
 ```
 
@@ -204,23 +206,20 @@ Library 默认位于 Electron `userData` 下。设置页提供 `Open Library Fol
 
 ## 6. Entity 知识层
 
-### 6.1 Entity 文件
+### 6.1 Entity Note
 
-每个 Canonical Entity 使用一个 Markdown 文件：
+Entity Note 与 Article Note 是平级知识文档。每个 Canonical Entity 使用一个目录，身份元数据与 Markdown 正文分离：
+
+```text
+entities/
+  ent_01/
+    meta.json
+    note.md
+```
+
+`meta.json` 保存稳定身份、类型、标题与别名；`note.md` 只保存可编辑的知识正文：
 
 ```md
----
-id: ent_01
-type: concept
-title: Harness Engineering
-aliases:
-  - LLM Harness Engineering
-  - Harness 工程
-created_at: 2026-07-10T04:00:00.000Z
-updated_at: 2026-07-10T04:00:00.000Z
-locked: false
----
-
 Harness Engineering 是围绕模型运行环境、工具、状态与验证机制构建可靠 Agent 系统的工程方法。
 
 它强调的不只是 Prompt，还包括工作流、权限、持久状态、评估与恢复机制。
@@ -228,11 +227,10 @@ Harness Engineering 是围绕模型运行环境、工具、状态与验证机制
 
 规则：
 
-- 文件名使用稳定 `entityId`，修改标题不会改变路径。
+- 目录名使用稳定 `entityId`，修改标题不会改变路径。
 - `title` 是当前 Canonical Name，`aliases` 保存别名、缩写与跨语言名称。
-- 正文使用自由 Markdown，不要求固定章节。
+- `note.md` 使用与 Article Note 相同的 Markdown 编辑器、Parser、Serializer 与内部链接语义，正文不要求固定章节。
 - 第一段作为 Entity 简介，也可用于 Graph 预览。
-- `locked: true` 表示用户已经接管该 Entity，Agent 不自动改写正文或元数据。
 
 ### 6.2 Entity 质量标准
 
@@ -270,14 +268,14 @@ Harness Engineering 是围绕模型运行环境、工具、状态与验证机制
 - `broader_than` / `narrower_than`：上下位关系。
 - 名称接近但语义不同：保持独立。
 
-被合并的旧文件保留 Redirect Stub，避免已有链接失效：
+被合并的旧目录保留 Redirect Stub，避免已有链接失效。Redirect 信息写入该目录的 `meta.json`：
 
-```md
----
-id: ent_09
-type: redirect
-redirect_to: ent_01
----
+```json
+{
+  "id": "ent_09",
+  "type": "redirect",
+  "redirectTo": "ent_01"
+}
 ```
 
 Graph、搜索和内部链接解析时必须先解析 Redirect，最终只展示 Canonical Entity。
@@ -285,7 +283,7 @@ Graph、搜索和内部链接解析时必须先解析 Redirect，最终只展示
 ### 6.4 Agent 对 Entity 的写入
 
 - Agent 可以创建当前文章需要的新 Entity。
-- Agent 可以补充本次确实涉及、且 `locked: false` 的 Entity 别名或说明。
+- Agent 可以对本次确实涉及的 Entity 做有边界的别名或说明补充。
 - 更新必须基于当前原文提供的新信息，不为了“写得更完整”而臆造。
 - 不批量重写与当前文章无关的 Entity。
 
@@ -300,7 +298,7 @@ Graph、搜索和内部链接解析时必须先解析 Redirect，最终只展示
 5. **Read Selectively**：最多读取 3–5 篇最相关旧文章的 `note.md`，可以不读取任何旧文章。
 6. **Compose**：生成当前文章 `note.md`，确保以 `## 一段话总结` 和一个完整自然段开头；论文使用研究笔记框架，必要时自然加入不超过 2 个相关文章链接。
 7. **Write Artifacts**：写入当前文章 `artifacts.json`，并创建或更新本次涉及的 Entity 文件。
-8. **Validate**：检查 Frontmatter、Markdown、内部链接与必需文件。
+8. **Validate**：检查元数据、Markdown、内部链接与必需文件。
 9. **Commit Result**：原子替换目标文件，将 `meta.indexStatus` 更新为 `ready`，追加 Indexing Log。
 
 ### 7.2 Agent 工具
@@ -311,7 +309,7 @@ Graph、搜索和内部链接解析时必须先解析 Redirect，最终只展示
 - `read_file(path, range?)`：最多返回 800 行正文，并在结尾以纯文本提示当前行范围、总行数和继续读取所需的 `start_line`；不返回 JSON 包装。
 - `write_current_note(markdown, qa_markdown)`：一次写入当前文章的 `note.md` 与 `qa.md` 草稿。
 - `edit_current_note(old_text, new_text)`：通过唯一的精确文本替换修改当前文章笔记。
-- `create_entity(payload)`：根据当前文章创建一个 Entity Markdown；首版不负责复用和合并。
+- `create_entity(payload)`：根据当前文章创建一个 Entity Note；首版不负责复用和合并。
 - `submit_index(payload)`：提交 Entity Mention、任务摘要与最终状态。
 
 工具是稳定接口，具体实现可调用 `rg`。Agent 不直接依赖数据库 Schema，也不要求将所有运行状态变成 Markdown。
@@ -370,7 +368,8 @@ System Prompt 必须明确：
 - 打开文章时：读取 `note.md`，解析为 BlockNote Blocks。
 - 编辑时：在内存中维护块节点和选区。
 - 保存时：通过受控 Serializer 将 Blocks 写回 `note.md`。
-- 打开 Entity 时：使用相同机制编辑 Frontmatter 之后的 Markdown 正文。
+- 打开 Entity Note 时：使用相同机制读取和编辑 `entities/<entityId>/note.md`。
+- Article Note 和 Entity Note 共用一个 Knowledge Document Editor；编辑器根据文档类型解析相对路径，但不分叉两套 Markdown 实现。
 
 ### 9.2 支持范围
 
@@ -395,7 +394,8 @@ Block ID 是编辑器临时状态，不写入文件，也不作为 Excerpt、Ent
 
 ### 10.1 Collection
 
-- Articles 列表从 `articles/*/meta.json` 聚合。
+- Article Notes 列表从 `articles/*/meta.json` 与 `note.md` 聚合。
+- Entity Note 通过文章中的 Entity Chip 或 Graph 节点打开，不新增独立导航 Tab；在 Collection 中保留 Article Note，并像浏览器预览一样从右侧展开第三列，复用同一套列宽过渡和 Markdown 详情样式。
 - 详情页正文来自 `note.md`。
 - Entity Chip 来自 `artifacts.json.entityMentions`，显示 Canonical Entity 标题。
 - Source Text 对话框读取 `source.txt`。
@@ -404,7 +404,7 @@ Block ID 是编辑器临时状态，不写入文件，也不作为 Excerpt、Ent
 ### 10.2 Graph
 
 - Article 节点来自文章元数据。
-- Entity 节点来自 Canonical Entity Markdown。
+- Entity 节点来自 Canonical Entity Note。
 - Article–Entity 边来自 `entityMentions`。
 - Article–Article 边来自 `note.md` 的内部文章链接。
 - Redirect Entity 不单独显示。
@@ -456,7 +456,7 @@ Main Process 维护 Library 索引缓存，并监听文件变化。外部工具�
 
 - Agent 不会为了 Entity Resolution 预先搜索 Entity Registry。
 - 自动合并与 Redirect 不属于首版验收范围。
-- `locked: true` 的 Entity 不被 Agent 修改。
+- 已由用户编辑的 Entity Note 不被 Agent 无边界重写。
 - 平凡词和偶然提及不会被大量抽取为 Entity。
 
 ### 13.4 跨文章关联
@@ -493,7 +493,7 @@ Main Process 维护 Library 索引缓存，并监听文件变化。外部工具�
 
 ### Phase 4：Entity 与 Graph
 
-- 实现 Entity Markdown 与 Frontmatter；Alias 搜索、消歧和 Redirect 延后。
+- 实现 Entity `meta.json + note.md` 文档；Alias 搜索、消歧和 Redirect 延后。
 - Graph 改为从 Canonical Entity 与内部链接推导。
 - 增加 Entity 详情编辑与动态 Backlink。
 

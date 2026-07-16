@@ -2654,8 +2654,18 @@ button {
   max-width: 100%;
 }
 
+.knowledge-graph__entity-title h2 > span[contenteditable="true"] {
+  border-radius: 5px;
+  cursor: text;
+  outline: 0;
+}
+
+.knowledge-graph__entity-title h2 > span[contenteditable="true"]:hover,
+.knowledge-graph__entity-title h2 > span[contenteditable="true"]:focus {
+  background: #f0f0ed;
+}
+
 .knowledge-graph__entity-title[data-has-aliases="true"] h2 > span {
-  cursor: help;
   outline: 0;
   text-decoration-line: underline;
   text-decoration-color: #b9bdc0;
@@ -2840,8 +2850,12 @@ button {
 }
 
 .collection-entity-panel {
-  --knowledge-graph-inspector-width: 420px;
-  z-index: 9;
+  z-index: 1;
+  border-left: 0;
+}
+
+.collection-entity-panel .knowledge-graph__entity-editor {
+  margin-top: 0;
 }
 
 .entity-preview-card {
@@ -2990,12 +3004,14 @@ button {
   gap: 0;
 }
 
-.collection-content[data-source-preview="true"] {
+.collection-content[data-source-preview="true"],
+.collection-content[data-entity-open="true"] {
   --collection-list-width: 48px;
   --collection-browser-width: 52%;
 }
 
-.collection-content[data-source-preview="true"] .collection-list__content {
+.collection-content[data-source-preview="true"] .collection-list__content,
+.collection-content[data-entity-open="true"] .collection-list__content {
   opacity: 0;
   pointer-events: none;
   transform: translateX(-10px);
@@ -3044,9 +3060,11 @@ button {
     opacity 180ms ease;
 }
 
-.collection-content[data-source-preview="true"] .collection-browser-pane {
+.collection-content[data-source-preview="true"] .collection-browser-pane,
+.collection-content[data-entity-open="true"] .collection-browser-pane {
   border-left-color: #e7e6e3;
   opacity: 1;
+  pointer-events: auto;
 }
 
 @keyframes collection-expander-in {
@@ -5272,6 +5290,34 @@ button {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.entity-reference-chip {
+  background: #eeeaf8;
+  color: #4f4567 !important;
+}
+
+.entity-reference-chip:hover {
+  background: #e3ddef;
+  color: #292333 !important;
+}
+
+.entity-reference-chip__icon {
+  display: inline-grid;
+  flex: 0 0 17px;
+  width: 17px;
+  height: 17px;
+  place-items: center;
+  border-radius: 5px;
+  background: rgba(111, 90, 154, 0.11);
+  color: #6f5a9a;
+}
+
+.entity-reference-chip small {
+  color: #8a7ca6;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: capitalize;
 }
 
 .notion-markdown-editor .bn-block-content[data-content-type="mathBlock"] {
