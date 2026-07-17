@@ -395,7 +395,7 @@ Block ID 是编辑器临时状态，不写入文件，也不作为 Excerpt、Ent
 ### 10.1 Collection
 
 - Article Notes 列表从 `articles/*/meta.json` 与 `note.md` 聚合。
-- Entity Note 通过文章中的 Entity Chip 或 Graph 节点打开，不新增独立导航 Tab；在 Collection 中保留 Article Note，并像浏览器预览一样从右侧展开第三列，复用同一套列宽过渡和 Markdown 详情样式。
+- Entity Note 通过文章中的 Entity Chip 或 Graph 节点打开，不新增独立导航 Tab；Collection 使用 Andy Matuschak Notes 式横向 Pane Stack：Article Note 与 Entity Note 按点击路径等宽向右追加，第三张及后续文档通过横向滚动浏览；从中间 Pane 打开新链接时截断其右侧旧分支，关闭 Pane 时同时关闭它右侧的分支。
 - 详情页正文来自 `note.md`。
 - Entity Chip 来自 `artifacts.json.entityMentions`，显示 Canonical Entity 标题。
 - Source Text 对话框读取 `source.txt`。

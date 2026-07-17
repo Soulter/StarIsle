@@ -2851,7 +2851,7 @@ button {
 
 .collection-entity-panel {
   z-index: 1;
-  border-left: 0;
+  border-left-color: #e7e6e3;
 }
 
 .collection-entity-panel .knowledge-graph__entity-editor {
@@ -3005,13 +3005,16 @@ button {
 }
 
 .collection-content[data-source-preview="true"],
-.collection-content[data-entity-open="true"] {
+.collection-content[data-knowledge-stack="true"] {
   --collection-list-width: 48px;
+}
+
+.collection-content[data-source-preview="true"] {
   --collection-browser-width: 52%;
 }
 
 .collection-content[data-source-preview="true"] .collection-list__content,
-.collection-content[data-entity-open="true"] .collection-list__content {
+.collection-content[data-knowledge-stack="true"] .collection-list__content {
   opacity: 0;
   pointer-events: none;
   transform: translateX(-10px);
@@ -3048,6 +3051,50 @@ button {
   outline-offset: 2px;
 }
 
+.collection-knowledge-panes {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  background: #ffffff;
+  scrollbar-color: #c7c9c7 transparent;
+  scrollbar-width: thin;
+  scroll-snap-type: x proximity;
+}
+
+.collection-knowledge-panes::-webkit-scrollbar {
+  height: 9px;
+}
+
+.collection-knowledge-panes::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.collection-knowledge-panes::-webkit-scrollbar-thumb {
+  border: 2px solid #ffffff;
+  border-radius: 999px;
+  background: #c7c9c7;
+}
+
+.collection-knowledge-pane {
+  flex: 0 0 clamp(480px, 44%, 760px);
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #ffffff;
+  scroll-snap-align: end;
+}
+
+.collection-knowledge-panes[data-pane-count="1"] .collection-knowledge-pane {
+  flex-basis: 100%;
+}
+
+.collection-knowledge-pane > .article-detail {
+  width: 100%;
+}
+
 .collection-browser-pane {
   min-width: 0;
   height: 100%;
@@ -3060,8 +3107,7 @@ button {
     opacity 180ms ease;
 }
 
-.collection-content[data-source-preview="true"] .collection-browser-pane,
-.collection-content[data-entity-open="true"] .collection-browser-pane {
+.collection-content[data-source-preview="true"] .collection-browser-pane {
   border-left-color: #e7e6e3;
   opacity: 1;
   pointer-events: auto;
@@ -5318,6 +5364,32 @@ button {
   font-size: 9px;
   font-weight: 700;
   text-transform: capitalize;
+}
+
+.entity-inline-mention {
+  border-radius: 3px;
+  color: inherit;
+  cursor: pointer;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: #8f7aac;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition:
+    background 150ms ease,
+    color 150ms ease,
+    text-decoration-color 150ms ease;
+}
+
+.entity-inline-mention:hover {
+  background: #f0edf6;
+  color: #4f4567;
+  text-decoration-color: #6f5a9a;
+}
+
+.entity-inline-mention:focus-visible {
+  outline: 2px solid rgba(111, 90, 154, 0.28);
+  outline-offset: 2px;
 }
 
 .notion-markdown-editor .bn-block-content[data-content-type="mathBlock"] {

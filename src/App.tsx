@@ -1,11 +1,15 @@
 import {
   BlockNoteSchema,
+  createExtension,
   defaultBlockSpecs,
   defaultInlineContentSpecs,
   defaultStyleSpecs
 } from "@blocknote/core";
+import type { ExtensionOptions } from "@blocknote/core";
 import { BlockNoteView } from "@blocknote/mantine";
 import { createReactBlockSpec, createReactInlineContentSpec, useCreateBlockNote } from "@blocknote/react";
+import { Plugin, PluginKey } from "prosemirror-state";
+import { Decoration, DecorationSet } from "prosemirror-view";
 import { SigmaContainer, useCamera, useRegisterEvents, useSetSettings, useSigma } from "@react-sigma/core";
 import { cjk } from "@streamdown/cjk";
 import { createMathPlugin } from "@streamdown/math";
@@ -1621,6 +1625,17 @@ type ArticleIndexEditPatch = {
   entities?: ArticleEntity[];
 };
 
+type CollectionKnowledgePane = {
+  kind: "article" | "entity";
+  id: string;
+};
+
+type StackedArticleState = {
+  detail: ArticleDetail | null;
+  loading: boolean;
+  error: string;
+};
+
 type ArtifactDeleteTarget =
   | { kind: "excerpt"; item: ExcerptItem }
   | { kind: "word"; item: WordItem };
@@ -1656,10 +1671,15 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   const [artifactDeleteTarget, setArtifactDeleteTarget] = useState<ArtifactDeleteTarget | null>(null);
   const [artifactDeleting, setArtifactDeleting] = useState(false);
   const [artifactDeleteError, setArtifactDeleteError] = useState("");
-  const [entityPanelId, setEntityPanelId] = useState("");
+  const [knowledgePaneTrail, setKnowledgePaneTrail] = useState<CollectionKnowledgePane[]>(() => (
+    initialArticleId ? [{ kind: "article", id: initialArticleId }] : []
+  ));
+  const [activeKnowledgePaneIndex, setActiveKnowledgePaneIndex] = useState(initialArticleId ? 0 : -1);
+  const [stackedArticleStates, setStackedArticleStates] = useState<Record<string, StackedArticleState>>({});
   const coverRequestIdRef = useRef(0);
   const articleSearchRequestIdRef = useRef(0);
   const browserPaneRef = useRef<HTMLDivElement>(null);
+  const knowledgePaneScrollerRef = useRef<HTMLDivElement>(null);
   const previewWasOpenRef = useRef(false);
   const previewCloseTimerRef = useRef<number | null>(null);
   const browserHandoffPendingRef = useRef(animateBrowserHandoff);
@@ -1732,10 +1752,44 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
     }
   }
 
+  async function loadStackedArticleDetail(articleId: string) {
+    if (!articleId) {
+      return;
+    }
+
+    setStackedArticleStates((current) => ({
+      ...current,
+      [articleId]: {
+        detail: current[articleId]?.detail || null,
+        loading: true,
+        error: ""
+      }
+    }));
+
+    try {
+      const detail = await window.knowledgeBrowser?.artifacts?.getArticleDetail?.(articleId);
+      setStackedArticleStates((current) => ({
+        ...current,
+        [articleId]: { detail: detail || null, loading: false, error: "" }
+      }));
+    } catch {
+      setStackedArticleStates((current) => ({
+        ...current,
+        [articleId]: {
+          detail: current[articleId]?.detail || null,
+          loading: false,
+          error: "Could not load article detail."
+        }
+      }));
+    }
+  }
+
   function openArticleDetail(article: Article) {
     setActiveTab("articles");
-    setEntityPanelId("");
+    closeArticleSourcePreview();
     setSelectedArticleId(article.id);
+    setKnowledgePaneTrail([{ kind: "article", id: article.id }]);
+    setActiveKnowledgePaneIndex(0);
     void loadArticleDetail(article.id);
   }
 
@@ -1747,16 +1801,10 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
     }
   }
 
-  function openArticleDetailById(articleId: string) {
-    const article = snapshot?.articles.find((item) => item.id === articleId);
-
-    if (article) {
-      openArticleDetail(article);
-    }
-  }
-
-  function openArticleSourcePreview(url: string) {
-    setEntityPanelId("");
+  function openArticleSourcePreview(url: string, sourcePaneIndex = 0) {
+    const safeSourcePaneIndex = Math.max(0, Math.min(sourcePaneIndex, knowledgePaneTrail.length - 1));
+    setKnowledgePaneTrail((current) => current.slice(0, safeSourcePaneIndex + 1));
+    setActiveKnowledgePaneIndex(safeSourcePaneIndex);
 
     if (sourcePreviewOpen && sourcePreviewUrl === url) {
       syncCollectionBrowserBounds();
@@ -1792,21 +1840,25 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
   function closeArticleDetail() {
     closeArticleSourcePreview();
-    setEntityPanelId("");
     setSelectedArticleId("");
     setArticleDetail(null);
     setDetailError("");
+    setKnowledgePaneTrail([]);
+    setActiveKnowledgePaneIndex(-1);
+    setStackedArticleStates({});
   }
 
   function selectCollectionTab(tab: CollectionTab) {
     setActiveTab(tab);
-    setEntityPanelId("");
 
     if (tab !== "articles") {
       closeArticleSourcePreview();
       setSelectedArticleId("");
       setArticleDetail(null);
       setDetailError("");
+      setKnowledgePaneTrail([]);
+      setActiveKnowledgePaneIndex(-1);
+      setStackedArticleStates({});
     }
   }
 
@@ -1826,16 +1878,45 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
     setArticleFilter(filter);
   }
 
-  function openEntityPanel(entityId: string) {
+  function openKnowledgePane(sourcePaneIndex: number, pane: CollectionKnowledgePane) {
+    if (!pane.id) {
+      return;
+    }
+
     closeArticleSourcePreview();
     void window.knowledgeBrowser?.browser.hide();
     void window.knowledgeBrowser?.browser.setBounds(null);
-    setEntityPanelId(entityId);
+    const safeSourcePaneIndex = Math.max(0, Math.min(sourcePaneIndex, knowledgePaneTrail.length - 1));
+    const branch = knowledgePaneTrail.slice(0, safeSourcePaneIndex + 1);
+    const existingIndex = branch.findIndex((candidate) => candidate.kind === pane.kind && candidate.id === pane.id);
+
+    if (existingIndex >= 0) {
+      setKnowledgePaneTrail(branch.slice(0, existingIndex + 1));
+      setActiveKnowledgePaneIndex(existingIndex);
+      return;
+    }
+
+    const nextTrail = [...branch, pane];
+    setKnowledgePaneTrail(nextTrail);
+    setActiveKnowledgePaneIndex(nextTrail.length - 1);
+
+    if (pane.kind === "article" && pane.id !== selectedArticleId) {
+      void loadStackedArticleDetail(pane.id);
+    }
   }
 
-  async function generateArticleOverview() {
-    const articleId = selectedArticleId;
+  function closeKnowledgePane(paneIndex: number) {
+    if (paneIndex <= 0) {
+      closeArticleDetail();
+      return;
+    }
 
+    setKnowledgePaneTrail((current) => current.slice(0, paneIndex));
+    setActiveKnowledgePaneIndex(paneIndex - 1);
+    closeArticleSourcePreview();
+  }
+
+  async function generateArticleOverview(articleId: string) {
     if (!articleId) {
       return;
     }
@@ -1846,17 +1927,29 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
     try {
       const detail = await window.knowledgeBrowser?.artifacts?.generateArticleIndex?.(articleId);
       setArticleDetail((current) => current?.article.id === articleId ? detail || null : current);
+      setStackedArticleStates((current) => current[articleId] ? {
+        ...current,
+        [articleId]: { detail: detail || null, loading: false, error: "" }
+      } : current);
       void refreshCollection();
     } catch {
-      setDetailError("Could not generate article overview.");
+      if (articleId === selectedArticleId) {
+        setDetailError("Could not generate article overview.");
+      }
+      setStackedArticleStates((current) => current[articleId] ? {
+        ...current,
+        [articleId]: {
+          ...current[articleId],
+          loading: false,
+          error: "Could not generate article overview."
+        }
+      } : current);
     } finally {
       setIndexGeneratingArticleId((current) => current === articleId ? "" : current);
     }
   }
 
-  async function saveArticleIndexEdits(patch: ArticleIndexEditPatch) {
-    const articleId = selectedArticleId;
-
+  async function saveArticleIndexEdits(articleId: string, patch: ArticleIndexEditPatch) {
     if (!articleId) {
       return;
     }
@@ -1869,10 +1962,23 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       }
 
       setArticleDetail((current) => current?.article.id === articleId ? detail : current);
+      setStackedArticleStates((current) => current[articleId] ? {
+        ...current,
+        [articleId]: { detail, loading: false, error: "" }
+      } : current);
       setDetailError("");
       void refreshCollection();
     } catch {
-      setDetailError("Could not save article changes.");
+      if (articleId === selectedArticleId) {
+        setDetailError("Could not save article changes.");
+      }
+      setStackedArticleStates((current) => current[articleId] ? {
+        ...current,
+        [articleId]: {
+          ...current[articleId],
+          error: "Could not save article changes."
+        }
+      } : current);
     }
   }
 
@@ -1978,7 +2084,16 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
       if (selectedArticleId === article.id) {
         closeArticleDetail();
+      } else {
+        const deletedPaneIndex = knowledgePaneTrail.findIndex((pane) => pane.kind === "article" && pane.id === article.id);
+        if (deletedPaneIndex > 0) closeKnowledgePane(deletedPaneIndex);
       }
+
+      setStackedArticleStates((current) => {
+        const next = { ...current };
+        delete next[article.id];
+        return next;
+      });
 
       setDeleteDialogArticle(null);
       await refreshCollection();
@@ -2059,6 +2174,8 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
       if (selectedArticleId === article.id) {
         void loadArticleDetail(article.id);
+      } else if (stackedArticleStates[article.id]) {
+        void loadStackedArticleDetail(article.id);
       }
 
       setCoverDialogArticle(null);
@@ -2114,6 +2231,9 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
 
     setActiveTab("articles");
     setSelectedArticleId(initialArticleId);
+    setKnowledgePaneTrail([{ kind: "article", id: initialArticleId }]);
+    setActiveKnowledgePaneIndex(0);
+    setStackedArticleStates({});
     void loadArticleDetail(initialArticleId);
 
     if (initialSourcePreviewUrl) {
@@ -2203,8 +2323,44 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
       if (payload.entityId && selectedArticleId) {
         void loadArticleDetail(selectedArticleId);
       }
+
+      if (payload.articleId) {
+        const stackedArticleIds = knowledgePaneTrail
+          .slice(1)
+          .filter((pane) => pane.kind === "article" && pane.id === payload.articleId)
+          .map((pane) => pane.id);
+        if (stackedArticleIds.length > 0) void loadStackedArticleDetail(payload.articleId);
+      }
     });
-  }, [selectedArticleId]);
+  }, [knowledgePaneTrail, selectedArticleId]);
+
+  useLayoutEffect(() => {
+    const scroller = knowledgePaneScrollerRef.current;
+    const target = scroller?.querySelector<HTMLElement>(`[data-knowledge-pane-index="${activeKnowledgePaneIndex}"]`);
+
+    if (!scroller || !target || activeKnowledgePaneIndex < 0) {
+      return;
+    }
+
+    const frame = window.requestAnimationFrame(() => {
+      const targetLeft = target.offsetLeft;
+      const targetRight = targetLeft + target.offsetWidth;
+      const viewportLeft = scroller.scrollLeft;
+      const viewportRight = viewportLeft + scroller.clientWidth;
+      let left = viewportLeft;
+
+      if (targetLeft < viewportLeft) left = targetLeft;
+      else if (targetRight > viewportRight) left = targetRight - scroller.clientWidth;
+      else return;
+
+      scroller.scrollTo({
+        left: Math.max(0, left),
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
+      });
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeKnowledgePaneIndex, knowledgePaneTrail]);
 
   useEffect(() => {
     if (!coverContextMenu) {
@@ -2282,17 +2438,24 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
   }, [artifactDeleteTarget, artifactDeleting]);
 
   useEffect(() => {
-    if (!entityPanelId) {
+    if (knowledgePaneTrail.length <= 1) {
       return;
     }
 
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setEntityPanelId("");
+      const target = event.target as HTMLElement | null;
+      const isEditing = target?.matches("input, textarea, [contenteditable='true']")
+        || Boolean(target?.closest("[contenteditable='true']"));
+      const modalOpen = Boolean(document.querySelector("[role='dialog'], [role='alertdialog']"));
+
+      if (event.key === "Escape" && !event.defaultPrevented && !isEditing && !modalOpen) {
+        closeKnowledgePane(knowledgePaneTrail.length - 1);
+      }
     };
 
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [entityPanelId]);
+  }, [knowledgePaneTrail]);
 
   const articles = snapshot?.articles ?? [];
   const articleSearchQuery = collectionQuery.trim();
@@ -2334,37 +2497,52 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
     item.article?.title,
     item.sourceTitle
   ));
-  const entityPanelGraphNode = entityPanelId
-    ? snapshot?.knowledgeGraph.nodes.find((node) => node.kind === "entity" && node.entityId === entityPanelId) || null
-    : null;
-  const entityPanelFallback = entityPanelId
-    ? articleDetail?.index?.entities.find((entity) => entity.id === entityPanelId) || null
-    : null;
-  const entityPanelEntity = entityPanelGraphNode
-    ? entityPanelModelFromGraphNode(entityPanelGraphNode)
-    : entityPanelFallback
-      ? entityPanelModelFromArticleEntity(entityPanelFallback)
-      : null;
-  const entityPanelConnections = entityPanelGraphNode
-    ? (snapshot?.knowledgeGraph.edges || []).flatMap((edge) => {
-        const connectedId = edge.source === entityPanelGraphNode.id
-          ? edge.target
-          : edge.target === entityPanelGraphNode.id
-            ? edge.source
-            : "";
-        const node = connectedId ? snapshot?.knowledgeGraph.nodes.find((candidate) => candidate.id === connectedId) : null;
+  const knowledgeGraph = snapshot?.knowledgeGraph || { nodes: [], edges: [] };
+  const knowledgeEntityReferences = knowledgeGraph.nodes
+    .filter((node) => node.kind === "entity" && node.entityId)
+    .map(knowledgeEntityReferenceFromGraphNode);
+  const entityGraphNodeById = new Map(knowledgeGraph.nodes
+    .filter((node) => node.kind === "entity" && node.entityId)
+    .map((node) => [node.entityId || "", node]));
+  const entityFallbackById = new Map<string, ArticleEntity>();
 
-        if (!node || node.kind !== "article" || !node.articleId) {
-          return [];
-        }
+  for (const detail of [articleDetail, ...Object.values(stackedArticleStates).map((state) => state.detail)]) {
+    for (const entity of detail?.index?.entities || []) {
+      if (!entityFallbackById.has(entity.id)) entityFallbackById.set(entity.id, entity);
+    }
+  }
 
-        return [{
-          id: node.articleId,
-          label: node.label,
-          meta: node.siteName || articles.find((article) => article.id === node.articleId)?.siteName || ""
-        }];
-      })
-    : [];
+  function getEntityPaneData(entityId: string) {
+    const graphNode = entityGraphNodeById.get(entityId) || null;
+    const fallback = entityFallbackById.get(entityId) || null;
+    const entity = graphNode
+      ? entityPanelModelFromGraphNode(graphNode)
+      : fallback
+        ? entityPanelModelFromArticleEntity(fallback)
+        : null;
+    const connections = graphNode
+      ? knowledgeGraph.edges.flatMap((edge) => {
+          const connectedId = edge.source === graphNode.id
+            ? edge.target
+            : edge.target === graphNode.id
+              ? edge.source
+              : "";
+          const node = connectedId ? knowledgeGraph.nodes.find((candidate) => candidate.id === connectedId) : null;
+
+          if (!node || node.kind !== "article" || !node.articleId) {
+            return [];
+          }
+
+          return [{
+            id: node.articleId,
+            label: node.label,
+            meta: node.siteName || articles.find((article) => article.id === node.articleId)?.siteName || ""
+          }];
+        })
+      : [];
+
+    return { entity, connections };
+  }
 
   return (
     <section className="collection-page" aria-label="Collection" data-source-preview={sourcePreviewOpen ? "true" : "false"}>
@@ -2437,7 +2615,7 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
         <div
           className="collection-content"
           data-detail-open={Boolean(selectedArticleId) && activeTab === "articles"}
-          data-entity-open={Boolean(entityPanelEntity)}
+          data-knowledge-stack={knowledgePaneTrail.length > 1 ? "true" : "false"}
           data-source-preview={sourcePreviewOpen ? "true" : "false"}
         >
           <div className="collection-list">
@@ -2592,15 +2770,16 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           ) : null}
 
           </div>
-          {sourcePreviewOpen || entityPanelEntity ? (
+          {sourcePreviewOpen || knowledgePaneTrail.length > 1 ? (
             <button
               className="collection-list-expander"
               type="button"
               aria-label="Show article list"
               title="Show article list"
               onClick={() => {
-                if (entityPanelEntity) setEntityPanelId("");
-                else closeArticleSourcePreview();
+                closeArticleSourcePreview();
+                setKnowledgePaneTrail((current) => current.slice(0, 1));
+                setActiveKnowledgePaneIndex(knowledgePaneTrail.length > 0 ? 0 : -1);
               }}
             >
               <PanelLeftOpen size={18} strokeWidth={1.8} />
@@ -2608,43 +2787,83 @@ function CollectionPage({ onOpenUrl, onSourcePreviewOpenChange, onReturnToRead, 
           ) : null}
           </div>
 
-          <ArticleDetailPanel
-            detail={articleDetail}
-            articles={snapshot?.articles || []}
-            knowledgeGraph={snapshot?.knowledgeGraph || { nodes: [], edges: [] }}
-            loading={detailLoading}
-            generating={indexGeneratingArticleId === selectedArticleId}
-            error={detailError}
-            open={Boolean(selectedArticleId) && activeTab === "articles"}
-            onClose={closeArticleDetail}
-            onGenerate={generateArticleOverview}
-            onUpdateIndex={saveArticleIndexEdits}
-            onOpenSourcePreview={openArticleSourcePreview}
-            onOpenArticle={openArticleDetailById}
-            onOpenEntityPanel={openEntityPanel}
-          />
+          <div
+            ref={knowledgePaneScrollerRef}
+            className="collection-knowledge-panes"
+            data-pane-count={knowledgePaneTrail.length}
+            aria-label="Open knowledge notes"
+          >
+            {knowledgePaneTrail.map((pane, paneIndex) => {
+              const paneKey = `${pane.kind}:${pane.id}`;
+
+              if (pane.kind === "article") {
+                const isRootPane = paneIndex === 0;
+                const stackedState = stackedArticleStates[pane.id];
+                const paneDetail = isRootPane ? articleDetail : stackedState?.detail || null;
+                const paneLoading = isRootPane ? detailLoading : stackedState?.loading || false;
+                const paneError = isRootPane ? detailError : stackedState?.error || "";
+
+                return (
+                  <section
+                    className="collection-knowledge-pane"
+                    data-knowledge-pane-index={paneIndex}
+                    data-active={activeKnowledgePaneIndex === paneIndex ? "true" : "false"}
+                    key={paneKey}
+                  >
+                    <ArticleDetailPanel
+                      detail={paneDetail}
+                      articles={articles}
+                      knowledgeGraph={knowledgeGraph}
+                      loading={paneLoading}
+                      generating={indexGeneratingArticleId === pane.id}
+                      error={paneError}
+                      open={Boolean(selectedArticleId) && activeTab === "articles"}
+                      onClose={() => closeKnowledgePane(paneIndex)}
+                      onGenerate={() => void generateArticleOverview(pane.id)}
+                      onUpdateIndex={(patch) => saveArticleIndexEdits(pane.id, patch)}
+                      onOpenSourcePreview={(url) => openArticleSourcePreview(url, paneIndex)}
+                      onOpenArticle={(articleId) => openKnowledgePane(paneIndex, { kind: "article", id: articleId })}
+                      onOpenEntityPanel={(entityId) => openKnowledgePane(paneIndex, { kind: "entity", id: entityId })}
+                    />
+                  </section>
+                );
+              }
+
+              const entityPane = getEntityPaneData(pane.id);
+
+              return (
+                <section
+                  className="collection-knowledge-pane"
+                  data-knowledge-pane-index={paneIndex}
+                  data-active={activeKnowledgePaneIndex === paneIndex ? "true" : "false"}
+                  key={paneKey}
+                >
+                  {entityPane.entity ? (
+                    <EntityDetailPanel
+                      variant="collection"
+                      className="collection-entity-panel"
+                      entity={entityPane.entity}
+                      connections={entityPane.connections}
+                      articles={articles}
+                      entities={knowledgeEntityReferences}
+                      onClose={() => closeKnowledgePane(paneIndex)}
+                      onOpenArticle={(articleId) => openKnowledgePane(paneIndex, { kind: "article", id: articleId })}
+                      onOpenEntity={(entityId) => openKnowledgePane(paneIndex, { kind: "entity", id: entityId })}
+                    />
+                  ) : (
+                    <aside className="article-detail article-detail--open" aria-label="Entity detail">
+                      <div className="article-detail__empty">This entity note is no longer available.</div>
+                    </aside>
+                  )}
+                </section>
+              );
+            })}
+          </div>
           <div
             ref={browserPaneRef}
             className="collection-browser-pane"
-            data-entity-open={entityPanelEntity ? "true" : "false"}
-            aria-hidden={!sourcePreviewOpen && !entityPanelEntity}
-          >
-            {entityPanelEntity ? (
-              <EntityDetailPanel
-                variant="collection"
-                className="collection-entity-panel"
-                entity={entityPanelEntity}
-                connections={entityPanelConnections}
-                articles={articles}
-                entities={(snapshot?.knowledgeGraph.nodes || [])
-                  .filter((node) => node.kind === "entity" && node.entityId)
-                  .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
-                onClose={() => setEntityPanelId("")}
-                onOpenArticle={openArticleDetailById}
-                onOpenEntity={openEntityPanel}
-              />
-            ) : null}
-          </div>
+            aria-hidden={!sourcePreviewOpen}
+          />
         </div>
       </div>
 
@@ -2967,6 +3186,35 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
         sharedEntities: Array<{ id: string; label: string }>;
       }>
     : [], [article?.id, knowledgeGraph]);
+  const documentEntityReferences = useMemo(() => {
+    const referencesById = new Map(knowledgeGraph.nodes
+      .filter((node) => node.kind === "entity" && node.entityId)
+      .map((node) => {
+        const reference = knowledgeEntityReferenceFromGraphNode(node);
+        return [reference.id, reference] as const;
+      }));
+
+    for (const articleEntity of index?.entities || []) {
+      const reference = knowledgeEntityReferenceFromArticleEntity(articleEntity);
+      const existing = referencesById.get(reference.id);
+      referencesById.set(reference.id, existing ? {
+        ...existing,
+        ...reference,
+        title: reference.title || existing.title,
+        aliases: Array.from(new Set([...existing.aliases, ...reference.aliases])),
+        description: existing.description || reference.description,
+        markdown: existing.markdown || reference.markdown,
+        createdAt: existing.createdAt || reference.createdAt,
+        updatedAt: existing.updatedAt || reference.updatedAt
+      } : reference);
+    }
+
+    return Array.from(referencesById.values());
+  }, [knowledgeGraph.nodes, index?.entities]);
+  const documentEntityKeywordSignature = useMemo(
+    () => knowledgeEntityKeywordSignature(documentEntityReferences),
+    [documentEntityReferences]
+  );
 
   useEffect(() => {
     setSourceDialogOpen(false);
@@ -3121,14 +3369,12 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
               <div className="article-detail__content">
                 <section className="article-detail-section article-detail-section--document">
                   <KnowledgeDocumentEditor
-                    key={`${article.id}-document`}
+                    key={`${article.id}-document-${documentEntityKeywordSignature}`}
                     documentId={article.id}
                     documentKind="article"
                     markdown={normalizeArticleDocumentMarkdown(index.markdown || "")}
                     articles={articles}
-                    entities={knowledgeGraph.nodes
-                      .filter((node) => node.kind === "entity" && node.entityId)
-                      .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
+                    entities={documentEntityReferences}
                     onCommit={(markdown) => onUpdateIndex({ markdown })}
                     onOpenArticle={onOpenArticle}
                     onOpenEntity={onOpenEntityPanel}
@@ -3138,14 +3384,12 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
                 {index.qaMarkdown ? (
                   <CollapsibleDetail title="Questions & Answers">
                     <KnowledgeDocumentEditor
-                      key={`${article.id}-qa`}
+                      key={`${article.id}-qa-${documentEntityKeywordSignature}`}
                       documentId={article.id}
                       documentKind="article"
                       markdown={index.qaMarkdown}
                       articles={articles}
-                      entities={knowledgeGraph.nodes
-                        .filter((node) => node.kind === "entity" && node.entityId)
-                        .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
+                      entities={documentEntityReferences}
                       onCommit={(qaMarkdown) => onUpdateIndex({ qaMarkdown })}
                       onOpenArticle={onOpenArticle}
                       onOpenEntity={onOpenEntityPanel}
@@ -3220,6 +3464,8 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
               </div>
             ) : null}
           </>
+        ) : error ? (
+          <div className="article-detail__status article-detail__status--error">{error}</div>
         ) : (
           <div className="article-detail__empty">Select an article.</div>
         )}
@@ -3341,6 +3587,161 @@ function splitTextWithInlineMath(node: Record<string, unknown>, inlineMath: Map<
   return result;
 }
 
+type EntityKeywordMatch = {
+  keyword: string;
+  normalizedKeyword: string;
+  entity: KnowledgeEntityReference;
+};
+
+function isUsefulEntityKeyword(value: string) {
+  const compactValue = value.replace(/\s+/g, "");
+  const characterCount = Array.from(compactValue).length;
+  return Boolean(compactValue) && characterCount >= 2;
+}
+
+function buildEntityKeywordMatches(
+  entities: KnowledgeEntityReference[],
+  excludedEntityId = ""
+): EntityKeywordMatch[] {
+  const matches = new Map<string, EntityKeywordMatch>();
+  const availableEntities = entities.filter((entity) => entity.id && entity.id !== excludedEntityId);
+  const addMatch = (entity: KnowledgeEntityReference, rawKeyword: string) => {
+    const keyword = String(rawKeyword || "").replace(/\s+/g, " ").trim();
+    const normalizedKeyword = keyword.toLocaleLowerCase();
+
+    if (!isUsefulEntityKeyword(keyword) || matches.has(normalizedKeyword)) {
+      return;
+    }
+
+    matches.set(normalizedKeyword, { keyword, normalizedKeyword, entity });
+  };
+
+  // Canonical names win collisions with another entity's alias.
+  for (const entity of availableEntities) addMatch(entity, entity.title);
+  for (const entity of availableEntities) {
+    for (const alias of entity.aliases || []) addMatch(entity, alias);
+  }
+
+  return Array.from(matches.values()).sort((left, right) => (
+    right.keyword.length - left.keyword.length
+    || left.keyword.localeCompare(right.keyword)
+  ));
+}
+
+function isAsciiWordCharacter(value: string | undefined) {
+  return Boolean(value && /[A-Za-z0-9_]/.test(value));
+}
+
+function hasEntityKeywordBoundaries(text: string, start: number, length: number, keyword: string) {
+  const before = start > 0 ? text[start - 1] : undefined;
+  const after = start + length < text.length ? text[start + length] : undefined;
+  const first = keyword[0];
+  const last = keyword[keyword.length - 1];
+
+  return (!isAsciiWordCharacter(first) || !isAsciiWordCharacter(before))
+    && (!isAsciiWordCharacter(last) || !isAsciiWordCharacter(after));
+}
+
+function buildEntityKeywordIndex(entityKeywordMatches: EntityKeywordMatch[]) {
+  const index = new Map<string, EntityKeywordMatch[]>();
+
+  for (const match of entityKeywordMatches) {
+    const firstCharacter = match.normalizedKeyword[0];
+    if (!firstCharacter) continue;
+    const matches = index.get(firstCharacter) || [];
+    matches.push(match);
+    index.set(firstCharacter, matches);
+  }
+
+  return index;
+}
+
+function findEntityKeywordRanges(text: string, entityKeywordIndex: Map<string, EntityKeywordMatch[]>) {
+  const normalizedText = text.toLocaleLowerCase();
+  const result: Array<{ start: number; end: number; match: EntityKeywordMatch }> = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const candidates = entityKeywordIndex.get(normalizedText[cursor]) || [];
+    const match = candidates.find((candidate) => (
+      normalizedText.startsWith(candidate.normalizedKeyword, cursor)
+      && hasEntityKeywordBoundaries(text, cursor, candidate.keyword.length, candidate.keyword)
+    ));
+
+    if (!match) {
+      cursor += 1;
+      continue;
+    }
+
+    result.push({
+      start: cursor,
+      end: cursor + match.keyword.length,
+      match
+    });
+    cursor += match.keyword.length;
+  }
+
+  return result;
+}
+
+const ENTITY_KEYWORD_DECORATION_PLUGIN_KEY = new PluginKey("entity-keyword-decorations");
+
+const EntityKeywordDecorationExtension = createExtension(({
+  options,
+  editor
+}: ExtensionOptions<{ matches: EntityKeywordMatch[] }>) => {
+  const entityKeywordIndex = buildEntityKeywordIndex(options.matches);
+
+  return {
+    key: "entityKeywordDecorations",
+    prosemirrorPlugins: [
+      new Plugin({
+        key: ENTITY_KEYWORD_DECORATION_PLUGIN_KEY,
+        props: {
+          decorations: (state) => {
+            if (options.matches.length === 0 || editor.prosemirrorView?.composing) {
+              return DecorationSet.empty;
+            }
+
+            const decorations: Decoration[] = [];
+            state.doc.descendants((node, position) => {
+              if (node.type.name === "codeBlock") {
+                return false;
+              }
+
+              if (
+                !node.isText
+                || !node.text
+                || node.marks.some((mark) => mark.type.name === "code" || mark.type.name === "link")
+              ) {
+                return;
+              }
+
+              for (const range of findEntityKeywordRanges(node.text, entityKeywordIndex)) {
+                decorations.push(Decoration.inline(
+                  position + range.start,
+                  position + range.end,
+                  {
+                    class: "entity-inline-mention",
+                    "data-entity-id": range.match.entity.id,
+                    role: "button",
+                    tabindex: "0",
+                    "aria-label": `Preview entity ${range.match.entity.title}`,
+                    title: `${range.match.entity.title} · ${range.match.entity.type}`
+                  },
+                  { inclusiveStart: false, inclusiveEnd: false }
+                ));
+              }
+            });
+
+            return DecorationSet.create(state.doc, decorations);
+          }
+        }
+      })
+    ]
+  };
+});
+
 function parseKnowledgeDocumentHref(href: string, currentKind: KnowledgeDocumentKind): { kind: KnowledgeDocumentKind; id: string } | null {
   const normalizedHref = href.split("#", 1)[0];
   const explicitArticle = normalizedHref.match(/^\.\.\/\.\.\/articles\/([^/]+)\/note\.md$/);
@@ -3398,12 +3799,29 @@ function addKnowledgeNodesToInlineContent(
           }
         }];
       }
+
+      return [{
+        ...item,
+        content: addKnowledgeNodesToInlineContent(
+          item.content,
+          inlineMath,
+          articleReferences,
+          entityReferences,
+          documentKind
+        )
+      }];
     }
 
     if (Array.isArray(item?.content)) {
       return [{
         ...item,
-        content: addKnowledgeNodesToInlineContent(item.content, inlineMath, articleReferences, entityReferences, documentKind)
+        content: addKnowledgeNodesToInlineContent(
+          item.content,
+          inlineMath,
+          articleReferences,
+          entityReferences,
+          documentKind
+        )
       }];
     }
 
@@ -3429,12 +3847,24 @@ function addKnowledgeNodesToTableContent(
       cells: Array.isArray(row.cells)
         ? row.cells.map((cell: Record<string, any>[] | Record<string, any>) => {
             if (Array.isArray(cell)) {
-              return addKnowledgeNodesToInlineContent(cell, inlineMath, articleReferences, entityReferences, documentKind);
+              return addKnowledgeNodesToInlineContent(
+                cell,
+                inlineMath,
+                articleReferences,
+                entityReferences,
+                documentKind
+              );
             }
 
             return {
               ...cell,
-              content: addKnowledgeNodesToInlineContent(cell?.content, inlineMath, articleReferences, entityReferences, documentKind)
+              content: addKnowledgeNodesToInlineContent(
+                cell?.content,
+                inlineMath,
+                articleReferences,
+                entityReferences,
+                documentKind
+              )
             };
           })
         : []
@@ -3466,12 +3896,31 @@ function addKnowledgeNodesToBlock(
   return {
     ...block,
     ...(hasInlineContent ? {
-      content: addKnowledgeNodesToInlineContent(content, inlineMath, articleReferences, entityReferences, documentKind)
+      content: addKnowledgeNodesToInlineContent(
+        content,
+        inlineMath,
+        articleReferences,
+        entityReferences,
+        documentKind
+      )
     } : block.content?.type === "tableContent" ? {
-      content: addKnowledgeNodesToTableContent(block.content, inlineMath, articleReferences, entityReferences, documentKind)
+      content: addKnowledgeNodesToTableContent(
+        block.content,
+        inlineMath,
+        articleReferences,
+        entityReferences,
+        documentKind
+      )
     } : {}),
     children: Array.isArray(block.children)
-      ? block.children.map((child: Record<string, any>) => addKnowledgeNodesToBlock(child, displayMath, inlineMath, articleReferences, entityReferences, documentKind))
+      ? block.children.map((child: Record<string, any>) => addKnowledgeNodesToBlock(
+          child,
+          displayMath,
+          inlineMath,
+          articleReferences,
+          entityReferences,
+          documentKind
+        ))
       : []
   };
 }
@@ -3507,10 +3956,16 @@ function parseKnowledgeMarkdownToBlocks(
     inlineMath.set(placeholder, latex.trim());
     return `${prefix}${placeholder}`;
   });
-
   return editor
     .tryParseMarkdownToBlocks(preparedMarkdown)
-    .map((block) => addKnowledgeNodesToBlock(block, displayMath, inlineMath, articleReferences, entityReferences, documentKind));
+    .map((block) => addKnowledgeNodesToBlock(
+      block,
+      displayMath,
+      inlineMath,
+      articleReferences,
+      entityReferences,
+      documentKind
+    ));
 }
 
 type MathEditorPopoverProps = {
@@ -3818,7 +4273,53 @@ type KnowledgeEntityReference = {
   id: string;
   title: string;
   type: ArticleEntity["type"];
+  aliases: string[];
+  description: string;
+  markdown: string;
+  createdAt: string;
+  updatedAt: string;
 };
+
+function knowledgeEntityReferenceFromGraphNode(node: KnowledgeGraphNode): KnowledgeEntityReference {
+  return {
+    id: node.entityId || node.id.replace(/^entity:/, ""),
+    title: node.label,
+    type: node.entityType || "other",
+    aliases: node.aliases || [],
+    description: node.description || "",
+    markdown: node.markdown || node.description || "",
+    createdAt: node.entityCreatedAt || "",
+    updatedAt: node.entityUpdatedAt || ""
+  };
+}
+
+function knowledgeEntityReferenceFromArticleEntity(entity: ArticleEntity): KnowledgeEntityReference {
+  return {
+    id: entity.id,
+    title: entity.name,
+    type: entity.type || "other",
+    aliases: entity.aliases || [],
+    description: entity.description || "",
+    markdown: entity.entityMarkdown || entity.description || "",
+    createdAt: entity.entityCreatedAt || "",
+    updatedAt: entity.entityUpdatedAt || ""
+  };
+}
+
+function knowledgeEntityKeywordSignature(entities: KnowledgeEntityReference[]) {
+  const source = entities
+    .map((entity) => `${entity.id}\u0000${entity.title}\u0000${(entity.aliases || []).join("\u0001")}`)
+    .sort()
+    .join("\u0002");
+  let hash = 2166136261;
+
+  for (let index = 0; index < source.length; index += 1) {
+    hash ^= source.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return (hash >>> 0).toString(36);
+}
 
 type KnowledgeDocumentEditorProps = {
   documentId?: string;
@@ -4015,12 +4516,21 @@ function KnowledgeDocumentEditor({
   onOpenEntity,
   editable = true
 }: KnowledgeDocumentEditorProps) {
-  const editor = useCreateBlockNote({ schema: knowledgeDocumentEditorSchema });
   const articleReferences = useMemo(() => new Map(articles.map((article) => [article.id, article])), [articles]);
   const entityReferences = useMemo(() => new Map(entities.map((entity) => [entity.id, entity])), [entities]);
+  const entityKeywordMatches = useMemo(() => buildEntityKeywordMatches(
+    entities,
+    documentKind === "entity" ? documentId : ""
+  ), [documentId, documentKind, entities]);
+  const entityKeywordDecorationSignature = `${documentKind}:${documentId}:${knowledgeEntityKeywordSignature(entities)}`;
+  const editor = useCreateBlockNote({
+    schema: knowledgeDocumentEditorSchema,
+    extensions: [EntityKeywordDecorationExtension({ matches: entityKeywordMatches })]
+  }, [entityKeywordDecorationSignature]);
   const hydratedRef = useRef(false);
   const lastSavedDocumentRef = useRef("");
   const saveTimerRef = useRef<number | null>(null);
+  const [preview, setPreview] = useState<{ entity: EntityPanelModel; position: EntityPreviewPosition } | null>(null);
 
   useEffect(() => {
     hydratedRef.current = false;
@@ -4044,6 +4554,26 @@ function KnowledgeDocumentEditor({
       commitNow();
     };
   }, [editor]);
+
+  useEffect(() => {
+    if (!preview) {
+      return;
+    }
+
+    const closePreview = () => setPreview(null);
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") closePreview();
+    };
+
+    window.addEventListener("pointerdown", closePreview);
+    window.addEventListener("keydown", closeOnEscape);
+    window.addEventListener("resize", closePreview);
+    return () => {
+      window.removeEventListener("pointerdown", closePreview);
+      window.removeEventListener("keydown", closeOnEscape);
+      window.removeEventListener("resize", closePreview);
+    };
+  }, [preview]);
 
   function commitNow() {
     if (!editable || !hydratedRef.current) {
@@ -4074,8 +4604,23 @@ function KnowledgeDocumentEditor({
     }, 650);
   }
 
-  function handleLinkClick(event: ReactMouseEvent<HTMLDivElement>) {
-    const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a");
+  function handleEditorClick(event: ReactMouseEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    const entityTarget = target.closest<HTMLElement>("[data-entity-id]");
+    const entityId = entityTarget?.dataset.entityId || "";
+    const entity = entityReferences.get(entityId);
+
+    if (entityTarget && entity) {
+      event.preventDefault();
+      event.stopPropagation();
+      setPreview({
+        entity: entityPanelModelFromKnowledgeEntityReference(entity),
+        position: getEntityPreviewPosition(entityTarget)
+      });
+      return;
+    }
+
+    const anchor = target.closest<HTMLAnchorElement>("a");
     const href = anchor?.getAttribute("href") || "";
     const reference = parseKnowledgeDocumentHref(href, documentKind);
 
@@ -4089,17 +4634,45 @@ function KnowledgeDocumentEditor({
     else onOpenEntity?.(reference.id);
   }
 
+  function handleEditorDoubleClick(event: ReactMouseEvent<HTMLDivElement>) {
+    const entityTarget = (event.target as HTMLElement).closest<HTMLElement>("[data-entity-id]");
+    const entityId = entityTarget?.dataset.entityId || "";
+
+    if (!entityTarget || !entityId || !onOpenEntity) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    setPreview(null);
+    onOpenEntity(entityId);
+  }
+
   return (
-    <BlockNoteView
-      className="notion-markdown-editor"
-      editor={editor}
-      theme="light"
-      editable={editable}
-      sideMenu={false}
-      onChange={scheduleSave}
-      onBlur={commitNow}
-      onClickCapture={handleLinkClick}
-    />
+    <>
+      <BlockNoteView
+        className="notion-markdown-editor"
+        editor={editor}
+        theme="light"
+        editable={editable}
+        sideMenu={false}
+        onChange={scheduleSave}
+        onBlur={commitNow}
+        onClickCapture={handleEditorClick}
+        onDoubleClickCapture={handleEditorDoubleClick}
+      />
+      {preview ? (
+        <EntityPreviewCard
+          entity={preview.entity}
+          position={preview.position}
+          onExpand={() => {
+            onOpenEntity?.(preview.entity.id);
+            setPreview(null);
+          }}
+          onOpenArticle={onOpenArticle}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -4144,6 +4717,31 @@ function entityPanelModelFromGraphNode(node: KnowledgeGraphNode): EntityPanelMod
     createdAt: node.entityCreatedAt || "",
     updatedAt: node.entityUpdatedAt || ""
   };
+}
+
+function entityPanelModelFromKnowledgeEntityReference(entity: KnowledgeEntityReference): EntityPanelModel {
+  return {
+    id: entity.id,
+    name: entity.title,
+    type: entity.type,
+    description: entity.description,
+    markdown: entity.markdown || entity.description,
+    aliases: entity.aliases,
+    createdAt: entity.createdAt,
+    updatedAt: entity.updatedAt
+  };
+}
+
+function getEntityPreviewPosition(anchor: HTMLElement): EntityPreviewPosition {
+  const rect = anchor.getBoundingClientRect();
+  const cardWidth = 380;
+  const viewportMargin = 12;
+  const left = Math.max(viewportMargin, Math.min(rect.left, window.innerWidth - cardWidth - viewportMargin));
+  const hasRoomBelow = window.innerHeight - rect.bottom >= 280;
+
+  return hasRoomBelow
+    ? { left, top: rect.bottom + 8 }
+    : { left, bottom: window.innerHeight - rect.top + 8 };
 }
 
 function EntityPreviewCard({ entity, position, onExpand, onOpenArticle }: {
@@ -4364,16 +4962,10 @@ function EntityChips({ entities, onChange, onOpenEntityPanel, onOpenArticle }: {
   }
 
   function openEntityPreview(entity: ArticleEntity, anchor: HTMLElement) {
-    const rect = anchor.getBoundingClientRect();
-    const cardWidth = 380;
-    const viewportMargin = 12;
-    const left = Math.max(viewportMargin, Math.min(rect.left, window.innerWidth - cardWidth - viewportMargin));
-    const hasRoomBelow = window.innerHeight - rect.bottom >= 280;
-    const position = hasRoomBelow
-      ? { left, top: rect.bottom + 8 }
-      : { left, bottom: window.innerHeight - rect.top + 8 };
-
-    setPreview({ entity: entityPanelModelFromArticleEntity(entity), position });
+    setPreview({
+      entity: entityPanelModelFromArticleEntity(entity),
+      position: getEntityPreviewPosition(anchor)
+    });
   }
 
   const measuring = collapsedEntityCount === null;
@@ -4397,6 +4989,13 @@ function EntityChips({ entities, onChange, onOpenEntityPanel, onOpenArticle }: {
             onClick={(event) => {
               if ((event.target as HTMLElement).closest("button")) return;
               openEntityPreview(entity, event.currentTarget);
+            }}
+            onDoubleClick={(event) => {
+              if ((event.target as HTMLElement).closest("button")) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setPreview(null);
+              onOpenEntityPanel(entity.id);
             }}
           >
             <span
@@ -5144,7 +5743,7 @@ function EntityDetailPanel({ entity, connections, articles = [], entities = [], 
   );
   const editor = (
     <KnowledgeDocumentEditor
-      key={`${entity.id}-detail`}
+      key={`${entity.id}-detail-${knowledgeEntityKeywordSignature(entities)}`}
       documentId={entity.id}
       documentKind="entity"
       markdown={entity.markdown}
@@ -5332,7 +5931,7 @@ function KnowledgeGraphView({ data, articles, onOpenArticle }: { data: Knowledge
           articles={articles}
           entities={data.nodes
             .filter((node) => node.kind === "entity" && node.entityId)
-            .map((node) => ({ id: node.entityId || "", title: node.label, type: node.entityType || "other" }))}
+            .map(knowledgeEntityReferenceFromGraphNode)}
           onClose={() => setSelectedNodeId("")}
           onOpenArticle={onOpenArticle}
           onOpenEntity={(entityId) => focusNode(`entity:${entityId}`)}
