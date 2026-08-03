@@ -17,6 +17,7 @@ const { tavilyFetch, tavilySearch } = require("./tavily.cjs");
 const { executeToolCallsInReadOnlyBatches } = require("./tool-batching.cjs");
 const { createTranslationCache } = require("./translation-cache.cjs");
 const { prioritizeTranslationBlocks } = require("./translation-priority.cjs");
+const { normalizeAvailableModels } = require("./model-catalog.cjs");
 const { startAutoUpdates, stopAutoUpdates } = require("./auto-updater.cjs");
 const { fetchWatchFeed: fetchParsedWatchFeed } = require("./watch-feed.cjs");
 const {
@@ -41,7 +42,6 @@ const TOOLBAR_HEIGHT = 64;
 const DEFAULT_SIDEBAR_WIDTH = 184;
 const AI_PANEL_WIDTH = 384;
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
-const DEFAULT_AI_MODEL = "gpt-5.4-mini";
 const ARTICLE_IMAGE_PROTOCOL = "kb-image";
 const PDF_PROTOCOL = "kb-pdf";
 const MAX_PDF_BYTES = 250 * 1024 * 1024;
@@ -673,8 +673,7 @@ function normalizeOpenAIBase(value) {
 }
 
 function normalizeOpenAIModel(value) {
-  const text = String(value || "").trim();
-  return text || DEFAULT_AI_MODEL;
+  return String(value || "").trim();
 }
 
 function normalizeTranslationSettings(value = {}) {
@@ -694,6 +693,45 @@ async function getOpenAIBase() {
 async function getOpenAIModel() {
   const settings = await readSettings();
   return normalizeOpenAIModel(settings.openaiModel);
+}
+
+async function getRequiredOpenAIModel() {
+  const model = await getOpenAIModel();
+
+  if (!model) {
+    throw new Error("OPENAI_MODEL_MISSING");
+  }
+
+  return model;
+}
+
+async function listOpenAIModels() {
+  const apiKey = await getOpenAIKey();
+
+  if (!apiKey) {
+    throw new Error("OPENAI_KEY_MISSING");
+  }
+
+  const apiBase = await getOpenAIBase();
+  const response = await fetch(`${apiBase}/models`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`
+    }
+  });
+
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`OPENAI_MODELS_REQUEST_FAILED:${response.status}:${detail.slice(0, 500)}`);
+  }
+
+  const models = normalizeAvailableModels(await response.json());
+
+  if (models.length === 0) {
+    throw new Error("OPENAI_MODELS_EMPTY");
+  }
+
+  return { models };
 }
 
 async function getTranslationSettings() {
@@ -5495,7 +5533,7 @@ async function translateBlocksWithOpenAI({ blocks, targetLanguage, model }) {
     "Keep specialized terminology in the source language when it is an established technical term, product name, model name, paper title, API name, library/framework name, acronym, variable, command, citation label, or code-like phrase.",
     "Do not force-translate terms whose original wording is more standard for technical readers.",
     "Preserve meaning, tone, inline citations, numbers, punctuation intent, markdown-like symbols, and paragraph boundaries.",
-    "Return only JSON that matches the schema."
+    "Return only a valid JSON object in this exact shape: {\"translations\":[{\"id\":\"the source block id\",\"translation\":\"the translated text\"}]}."
   ].join(" ");
 
   const response = await fetch(`${apiBase}/chat/completions`, {
@@ -5519,32 +5557,7 @@ async function translateBlocksWithOpenAI({ blocks, targetLanguage, model }) {
           })
         }
       ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "visible_area_translations",
-          strict: true,
-          schema: {
-            type: "object",
-            additionalProperties: false,
-            properties: {
-              translations: {
-                type: "array",
-                items: {
-                  type: "object",
-                  additionalProperties: false,
-                  properties: {
-                    id: { type: "string" },
-                    translation: { type: "string" }
-                  },
-                  required: ["id", "translation"]
-                }
-              }
-            },
-            required: ["translations"]
-          }
-        }
-      }
+      response_format: { type: "json_object" }
     })
   });
 
@@ -5571,7 +5584,7 @@ async function callOpenAIChat(messages) {
   }
 
   const apiBase = await getOpenAIBase();
-  const model = await getOpenAIModel();
+  const model = await getRequiredOpenAIModel();
   const response = await fetch(`${apiBase}/chat/completions`, {
     method: "POST",
     headers: {
@@ -5650,7 +5663,7 @@ async function callOpenAIChatCompletion({ messages, tools = [] }) {
   }
 
   const apiBase = await getOpenAIBase();
-  const model = await getOpenAIModel();
+  const model = await getRequiredOpenAIModel();
   const response = await fetch(`${apiBase}/chat/completions`, {
     method: "POST",
     headers: {
@@ -5660,7 +5673,6 @@ async function callOpenAIChatCompletion({ messages, tools = [] }) {
     body: JSON.stringify({
       model,
       messages,
-      max_tokens: 8192,
       ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {})
     })
   });
@@ -5711,7 +5723,7 @@ async function streamOpenAIChatCompletion({ messages, tools = [], onDelta = () =
   }
 
   const apiBase = await getOpenAIBase();
-  const model = await getOpenAIModel();
+  const model = await getRequiredOpenAIModel();
   const response = await fetch(`${apiBase}/chat/completions`, {
     method: "POST",
     headers: {
@@ -6714,7 +6726,7 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
   const startedAt = Date.now();
   const repository = getLibraryRepository();
   const translationSettings = await getTranslationSettings();
-  const configuredModel = await getOpenAIModel();
+  const configuredModel = await getRequiredOpenAIModel();
   const webResearchAvailable = Boolean(await getTavilyKey());
   const documentType = inferArticleKind({
     title: article.title || sourceText.title,
@@ -8891,6 +8903,10 @@ ipcMain.handle("settings:get-openai-config", async () => {
   };
 });
 
+ipcMain.handle("settings:list-openai-models", async () => {
+  return listOpenAIModels();
+});
+
 ipcMain.handle("settings:save-openai-key", async (_event, apiKey) => {
   const trimmed = String(apiKey || "").trim();
 
@@ -8928,11 +8944,17 @@ ipcMain.handle("settings:save-openai-base", async (_event, apiBase) => {
 
 ipcMain.handle("settings:save-openai-model", async (_event, model) => {
   const settings = await readSettings();
-  settings.openaiModel = normalizeOpenAIModel(model);
+  const normalizedModel = normalizeOpenAIModel(model);
+
+  if (normalizedModel) {
+    settings.openaiModel = normalizedModel;
+  } else {
+    delete settings.openaiModel;
+  }
   await writeSettings(settings);
 
   return {
-    model: settings.openaiModel
+    model: normalizedModel
   };
 });
 
@@ -9127,7 +9149,7 @@ ipcMain.handle("translation:translate-visible", async (_event, options = {}) => 
     }
   }
 
-  const model = options.model || await getOpenAIModel();
+  const model = options.model || await getRequiredOpenAIModel();
   const cacheKeyById = new Map(candidateBlocks.map((block) => [
     block.id,
     immersiveTranslationCacheKey(block, targetLanguage, model)

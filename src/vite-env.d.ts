@@ -487,6 +487,7 @@ declare global {
       settings: {
         hasOpenAIKey: () => Promise<boolean>;
         getOpenAIConfig: () => Promise<{ hasKey: boolean; apiBase: string; model: string }>;
+        listOpenAIModels?: () => Promise<{ models: string[] }>;
         saveOpenAIKey: (apiKey: string) => Promise<{ hasKey: boolean; encrypted: boolean }>;
         saveOpenAIBase: (apiBase: string) => Promise<{ apiBase: string }>;
         saveOpenAIModel?: (model: string) => Promise<{ model: string }>;

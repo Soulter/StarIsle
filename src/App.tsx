@@ -159,9 +159,7 @@ type TargetLanguageOption = {
 };
 
 const defaultOpenAIBase = "https://api.openai.com/v1";
-const defaultOpenAIModel = "gpt-5.4-mini";
 const defaultTargetLanguage = "Simplified Chinese";
-const openAIModelKey = "starisle:openai-model";
 const translationSettingsKey = "starisle:translation-settings";
 const recentHistoryKey = "starisle:recent-history";
 const recentHistoryLimit = 100;
@@ -6524,7 +6522,10 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
   const [hasOpenAIKey, setHasOpenAIKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [apiBase, setApiBase] = useState(defaultOpenAIBase);
-  const [openAIModel, setOpenAIModel] = useState(() => window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
+  const [openAIModel, setOpenAIModel] = useState("");
+  const [availableOpenAIModels, setAvailableOpenAIModels] = useState<string[]>([]);
+  const [openAIModelsLoading, setOpenAIModelsLoading] = useState(false);
+  const [openAIModelsStatus, setOpenAIModelsStatus] = useState("");
   const [hasTavilyKey, setHasTavilyKey] = useState(false);
   const [tavilyKeyInput, setTavilyKeyInput] = useState("");
   const [settingsStatus, setSettingsStatus] = useState("");
@@ -6537,8 +6538,10 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
     window.knowledgeBrowser?.settings.getOpenAIConfig().then((result) => {
       setHasOpenAIKey(result.hasKey);
       setApiBase(result.apiBase || defaultOpenAIBase);
-      setOpenAIModel(result.model || window.localStorage.getItem(openAIModelKey) || defaultOpenAIModel);
-      window.localStorage.setItem(openAIModelKey, result.model || defaultOpenAIModel);
+      setOpenAIModel(result.model || "");
+      if (result.hasKey) {
+        void loadOpenAIModels();
+      }
     });
     window.knowledgeBrowser?.settings.getTavilyConfig().then((result) => {
       setHasTavilyKey(result.hasKey);
@@ -6565,6 +6568,36 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
     }));
   }
 
+  async function loadOpenAIModels(announce = false) {
+    const listModels = window.knowledgeBrowser?.settings.listOpenAIModels;
+
+    if (!listModels) {
+      setOpenAIModelsStatus("Model discovery is unavailable in this build.");
+      return;
+    }
+
+    setOpenAIModelsLoading(true);
+    setOpenAIModelsStatus("Loading models…");
+
+    try {
+      const result = await listModels();
+      const models = Array.isArray(result?.models) ? result.models : [];
+      setAvailableOpenAIModels(models);
+      setOpenAIModelsStatus(models.length === 1 ? "1 model available." : `${models.length} models available.`);
+      if (announce) {
+        setSettingsStatus("Model list refreshed.");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error || "");
+      setAvailableOpenAIModels([]);
+      setOpenAIModelsStatus(message.includes("OPENAI_KEY_MISSING")
+        ? "Save an API key to load available models."
+        : "Could not load models. You can still enter a model ID manually.");
+    } finally {
+      setOpenAIModelsLoading(false);
+    }
+  }
+
   async function saveOpenAIKey() {
     if (!apiKeyInput.trim()) {
       return;
@@ -6575,6 +6608,7 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
       setHasOpenAIKey(true);
       setApiKeyInput("");
       setSettingsStatus("OpenAI key saved.");
+      void loadOpenAIModels();
     } catch {
       setSettingsStatus("Could not save OpenAI key.");
     }
@@ -6584,6 +6618,8 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
     await window.knowledgeBrowser?.settings.clearOpenAIKey();
     setHasOpenAIKey(false);
     setApiKeyInput("");
+    setAvailableOpenAIModels([]);
+    setOpenAIModelsStatus("Save an API key to load available models.");
     setSettingsStatus("OpenAI key cleared.");
   }
 
@@ -6594,21 +6630,23 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
       const result = await window.knowledgeBrowser?.settings.saveOpenAIBase(nextBase);
       setApiBase(result?.apiBase || nextBase);
       setSettingsStatus("API base saved.");
+      if (hasOpenAIKey) {
+        void loadOpenAIModels();
+      }
     } catch {
       setSettingsStatus("Could not save API base.");
     }
   }
 
   async function saveOpenAIModel() {
-    const nextModel = openAIModel.trim() || defaultOpenAIModel;
+    const nextModel = openAIModel.trim();
 
     try {
       const result = await window.knowledgeBrowser?.settings.saveOpenAIModel?.(nextModel);
-      const savedModel = result?.model || nextModel;
+      const savedModel = result?.model ?? nextModel;
 
       setOpenAIModel(savedModel);
-      window.localStorage.setItem(openAIModelKey, savedModel);
-      setSettingsStatus("Model saved.");
+      setSettingsStatus(savedModel ? "Model saved." : "No default model selected.");
     } catch {
       setSettingsStatus("Could not save model.");
     }
@@ -6744,21 +6782,40 @@ function SettingsPage({ wallpaperSettings, translationSettings, onWallpaperSetti
 
             <div className="settings-field">
               <label htmlFor="settings-openai-model">Default model</label>
-              <input
-                id="settings-openai-model"
-                className="panel-input"
-                value={openAIModel}
-                placeholder={defaultOpenAIModel}
-                spellCheck={false}
-                onChange={(event) => setOpenAIModel(event.target.value)}
-                onBlur={saveOpenAIModel}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    event.currentTarget.blur();
-                  }
-                }}
-              />
+              <div className="settings-row settings-row--local">
+                <input
+                  id="settings-openai-model"
+                  className="panel-input"
+                  list="settings-openai-model-options"
+                  value={openAIModel}
+                  placeholder="Choose or enter a model"
+                  spellCheck={false}
+                  aria-describedby="settings-openai-model-status"
+                  onChange={(event) => setOpenAIModel(event.target.value)}
+                  onBlur={saveOpenAIModel}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      event.currentTarget.blur();
+                    }
+                  }}
+                />
+                <datalist id="settings-openai-model-options">
+                  {availableOpenAIModels.map((model) => <option key={model} value={model} />)}
+                </datalist>
+                <button
+                  className="settings-secondary-button settings-secondary-button--quiet"
+                  type="button"
+                  disabled={!hasOpenAIKey || openAIModelsLoading}
+                  onClick={() => void loadOpenAIModels(true)}
+                >
+                  <RefreshCw size={14} strokeWidth={1.9} className={openAIModelsLoading ? "spin" : ""} />
+                  {openAIModelsLoading ? "Loading" : "Refresh"}
+                </button>
+              </div>
+              <span className="settings-field__hint" id="settings-openai-model-status">
+                {openAIModelsStatus || (hasOpenAIKey ? "Choose a model returned by this API, or enter an ID manually." : "Save an API key to load available models.")}
+              </span>
             </div>
 
             <div className="settings-status" role="status" aria-live="polite">

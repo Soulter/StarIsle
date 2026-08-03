@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld("knowledgeBrowser", {
   settings: {
     hasOpenAIKey: () => ipcRenderer.invoke("settings:has-openai-key"),
     getOpenAIConfig: () => ipcRenderer.invoke("settings:get-openai-config"),
+    listOpenAIModels: () => ipcRenderer.invoke("settings:list-openai-models"),
     saveOpenAIKey: (apiKey) => ipcRenderer.invoke("settings:save-openai-key", apiKey),
     saveOpenAIBase: (apiBase) => ipcRenderer.invoke("settings:save-openai-base", apiBase),
     saveOpenAIModel: (model) => ipcRenderer.invoke("settings:save-openai-model", model),

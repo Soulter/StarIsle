@@ -1925,6 +1925,12 @@ button {
   font-weight: 650;
 }
 
+.settings-field__hint {
+  color: #8a8f98;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .settings-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1984,6 +1990,21 @@ button {
 .settings-secondary-button--quiet {
   background: #ececea;
   color: #34373b;
+}
+
+.settings-secondary-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.settings-secondary-button svg.spin {
+  animation: settings-model-spin 850ms linear infinite;
+}
+
+@keyframes settings-model-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .settings-file-input {
