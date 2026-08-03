@@ -56,7 +56,7 @@ The recovery workflow verifies that the saved app came from the tagged commit, c
 3. Create and push an annotated tag whose version exactly matches `package.json`:
 
    ```sh
-   git tag -a v0.2.0 -m "Knowledge Browser v0.2.0"
+   git tag -a v0.2.0 -m "StarIsle v0.2.0"
    git push origin v0.2.0
    ```
 

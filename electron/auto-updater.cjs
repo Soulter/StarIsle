@@ -23,7 +23,7 @@ async function offerRestartAndInstall(info, getMainWindow) {
   const result = await showMessageBox(getMainWindow, {
     type: "info",
     title: "更新已就绪",
-    message: `Knowledge Browser ${version} 已下载完成`,
+    message: `StarIsle ${version} 已下载完成`,
     detail: "可以立即重启并安装，也可以在本次退出应用时自动安装。",
     buttons: ["立即重启更新", "退出时安装"],
     defaultId: 0,

@@ -7576,7 +7576,7 @@ function createMainWindow() {
     height: 860,
     minWidth: 960,
     minHeight: 640,
-    title: "Knowledge Browser",
+    title: "StarIsle",
     backgroundColor: "#ffffff",
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 18, y: 18 },

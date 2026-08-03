@@ -1,6 +1,6 @@
 appId: com.knowledgebrowser.desktop
-productName: Knowledge Browser
-artifactName: "Knowledge-Browser-${version}-${arch}.${ext}"
+productName: StarIsle
+artifactName: "StarIsle-${version}-${arch}.${ext}"
 asar: true
 afterSign: scripts/notarize-macos.cjs
 
