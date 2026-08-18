@@ -139,10 +139,12 @@ jobs:
           export MAC_NOTARIZATION_MODE=submit
           export MAC_NOTARIZATION_RESULT="$pending/submission.json"
           npm run build
-          npx electron-builder --mac --x64 --dir --publish never -c.forceCodeSigning=true
+          npx electron-builder --mac --arm64 --dir --publish never -c.forceCodeSigning=true
           test -s "$MAC_NOTARIZATION_RESULT"
+          app_path=$(find release -mindepth 2 -maxdepth 2 -type d -name '*.app' -print -quit)
+          test -n "$app_path"
           ditto -c -k --sequesterRsrc --keepParent \
-            "release/mac/Knowledge Browser.app" \
+            "$app_path" \
             "$pending/signed-app.zip"
 
       - name: Upload pending notarization bundle
@@ -158,7 +160,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
-          name: knowledge-browser-macos-x64
+          name: knowledge-browser-macos-arm64
           path: |
             release/*.dmg
             release/*.dmg.blockmap
@@ -210,14 +212,14 @@ jobs:
           test -n "$app_path"
           test "$source_commit" = "$GITHUB_SHA"
           node scripts/notarize-macos.cjs finish "$app_path" "$submission_id"
-          npx electron-builder --mac dmg zip --x64 \
+          npx electron-builder --mac dmg zip --arm64 \
             --prepackaged "$app_path" \
             --publish never
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: knowledge-browser-macos-x64
+          name: knowledge-browser-macos-arm64
           path: |
             release/*.dmg
             release/*.dmg.blockmap
@@ -244,7 +246,7 @@ jobs:
       - name: Download packaged artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: knowledge-browser-*-x64
+          pattern: knowledge-browser-*
           path: release-assets
           merge-multiple: true
 

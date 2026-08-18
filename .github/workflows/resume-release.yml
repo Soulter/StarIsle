@@ -81,7 +81,7 @@ jobs:
           test "$release_tag" = "$RELEASE_TAG"
           test "$source_commit" = "$tag_commit"
           node scripts/notarize-macos.cjs finish "$app_path" "$submission_id"
-          npx electron-builder --mac dmg zip --x64 \
+          npx electron-builder --mac dmg zip --arm64 \
             --prepackaged "$app_path" \
             --publish never
 
