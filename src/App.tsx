@@ -3399,22 +3399,36 @@ function ArticleDetailPanel({ detail, articles, knowledgeGraph, loading, generat
                   <section className="article-connections" aria-labelledby={`article-connections-${article.id}`}>
                     <div className="article-connections__heading">
                       <h3 id={`article-connections-${article.id}`}>Nearby in your library</h3>
-                      <span>Based on your knowledge graph</span>
+                      <span>Connected by links and shared entities</span>
                     </div>
                     <div className="article-connections__list">
-                      {localConnections.map((connection) => (
+                      {localConnections.map((connection) => {
+                        const reason = [
+                          connection.explicit ? "Directly linked" : "",
+                          connection.sharedEntities.length > 0
+                            ? `Shared: ${connection.sharedEntities.map((entity) => entity.label).join(" · ")}`
+                            : ""
+                        ].filter(Boolean).join(" · ");
+
+                        return (
                         <button key={connection.articleId} type="button" onClick={() => onOpenArticle(connection.articleId)}>
+                          <span className="article-connections__icon" aria-hidden="true">
+                            <BookOpen size={14} strokeWidth={1.8} />
+                          </span>
                           <span className="article-connections__body">
                             <strong>{connection.title}</strong>
                             <small>{connection.siteName || (connection.explicit ? "Linked note" : "Local article")}</small>
-                          </span>
-                          <span className="article-connections__reason">
-                            {connection.explicit ? <i>Linked</i> : null}
-                            {connection.sharedEntities.map((entity) => <i key={entity.id}>{entity.label}</i>)}
+                            {reason ? (
+                              <span className="article-connections__reason">
+                                <ListTree size={11} strokeWidth={1.9} aria-hidden="true" />
+                                {reason}
+                              </span>
+                            ) : null}
                           </span>
                           <ChevronRight size={15} strokeWidth={1.8} aria-hidden="true" />
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   </section>
                 ) : null}

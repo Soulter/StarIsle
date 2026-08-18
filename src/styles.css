@@ -4724,16 +4724,14 @@ button {
 
 .article-connections {
   display: grid;
-  gap: 9px;
-  padding: 1px 0 16px;
+  gap: 11px;
+  padding: 3px 0 18px;
   border-bottom: 1px solid #ededeb;
 }
 
 .article-connections__heading {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+  display: grid;
+  gap: 2px;
 }
 
 .article-connections__heading h3 {
@@ -4744,44 +4742,64 @@ button {
 }
 
 .article-connections__heading span {
-  color: #999da2;
-  font-size: 10.5px;
+  color: #94999f;
+  font-size: 11px;
 }
 
 .article-connections__list {
   display: grid;
-  gap: 3px;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 8px;
 }
 
 .article-connections__list > button {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
-  gap: 10px;
+  grid-template-columns: 30px minmax(0, 1fr) 16px;
+  gap: 9px;
   align-items: center;
-  min-height: 48px;
-  margin: 0 -9px;
-  padding: 7px 8px 7px 9px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
+  min-height: 82px;
+  margin: 0;
+  padding: 11px 10px;
+  border: 1px solid #e9eae7;
+  border-radius: 12px;
+  background: #fafaf8;
   color: #303338;
   cursor: pointer;
   font: inherit;
   text-align: left;
-  transition: background 150ms ease;
+  transition:
+    border-color 150ms ease,
+    background 150ms ease;
 }
 
 .article-connections__list > button:hover {
-  background: #f5f5f3;
+  border-color: #dcded9;
+  background: #f6f6f3;
+}
+
+.article-connections__list > button:focus-visible {
+  outline: 2px solid #8aaee8;
+  outline-offset: 2px;
 }
 
 .article-connections__list > button > svg {
   color: #aaaeb2;
 }
 
+.article-connections__icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid #e6e7e4;
+  border-radius: 9px;
+  background: #ffffff;
+  color: #737a82;
+}
+
 .article-connections__body {
   display: grid;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -4794,8 +4812,9 @@ button {
 
 .article-connections__body strong {
   color: #303338;
-  font-size: 13px;
-  font-weight: 680;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.35;
 }
 
 .article-connections__body small {
@@ -4805,23 +4824,21 @@ button {
 
 .article-connections__reason {
   display: flex;
-  justify-content: flex-end;
-  gap: 4px;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
-}
-
-.article-connections__reason i {
-  max-width: 104px;
   overflow: hidden;
-  padding: 3px 6px;
-  border-radius: 999px;
-  background: #efefed;
-  color: #747980;
-  font-size: 9.5px;
-  font-style: normal;
-  font-weight: 630;
+  margin-top: 3px;
+  color: #6f767e;
+  font-size: 10.5px;
+  font-weight: 560;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.article-connections__reason > svg {
+  flex: 0 0 auto;
+  color: #9aa0a6;
 }
 
 .article-backlinks h3 {
