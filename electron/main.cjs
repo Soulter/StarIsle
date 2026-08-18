@@ -18,6 +18,8 @@ const { executeToolCallsInReadOnlyBatches } = require("./tool-batching.cjs");
 const { createTranslationCache } = require("./translation-cache.cjs");
 const { prioritizeTranslationBlocks } = require("./translation-priority.cjs");
 const { normalizeAvailableModels } = require("./model-catalog.cjs");
+const { readTextByLogicalLines } = require("./read-file-text.cjs");
+const { isRetryableOpenAIStatus, openAIRetryDelayMs } = require("./openai-retry.cjs");
 const { startAutoUpdates, stopAutoUpdates } = require("./auto-updater.cjs");
 const { fetchWatchFeed: fetchParsedWatchFeed } = require("./watch-feed.cjs");
 const {
@@ -58,6 +60,9 @@ const MAX_ARTICLE_FAVICON_BYTES = 512 * 1024;
 const MAX_ARTICLE_COVER_CANDIDATES = 72;
 const ARTICLE_COVER_DOWNLOAD_CONCURRENCY = 12;
 const MAX_ARTICLE_INDEX_AGENT_ROUNDS = 64;
+const MAX_ARTICLE_INDEX_COMPLETION_TOKENS = 32768;
+const MAX_ARTICLE_INDEX_LENGTH_RECOVERIES = 2;
+const MAX_ARTICLE_INDEX_REQUEST_ATTEMPTS = 5;
 const IMMERSIVE_TRANSLATION_CACHE_VERSION = 1;
 const MAX_IMMERSIVE_TRANSLATION_CACHE_ENTRIES = 3000;
 const WALLPAPER_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "avif", "svg"]);
@@ -5097,7 +5102,8 @@ function collectVisibleTranslatableBlocks(maxBlocks = 48) {
     "h1",
     "h2",
     "h3",
-    "p"
+    "p",
+    "li"
   ];
 
   const rejectSelector = [
@@ -5113,17 +5119,29 @@ function collectVisibleTranslatableBlocks(maxBlocks = 48) {
     "input",
     "textarea",
     "select",
+    "[role='navigation']",
+    "[role='menu']",
+    "[role='listbox']",
     "[contenteditable='true']",
     `.${translatedClass}`
   ].join(",");
 
   let nextId = Number(document.documentElement.dataset.kbTranslateNextId || "1");
-  const seen = new Set();
   const blocks = [];
   const verticalBuffer = Math.round(window.innerHeight * 0.85);
 
   function normalizeText(text) {
     return text.replace(/\s+/g, " ").trim();
+  }
+
+  function translatableText(element) {
+    if (element.tagName.toLowerCase() !== "li") {
+      return normalizeText(element.innerText || element.textContent || "");
+    }
+
+    const clone = element.cloneNode(true);
+    clone.querySelectorAll(`ul, ol, .${translatedClass}, .${progressClass}`).forEach((child) => child.remove());
+    return normalizeText(clone.textContent || "");
   }
 
   function isVisible(element) {
@@ -5198,7 +5216,11 @@ function collectVisibleTranslatableBlocks(maxBlocks = 48) {
   }
 
   function isNestedInSelectedBlock(element, selectedElements) {
-    return selectedElements.some((selected) => selected !== element && selected.contains(element));
+    return selectedElements.some((selected) => (
+      selected !== element
+      && selected.contains(element)
+      && !(selected.tagName.toLowerCase() === "li" && element.tagName.toLowerCase() === "li")
+    ));
   }
 
   const visibleCandidates = Array.from(document.querySelectorAll(selectors.join(","))).filter((element) => {
@@ -5214,7 +5236,7 @@ function collectVisibleTranslatableBlocks(maxBlocks = 48) {
       return false;
     }
 
-    const text = normalizeText(element.innerText || element.textContent || "");
+    const text = translatableText(element);
 
     if (text.length < 2 || text.length > 1600) {
       return false;
@@ -5236,15 +5258,7 @@ function collectVisibleTranslatableBlocks(maxBlocks = 48) {
       continue;
     }
 
-    const text = normalizeText(element.innerText || element.textContent || "");
-    const fingerprint = `${element.tagName}:${text}`;
-
-    if (seen.has(fingerprint)) {
-      continue;
-    }
-
-    seen.add(fingerprint);
-
+    const text = translatableText(element);
     if (!element.dataset.kbTranslateId) {
       element.dataset.kbTranslateId = `kb_${nextId++}`;
     }
@@ -5315,7 +5329,10 @@ function markVisibleTranslationsPending(payload) {
     progress.dataset.kbSourceId = block.id;
     progress.setAttribute("role", "status");
     progress.setAttribute("aria-label", "Translating");
-    source.appendChild(progress);
+    const nestedList = source.tagName.toLowerCase() === "li"
+      ? Array.from(source.children).find((child) => ["ul", "ol"].includes(child.tagName.toLowerCase()))
+      : null;
+    source.insertBefore(progress, nestedList || null);
   }
 
   return true;
@@ -5355,6 +5372,9 @@ function applyVisibleTranslations(payload) {
         margin-top: 0.15em;
         font-weight: 500;
       }
+      .${translatedClass}[data-kb-tag="li"] {
+        margin: 0.2em 0 0.45em;
+      }
     `;
     document.head.appendChild(style);
   }
@@ -5382,7 +5402,12 @@ function applyVisibleTranslations(payload) {
       target.className = translatedClass;
       target.dataset.kbSourceId = item.id;
       target.dataset.kbTag = source.tagName.toLowerCase();
-      source.insertAdjacentElement("afterend", target);
+      if (source.tagName.toLowerCase() === "li") {
+        const nestedList = Array.from(source.children).find((child) => ["ul", "ol"].includes(child.tagName.toLowerCase()));
+        source.insertBefore(target, nestedList || null);
+      } else {
+        source.insertAdjacentElement("afterend", target);
+      }
     }
 
     target.textContent = item.translation;
@@ -5655,7 +5680,7 @@ async function translateSelectedText(payload = {}) {
   return { translation, targetLanguage, cached: false };
 }
 
-async function callOpenAIChatCompletion({ messages, tools = [] }) {
+async function callOpenAIChatCompletion({ messages, tools = [], maxTokens, maxAttempts = 1 }) {
   const apiKey = await getOpenAIKey();
 
   if (!apiKey) {
@@ -5664,22 +5689,40 @@ async function callOpenAIChatCompletion({ messages, tools = [] }) {
 
   const apiBase = await getOpenAIBase();
   const model = await getRequiredOpenAIModel();
-  const response = await fetch(`${apiBase}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {})
-    })
+  const attempts = Math.max(1, Math.floor(Number(maxAttempts) || 1));
+  const requestBody = JSON.stringify({
+    model,
+    messages,
+    ...(Number.isFinite(maxTokens) ? { max_tokens: Math.max(1, Math.floor(maxTokens)) } : {}),
+    ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {})
   });
+  let response = null;
+  let requestAttempt = 0;
 
-  if (!response.ok) {
+  while (requestAttempt < attempts) {
+    requestAttempt += 1;
+    response = await fetch(`${apiBase}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: requestBody
+    });
+
+    if (response.ok) break;
+
     const detail = await response.text();
-    throw new Error(`OPENAI_REQUEST_FAILED:${response.status}:${detail.slice(0, 500)}`);
+    if (!isRetryableOpenAIStatus(response.status) || requestAttempt >= attempts) {
+      const attemptNotice = requestAttempt > 1 ? ` (after ${requestAttempt} attempts)` : "";
+      throw new Error(`OPENAI_REQUEST_FAILED:${response.status}:${detail.slice(0, 500)}${attemptNotice}`);
+    }
+
+    const delayMs = openAIRetryDelayMs({
+      attempt: requestAttempt,
+      retryAfter: response.headers.get("retry-after") || ""
+    });
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
 
   const data = await response.json();
@@ -5699,7 +5742,8 @@ async function callOpenAIChatCompletion({ messages, tools = [] }) {
     },
     reasoningContent: typeof message.reasoning_content === "string" ? message.reasoning_content : "",
     finishReason: choice?.finish_reason || "",
-    usage: data?.usage || null
+    usage: data?.usage || null,
+    requestAttempts: requestAttempt
   };
 }
 
@@ -5978,7 +6022,7 @@ const ARTICLE_INDEX_AGENT_TOOLS = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a Library-relative UTF-8 file or image. Text reads return up to 800 lines. Image reads attach the actual pixels to the next model message and return path, format, byte size, and dimensions.",
+      description: "Read a Library-relative UTF-8 file or image. Text reads return up to 800 logical lines; unusually long source lines are automatically split into addressable 1,000-character read segments. Image reads attach the actual pixels to the next model message and return path, format, byte size, and dimensions.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -6313,15 +6357,10 @@ async function readLibraryFileForAgent({ path: relativePath, start_line: startLi
   }
 
   const raw = await fs.readFile(filePath, "utf8");
-  const lines = raw.split("\n");
-  const start = Math.max(1, Number(startLine) || 1);
-  const requestedEnd = Number(endLine) || Math.min(lines.length, start + 799);
-  const end = Math.min(lines.length, Math.max(start, requestedEnd), start + 799);
-  const selected = truncateToolOutput(lines.slice(start - 1, end).join("\n"), 60000);
-  const rangeNotice = end < lines.length
-    ? `[Showing lines ${start}-${end} of ${lines.length}. Output truncated; use start_line=${end + 1} to continue.]`
-    : `[Showing lines ${start}-${end} of ${lines.length}.]`;
-  const output = `${selected}\n\n${rangeNotice}`;
+  const { output } = readTextByLogicalLines(raw, {
+    startLine,
+    endLine
+  });
 
   return {
     path: path.relative(repository.getRoot(), filePath),
@@ -6745,7 +6784,8 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
     webResearch: [],
     pendingVisionInputs: [],
     toolCalls: 0,
-    model: ""
+    model: "",
+    lengthRecoveries: 0
   };
   const currentSourcePath = `articles/${article.id}/source.txt`;
   const systemMessage = createIndexAgentSystemPrompt();
@@ -6780,7 +6820,8 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
       tool_definitions: ARTICLE_INDEX_AGENT_TOOLS,
       extra: {
         runtime: "openai-compatible-chat-completions",
-        max_rounds: MAX_ARTICLE_INDEX_AGENT_ROUNDS
+        max_rounds: MAX_ARTICLE_INDEX_AGENT_ROUNDS,
+        max_completion_tokens: MAX_ARTICLE_INDEX_COMPLETION_TOKENS
       }
     },
     steps: [],
@@ -6807,7 +6848,9 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
       try {
         completion = await callOpenAIChatCompletion({
           messages,
-          tools: ARTICLE_INDEX_AGENT_TOOLS
+          tools: ARTICLE_INDEX_AGENT_TOOLS,
+          maxTokens: MAX_ARTICLE_INDEX_COMPLETION_TOKENS,
+          maxAttempts: MAX_ARTICLE_INDEX_REQUEST_ATTEMPTS
         });
       } catch (error) {
         const lastMessage = messages.at(-1);
@@ -6829,7 +6872,9 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
         });
         completion = await callOpenAIChatCompletion({
           messages,
-          tools: ARTICLE_INDEX_AGENT_TOOLS
+          tools: ARTICLE_INDEX_AGENT_TOOLS,
+          maxTokens: MAX_ARTICLE_INDEX_COMPLETION_TOKENS,
+          maxAttempts: MAX_ARTICLE_INDEX_REQUEST_ATTEMPTS
         });
       }
       state.model = completion.model;
@@ -6842,7 +6887,7 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
       if (toolCalls.length === 0) {
         const content = String(assistantMessage.content || "").trim();
 
-        if (content && !state.noteMarkdown) {
+        if (content && !state.noteMarkdown && completion.finishReason !== "length") {
           state.noteMarkdown = normalizeGeneratedArticleMarkdown(content);
         }
       } else {
@@ -6916,14 +6961,42 @@ async function runArticleIndexAgent({ article, sourceText, imageManifest }) {
         llm_call_count: 1,
         extra: {
           round: round + 1,
-          finish_reason: completion.finishReason
+          finish_reason: completion.finishReason,
+          request_attempts: completion.requestAttempts
         }
       });
       await repository.writeTrajectory(trajectory);
 
       if (toolCalls.length === 0) {
+        if (completion.finishReason === "length" && !state.noteMarkdown.trim()) {
+          state.lengthRecoveries += 1;
+
+          if (state.lengthRecoveries > MAX_ARTICLE_INDEX_LENGTH_RECOVERIES) {
+            throw new Error("AGENT_OUTPUT_LIMIT_REPEATED");
+          }
+
+          const recoveryMessage = [
+            "Your previous turn reached the completion limit before completing an indexing action.",
+            "Do not repeat the plan or emit a prose answer.",
+            "Continue now with the required tools, beginning with the next necessary tool call and eventually calling write_current_note followed by submit_index."
+          ].join(" ");
+          messages.push({ role: "user", content: recoveryMessage });
+          appendAtifStep(trajectory, {
+            source: "system",
+            message: recoveryMessage,
+            extra: {
+              event: "length-recovery",
+              recovery: state.lengthRecoveries
+            }
+          });
+          await repository.writeTrajectory(trajectory);
+          continue;
+        }
+
         break;
       }
+
+      state.lengthRecoveries = 0;
     }
 
     if (!state.noteMarkdown.trim()) {
